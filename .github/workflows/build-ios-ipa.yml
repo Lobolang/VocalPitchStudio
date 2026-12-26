@@ -5,6 +5,10 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ios:
     name: Build & Test iOS App on macOS
@@ -19,8 +23,13 @@ jobs:
           xcode-select -p
           xcodebuild -version
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (prebuilt binary)
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen_pkg
+          cd /tmp/xcodegen_pkg/xcodegen
+          sudo ./install.sh
+          xcodegen --version
 
       - name: Generate Xcode project
         working-directory: ios-app
