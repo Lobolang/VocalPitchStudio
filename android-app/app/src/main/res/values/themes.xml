@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.VocalPitchStudio" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF141132</item>
+        <item name="android:navigationBarColor">#FF080D17</item>
+        <item name="android:windowBackground">#FF080D17</item>
+    </style>
+</resources>

@@ -16,3 +16,11 @@ ios-app/dist/
 ios-app/*.ipa
 *.xcuserstate
 DerivedData/
+
+# Android Gradle build artifacts
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/*.apk
+android-app/*.log

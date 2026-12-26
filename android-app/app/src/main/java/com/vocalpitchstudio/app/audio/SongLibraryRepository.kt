@@ -1,0 +1,188 @@
+package com.vocalpitchstudio.app.audio
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.google.gson.Gson
+import com.vocalpitchstudio.app.model.LRCLyrics
+import com.vocalpitchstudio.app.model.ReferenceAnalysis
+import com.vocalpitchstudio.app.model.SeparationProgress
+import com.vocalpitchstudio.app.model.SongPackage
+import com.vocalpitchstudio.app.model.VocalReport
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+/**
+ * Android 本地离线曲库、LRC 歌词与历史唱功报告仓库（用户个人干声仅放临时 cacheDir，退出报告即销毁）。
+ */
+class SongLibraryRepository(private val context: Context) {
+    private val gson = Gson()
+    private val songsRoot = File(context.filesDir, "songs").apply { mkdirs() }
+    private val reportsRoot = File(context.filesDir, "reports").apply { mkdirs() }
+
+    private val _songs = MutableStateFlow<List<SongPackage>>(emptyList())
+    val songs: StateFlow<List<SongPackage>> = _songs.asStateFlow()
+
+    private val _reports = MutableStateFlow<List<VocalReport>>(emptyList())
+    val reports: StateFlow<List<VocalReport>> = _reports.asStateFlow()
+
+    private val _isImporting = MutableStateFlow(false)
+    val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
+
+    private val _importProgress = MutableStateFlow(SeparationProgress("", 0f))
+    val importProgress: StateFlow<SeparationProgress> = _importProgress.asStateFlow()
+
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+    init {
+        reloadAll()
+    }
+
+    fun songDir(songId: String): File = File(songsRoot, songId)
+    fun accompanimentFile(songId: String): File = File(songDir(songId), "accompaniment.wav")
+    fun vocalsFile(songId: String): File = File(songDir(songId), "vocals.wav")
+    fun lyricsFile(songId: String): File = File(songDir(songId), "lyrics.lrc")
+
+    fun temporaryReviewFile(takeId: String): File = File(context.cacheDir, "vps_review_$takeId.wav")
+
+    fun deleteTemporaryReviewFile(file: File?) {
+        try { file?.delete() } catch (_: Exception) {}
+    }
+
+    fun reloadAll() {
+        val loadedSongs = songsRoot.listFiles()
+            ?.mapNotNull { dir ->
+                val meta = File(dir, "meta.json")
+                if (meta.exists()) runCatching { gson.fromJson(meta.readText(), SongPackage::class.java) }.getOrNull() else null
+            }
+            ?.sortedByDescending { it.createdAtMs }
+            ?: emptyList()
+        _songs.value = loadedSongs
+
+        val loadedReports = reportsRoot.listFiles()
+            ?.filter { it.extension == "json" }
+            ?.mapNotNull { f -> runCatching { gson.fromJson(f.readText(), VocalReport::class.java) }.getOrNull() }
+            ?.sortedByDescending { it.recordedAtMs }
+            ?: emptyList()
+        _reports.value = loadedReports
+    }
+
+    suspend fun importSong(uri: Uri) = withContext(Dispatchers.IO) {
+        _isImporting.value = true
+        _errorMessage.value = null
+        _importProgress.value = SeparationProgress("正在复制音频文件...", 0.03f)
+
+        val songId = UUID.randomUUID().toString()
+        val dir = songDir(songId).apply { mkdirs() }
+        val displayName = queryDisplayName(uri) ?: "本地歌曲"
+        val title = displayName.substringBeforeLast('.')
+        val ext = displayName.substringAfterLast('.', "mp3")
+        val localCopy = File(dir, "original.$ext")
+
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                localCopy.outputStream().use { output -> input.copyTo(output) }
+            } ?: error("无法读取所选音频文件")
+
+            val (analysis, embeddedLrc) = SongSeparationService.processImportedSong(
+                sourceFile = localCopy,
+                songId = songId,
+                title = title,
+                outputDir = dir
+            ) { prog ->
+                _importProgress.value = prog
+            }
+
+            File(dir, "reference_analysis.json").writeText(gson.toJson(analysis))
+            var hasLyrics = false
+            var artist = "本地导入"
+            if (embeddedLrc != null && embeddedLrc.lines.isNotEmpty()) {
+                hasLyrics = true
+                if (!embeddedLrc.artist.isNullOrBlank()) artist = embeddedLrc.artist
+                lyricsFile(songId).writeText(LRCParser.serialize(embeddedLrc))
+            }
+
+            val pkg = SongPackage(
+                id = songId,
+                title = title,
+                artist = artist,
+                duration = analysis.duration,
+                estimatedBpm = analysis.estimatedBpm,
+                estimatedKey = analysis.estimatedKey,
+                separationMode = analysis.separationMode,
+                hasLyrics = hasLyrics
+            )
+            File(dir, "meta.json").writeText(gson.toJson(pkg))
+            reloadAll()
+        } catch (e: Exception) {
+            dir.deleteRecursively()
+            _errorMessage.value = "歌曲导入失败：${e.message}"
+        } finally {
+            _isImporting.value = false
+        }
+    }
+
+    suspend fun attachLrc(uri: Uri, song: SongPackage) = withContext(Dispatchers.IO) {
+        try {
+            val content = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                ?: error("无法读取 LRC 歌词文件")
+            val lrc = LRCParser.parse(content)
+            lyricsFile(song.id).writeText(content)
+
+            loadAnalysis(song.id)?.let { analysis ->
+                val updatedPhrases = analysis.phrases.map { ph ->
+                    ph.copy(lyric = lrc.lyricsInSpan(ph.startTime, ph.endTime))
+                }
+                val updated = analysis.copy(phrases = updatedPhrases)
+                File(songDir(song.id), "reference_analysis.json").writeText(gson.toJson(updated))
+            }
+
+            val updatedPkg = song.copy(
+                hasLyrics = true,
+                artist = lrc.artist?.takeIf { it.isNotBlank() } ?: song.artist
+            )
+            File(songDir(song.id), "meta.json").writeText(gson.toJson(updatedPkg))
+            reloadAll()
+        } catch (e: Exception) {
+            _errorMessage.value = "导入 LRC 失败：${e.message}"
+        }
+    }
+
+    fun loadAnalysis(songId: String): ReferenceAnalysis? {
+        val f = File(songDir(songId), "reference_analysis.json")
+        if (!f.exists()) return null
+        return runCatching { gson.fromJson(f.readText(), ReferenceAnalysis::class.java) }.getOrNull()
+    }
+
+    fun loadLyrics(songId: String): LRCLyrics? {
+        val f = lyricsFile(songId)
+        if (!f.exists()) return null
+        return runCatching { LRCParser.parse(f.readText()) }.getOrNull()
+    }
+
+    fun saveReport(report: VocalReport) {
+        File(reportsRoot, "${report.id}.json").writeText(gson.toJson(report))
+        reloadAll()
+    }
+
+    fun deleteSong(song: SongPackage) {
+        songDir(song.id).deleteRecursively()
+        reloadAll()
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

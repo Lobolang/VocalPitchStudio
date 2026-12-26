@@ -1,0 +1,98 @@
+package com.vocalpitchstudio.app
+
+import com.vocalpitchstudio.app.audio.LRCParser
+import com.vocalpitchstudio.app.audio.RealtimePitchTracker
+import com.vocalpitchstudio.app.audio.ScoringConfig
+import com.vocalpitchstudio.app.audio.SongSeparationService
+import com.vocalpitchstudio.app.audio.VocalScoringEngine
+import com.vocalpitchstudio.app.model.PitchFrame
+import com.vocalpitchstudio.app.model.PitchMath
+import com.vocalpitchstudio.app.model.ReferenceAnalysis
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.log2
+import kotlin.math.sin
+
+class VocalScoringEngineTest {
+
+    @Test
+    fun testLrcParserMultiTimestampAndOffset() {
+        val raw = """
+            [ti:星光练唱]
+            [ar:测试歌手]
+            [offset:500]
+            [00:01.00][00:10.50]第一句和重复句
+            [00:05.250]第二句歌词
+        """.trimIndent()
+        val lrc = LRCParser.parse(raw)
+        assertEquals("星光练唱", lrc.title)
+        assertEquals(3, lrc.lines.size)
+        assertEquals(0.5, lrc.lines[0].time, 0.02)
+        assertEquals(1, lrc.activeLineIndex(5.0))
+    }
+
+    @Test
+    fun testMpmSineAccuracyUnder2Cents() {
+        val sr = 44_100.0
+        val targetHz = 440.0
+        val n = 2048
+        val samples = FloatArray(n) { i -> (0.5 * sin(2.0 * PI * targetHz * i / sr)).toFloat() }
+        val tracker = RealtimePitchTracker(frameSize = n)
+        val fr = tracker.detectSingleFrame(samples, sr, 0.0)
+        assertTrue(fr.isVoiced)
+        assertTrue(fr.confidence > 0.95)
+        val centsErr = abs(1200.0 * log2(fr.frequency / targetHz))
+        assertTrue("Expected < 2 cents, got $centsErr", centsErr < 2.0)
+    }
+
+    @Test
+    fun testSixDimensionScoringOctaveAndVibrato() {
+        val hop = 0.01
+        val duration = 6.0
+        val count = (duration / hop).toInt()
+        val refFrames = ArrayList<PitchFrame>(count)
+        val userFrames = ArrayList<PitchFrame>(count)
+        val octaveDown = ArrayList<PitchFrame>(count)
+        val offPitch = ArrayList<PitchFrame>(count)
+
+        for (i in 0 until count) {
+            val t = i * hop
+            val p1 = t in 0.5..2.5
+            val p2 = t in 3.2..5.2
+            if (p1 || p2) {
+                val rm = if (p1) 64.0 else 67.0
+                val db = if (p1) -18.0 else -12.0
+                refFrames.add(PitchFrame(t, PitchMath.midiToFreq(rm), rm, 0.96, db, true))
+
+                val vib = 0.42 * sin(2.0 * PI * 5.8 * t)
+                val um = rm + 0.10 + vib
+                userFrames.add(PitchFrame(t + 0.05, PitchMath.midiToFreq(um), um, 0.94, db, true))
+                octaveDown.add(PitchFrame(t, PitchMath.midiToFreq(um - 12), um - 12, 0.94, db, true))
+                offPitch.add(PitchFrame(t, PitchMath.midiToFreq(rm + 2.5), rm + 2.5, 0.94, db, true))
+            } else {
+                val silent = PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false)
+                refFrames.add(silent)
+                userFrames.add(silent)
+                octaveDown.add(silent)
+                offPitch.add(silent)
+            }
+        }
+
+        val phrases = SongSeparationService.segmentPhrases(refFrames, hop)
+        val ref = ReferenceAnalysis("u1", "测试", duration, 44100, hop, 120.0, "C Major", "dsp_offline", refFrames, phrases)
+
+        val good = VocalScoringEngine.evaluatePerformance(ref, userFrames)
+        assertTrue("Expected >= 82, got ${good.totalScore}", good.totalScore >= 82.0)
+        assertTrue("Expected vibrato >= 1", good.vibratoCount >= 1)
+
+        val oct = VocalScoringEngine.evaluatePerformance(ref, octaveDown, ScoringConfig(allowOctaveShift = true))
+        assertEquals(-12, oct.octaveShiftSemitones)
+        assertTrue(oct.totalScore >= 82.0)
+
+        val bad = VocalScoringEngine.evaluatePerformance(ref, offPitch, ScoringConfig(allowOctaveShift = false))
+        assertTrue(bad.dimensions.pitch < 20.0)
+    }
+}
