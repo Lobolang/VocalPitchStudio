@@ -71,8 +71,7 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES 2>&1 | tee build.log
+            CODE_SIGN_IDENTITY="" 2>&1 | tee build.log
           STATUS=$?
           if [ $STATUS -ne 0 ]; then
             grep -E "error:|fatal:" build.log | head -n 25 | while IFS= read -r line; do echo "::error::$line"; done
@@ -85,6 +84,9 @@ jobs:
           rm -rf dist VocalPitchStudio-unsigned.ipa
           mkdir -p dist/Payload
           cp -R build/Build/Products/Release-iphoneos/VocalPitchStudio.app dist/Payload/
+          rm -rf dist/Payload/VocalPitchStudio.app/_CodeSignature
+          plutil -p dist/Payload/VocalPitchStudio.app/Info.plist
+          grep -q "NSMicrophoneUsageDescription" <(plutil -p dist/Payload/VocalPitchStudio.app/Info.plist)
           cd dist
           zip -r -y ../VocalPitchStudio-unsigned.ipa Payload
           ls -lh ../VocalPitchStudio-unsigned.ipa
