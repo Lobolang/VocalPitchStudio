@@ -25,13 +25,14 @@ public final class CoreMLSeparationService: Sendable {
 
     public init() {}
 
-    /// 完整处理一首导入的本地歌曲：解码 -> 去伴奏分离 -> 写入纯人声/纯伴奏 -> 提取参考音高与乐句音符块
+    /// 完整处理一首导入的本地歌曲：解码 -> AI/DSP 去伴奏分离 -> 写入纯人声/纯伴奏 -> 提取参考音高与乐句音符块
     public func processImportedSong(
         sourceURL: URL,
         songId: String,
         title: String,
         outputDirectory: URL,
         lrc: LRCLyrics? = nil,
+        aiModelURL: URL? = nil,
         onProgress: (@Sendable (SeparationProgress) -> Void)? = nil
     ) async throws -> ReferenceAnalysis {
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
@@ -39,25 +40,51 @@ public final class CoreMLSeparationService: Sendable {
         onProgress?(SeparationProgress(stage: "正在解码本地音频...", fraction: 0.08))
         let (left, right, sampleRate) = try decodeAudioToStereoFloat(url: sourceURL)
 
-        // 加载可选 CoreML 模型
-        let separatorModel = loadOptionalCoreMLModel(named: "VocalSeparator_MDX")
-        let separationMode = (separatorModel != nil) ? "coreml_mdx" : "dsp_fallback"
+        // 加载离线 AI CoreML 模型（优先外部传入的 Kim_Vocal_2.mlmodelc，其次检查 Bundle / Documents/Models）
+        let mdxModel = loadMdxCoreMLModel(explicitURL: aiModelURL)
+        var separationMode = "dsp_fallback"
 
-        onProgress?(SeparationProgress(
-            stage: separatorModel != nil ? "ANE CoreML 人声分离中..." : "DSP 频域人声分离中（未检测到 CoreML 模型）...",
-            fraction: 0.20
-        ))
+        let vocalL: [Float]
+        let vocalR: [Float]
+        let accL: [Float]
+        let accR: [Float]
 
-        let (vocalL, vocalR, accL, accR) = try separateStereoSTFT(
-            left: left,
-            right: right,
-            sampleRate: sampleRate,
-            coreMLModel: separatorModel
-        ) { frac in
-            onProgress?(SeparationProgress(
-                stage: separatorModel != nil ? "ANE CoreML 人声分离中..." : "DSP 频域人声分离中...",
-                fraction: 0.20 + frac * 0.45
-            ))
+        if let model = mdxModel {
+            onProgress?(SeparationProgress(stage: "AI 神经网络离线人声分离中 (Kim_Vocal_2 ANE)...", fraction: 0.20))
+            if let aiResult = separateWithMdxCoreML(
+                left: left,
+                right: right,
+                model: model,
+                onProgress: { frac in
+                    onProgress?(SeparationProgress(
+                        stage: "AI 神经网络离线人声分离中 (Kim_Vocal_2 ANE)...",
+                        fraction: 0.20 + frac * 0.45
+                    ))
+                }
+            ) {
+                (vocalL, vocalR, accL, accR) = aiResult
+                separationMode = "ai_mdx"
+            } else {
+                onProgress?(SeparationProgress(stage: "DSP 频域强力人声分离中...", fraction: 0.22))
+                (vocalL, vocalR, accL, accR) = try separateStereoSTFT(
+                    left: left, right: right, sampleRate: sampleRate, coreMLModel: nil
+                ) { frac in
+                    onProgress?(SeparationProgress(stage: "DSP 频域强力人声分离中...", fraction: 0.22 + frac * 0.43))
+                }
+            }
+        } else {
+            onProgress?(SeparationProgress(stage: "DSP 频域强力人声分离中...", fraction: 0.20))
+            (vocalL, vocalR, accL, accR) = try separateStereoSTFT(
+                left: left,
+                right: right,
+                sampleRate: sampleRate,
+                coreMLModel: nil
+            ) { frac in
+                onProgress?(SeparationProgress(
+                    stage: "DSP 频域强力人声分离中...",
+                    fraction: 0.20 + frac * 0.45
+                ))
+            }
         }
 
         onProgress?(SeparationProgress(stage: "正在保存纯人声与纯伴奏音轨...", fraction: 0.68))
@@ -124,6 +151,227 @@ public final class CoreMLSeparationService: Sendable {
 
         onProgress?(SeparationProgress(stage: "制谱完成！", fraction: 1.0))
         return analysis
+    }
+
+    // MARK: - CoreML Kim_Vocal_2 MDX-Net 模型加载与 Apple Neural Engine 推理
+    private func loadMdxCoreMLModel(explicitURL: URL?) -> MLModel? {
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        if let url = explicitURL, FileManager.default.fileExists(atPath: url.path) {
+            return try? MLModel(contentsOf: url, configuration: config)
+        }
+        return loadOptionalCoreMLModel(named: "Kim_Vocal_2")
+            ?? loadOptionalCoreMLModel(named: "VocalSeparator_MDX")
+    }
+
+    /// 精确对齐 UVR Kim_Vocal_2 规格的 Apple Neural Engine 端侧 AI 人声分离：
+    /// n_fft = 7680 (15 × 512，vDSP_DFT_zop 原生硬件加速), hop = 1024, dim_f = 3072, dim_t = 256, compensate = 1.009
+    private func separateWithMdxCoreML(
+        left: [Float],
+        right: [Float],
+        model: MLModel,
+        onProgress: (Double) -> Void
+    ) -> ([Float], [Float], [Float], [Float])? {
+        let totalSamples = min(left.count, right.count)
+        let mdxNFFT = 7680
+        let mdxHop = 1024
+        let dimF = 3072
+        let dimT = 256
+        let stepT = 128
+        let compensate: Float = 1.009
+        let halfPad = mdxNFFT / 2
+        let chunkAudioLen = (dimT - 1) * mdxHop + mdxNFFT
+        let stepAudioLen = stepT * mdxHop
+
+        guard let fwdSetup = vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(mdxNFFT), .FORWARD),
+              let invSetup = vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(mdxNFFT), .INVERSE) else {
+            return nil
+        }
+        defer {
+            vDSP_DFT_DestroySetup(fwdSetup)
+            vDSP_DFT_DestroySetup(invSetup)
+        }
+
+        // 周期 Hann 窗（匹配 torch.hann_window(7680)）
+        var hann = [Float](repeating: 0, count: mdxNFFT)
+        for i in 0..<mdxNFFT {
+            hann[i] = Float(0.5 * (1.0 - cos(2.0 * Double.pi * Double(i) / Double(mdxNFFT))))
+        }
+
+        guard let inputArray = try? MLMultiArray(
+            shape: [1, 4, NSNumber(value: dimF), NSNumber(value: dimT)],
+            dataType: .float32
+        ) else {
+            return nil
+        }
+        let inPtr = inputArray.dataPointer.bindMemory(to: Float.self, capacity: inputArray.count)
+        let strideCh = dimF * dimT
+
+        var outVocL = [Float](repeating: 0, count: totalSamples)
+        var outVocR = [Float](repeating: 0, count: totalSamples)
+        var outWeight = [Float](repeating: 0, count: totalSamples)
+
+        // 复用 DFT 临时缓冲
+        var inRe = [Float](repeating: 0, count: mdxNFFT)
+        var inIm = [Float](repeating: 0, count: mdxNFFT)
+        var outRe = [Float](repeating: 0, count: mdxNFFT)
+        var outIm = [Float](repeating: 0, count: mdxNFFT)
+        var chunkInL = [Float](repeating: 0, count: chunkAudioLen)
+        var chunkInR = [Float](repeating: 0, count: chunkAudioLen)
+        var chunkVocL = [Float](repeating: 0, count: chunkAudioLen)
+        var chunkVocR = [Float](repeating: 0, count: chunkAudioLen)
+        var chunkNorm = [Float](repeating: 0, count: chunkAudioLen)
+
+        let validSpan = (dimT - 1) * mdxHop
+        let invScale = Float(1.0 / Double(mdxNFFT))
+        let totalSteps = max(1, (totalSamples + stepAudioLen - 1) / stepAudioLen)
+
+        var chunkStart = 0
+        var stepIdx = 0
+        while chunkStart < totalSamples {
+            // 1. 填充 center=True 窗口
+            for i in 0..<chunkAudioLen {
+                let src = chunkStart - halfPad + i
+                if src >= 0 && src < totalSamples {
+                    chunkInL[i] = left[src]
+                    chunkInR[i] = right[src]
+                } else {
+                    chunkInL[i] = 0
+                    chunkInR[i] = 0
+                }
+            }
+
+            // 2. 正向 STFT -> 写入 CoreML 张量 [1, 4, dimF, dimT]
+            for t in 0..<dimT {
+                let baseSample = t * mdxHop
+                // Left
+                for i in 0..<mdxNFFT {
+                    inRe[i] = chunkInL[baseSample + i] * hann[i]
+                    inIm[i] = 0
+                }
+                vDSP_DFT_Execute(fwdSetup, &inRe, &inIm, &outRe, &outIm)
+                for k in 0..<dimF {
+                    let idx = k * dimT + t
+                    inPtr[idx] = outRe[k]
+                    inPtr[strideCh + idx] = outIm[k]
+                }
+                // Right
+                for i in 0..<mdxNFFT {
+                    inRe[i] = chunkInR[baseSample + i] * hann[i]
+                    inIm[i] = 0
+                }
+                vDSP_DFT_Execute(fwdSetup, &inRe, &inIm, &outRe, &outIm)
+                for k in 0..<dimF {
+                    let idx = k * dimT + t
+                    inPtr[2 * strideCh + idx] = outRe[k]
+                    inPtr[3 * strideCh + idx] = outIm[k]
+                }
+            }
+
+            // 3. ANE CoreML 推理
+            guard let provider = try? MLDictionaryFeatureProvider(dictionary: ["input": inputArray]),
+                  let pred = try? model.prediction(from: provider),
+                  let outFeature = pred.featureValue(for: "output")?.multiArrayValue
+                    ?? pred.featureNames.compactMap({ pred.featureValue(for: $0)?.multiArrayValue }).first else {
+                return nil
+            }
+
+            // 读取预测的人声复数谱（兼容 Float32 与 Float16 输出）
+            let outFlat: [Float]
+            if outFeature.dataType == .float32 {
+                let ptr = outFeature.dataPointer.bindMemory(to: Float.self, capacity: outFeature.count)
+                outFlat = Array(UnsafeBufferPointer(start: ptr, count: outFeature.count))
+            } else {
+                var arr = [Float](repeating: 0, count: outFeature.count)
+                for i in 0..<outFeature.count { arr[i] = outFeature[i].floatValue }
+                outFlat = arr
+            }
+            guard outFlat.count >= 4 * strideCh else { return nil }
+
+            // 4. 逆向 ISTFT 重建本块人声
+            for i in 0..<chunkAudioLen {
+                chunkVocL[i] = 0; chunkVocR[i] = 0; chunkNorm[i] = 0
+            }
+
+            for t in 0..<dimT {
+                let baseSample = t * mdxHop
+                // Left vocal ISTFT
+                for i in 0..<mdxNFFT { inRe[i] = 0; inIm[i] = 0 }
+                for k in 0..<dimF {
+                    let idx = k * dimT + t
+                    let re = outFlat[idx]
+                    let im = outFlat[strideCh + idx]
+                    inRe[k] = re; inIm[k] = im
+                    if k > 0 {
+                        inRe[mdxNFFT - k] = re
+                        inIm[mdxNFFT - k] = -im
+                    }
+                }
+                vDSP_DFT_Execute(invSetup, &inRe, &inIm, &outRe, &outIm)
+                for i in 0..<mdxNFFT {
+                    let w = hann[i]
+                    chunkVocL[baseSample + i] += outRe[i] * invScale * w
+                    chunkNorm[baseSample + i] += w * w
+                }
+
+                // Right vocal ISTFT
+                for i in 0..<mdxNFFT { inRe[i] = 0; inIm[i] = 0 }
+                for k in 0..<dimF {
+                    let idx = k * dimT + t
+                    let re = outFlat[2 * strideCh + idx]
+                    let im = outFlat[3 * strideCh + idx]
+                    inRe[k] = re; inIm[k] = im
+                    if k > 0 {
+                        inRe[mdxNFFT - k] = re
+                        inIm[mdxNFFT - k] = -im
+                    }
+                }
+                vDSP_DFT_Execute(invSetup, &inRe, &inIm, &outRe, &outIm)
+                for i in 0..<mdxNFFT {
+                    let w = hann[i]
+                    chunkVocR[baseSample + i] += outRe[i] * invScale * w
+                }
+            }
+
+            // 5. 三角窗平滑叠加到全曲人声缓冲，彻底消除块接缝
+            let copyLen = min(validSpan, totalSamples - chunkStart)
+            for i in 0..<copyLen {
+                let srcIdx = halfPad + i
+                let d = max(chunkNorm[srcIdx], 1e-5)
+                let vl = chunkVocL[srcIdx] / d
+                let vr = chunkVocR[srcIdx] / d
+                // 边缘平滑三角权重（中间权重 1.0，首尾向 0.02 平滑淡出）
+                let normPos = Double(i) / Double(max(1, validSpan - 1))
+                let triW = Float(max(0.02, 1.0 - abs(normPos * 2.0 - 1.0)))
+                let dst = chunkStart + i
+                outVocL[dst] += vl * triW
+                outVocR[dst] += vr * triW
+                outWeight[dst] += triW
+            }
+
+            chunkStart += stepAudioLen
+            stepIdx += 1
+            onProgress(min(0.99, Double(stepIdx) / Double(totalSteps)))
+        }
+
+        // 归一化叠加权重并相减得到无痕纯伴奏
+        var outAccL = [Float](repeating: 0, count: totalSamples)
+        var outAccR = [Float](repeating: 0, count: totalSamples)
+        for i in 0..<totalSamples {
+            let w = max(outWeight[i], 1e-5)
+            let vl = max(-1.0, min(1.0, (outVocL[i] / w) * compensate))
+            let vr = max(-1.0, min(1.0, (outVocR[i] / w) * compensate))
+            outVocL[i] = vl
+            outVocR[i] = vr
+            outAccL[i] = max(-1.0, min(1.0, left[i] - vl))
+            outAccR[i] = max(-1.0, min(1.0, right[i] - vr))
+        }
+
+        // 响度归一化让纯伴奏与纯人声均饱满清晰
+        Self.normalizeStereoLoudness(left: &outVocL, right: &outVocR, targetRms: 0.24, maxGain: 4.5)
+        Self.normalizeStereoLoudness(left: &outAccL, right: &outAccR, targetRms: 0.25, maxGain: 4.5)
+        onProgress(1.0)
+        return (outVocL, outVocR, outAccL, outAccR)
     }
 
     // MARK: - CoreML 模型查找（Bundle 或 Documents/Models）

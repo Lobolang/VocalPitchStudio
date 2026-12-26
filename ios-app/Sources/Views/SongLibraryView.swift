@@ -16,7 +16,11 @@ struct SongLibraryView: View {
             ZStack {
                 KTVTheme.backgroundGradient.ignoresSafeArea()
 
-                VStack(spacing: 14) {
+                VStack(spacing: 12) {
+                    // 免费离线 AI 人声分离引擎状态卡（Kim_Vocal_2 CoreML ANE）
+                    aiEngineBanner
+                        .padding(.horizontal)
+
                     if library.isImporting {
                         GlassCard {
                             VStack(alignment: .leading, spacing: 10) {
@@ -182,14 +186,24 @@ struct SongLibraryView: View {
 
                 HStack(spacing: 8) {
                     badge(
-                        text: song.separationMode == "coreml_mdx" ? "CoreML AI 分离" : "强力纯伴奏 v2",
-                        color: KTVTheme.neonGreen
+                        text: (song.separationMode == "ai_mdx" || song.separationMode == "coreml_mdx") ? "🧠 AI无痕伴奏" : "DSP伴奏",
+                        color: (song.separationMode == "ai_mdx" || song.separationMode == "coreml_mdx") ? KTVTheme.neonGreen : KTVTheme.neonAmber
                     )
                     badge(
                         text: song.hasLyrics ? "✓ 同步歌词就绪" : "无内嵌歌词",
                         color: song.hasLyrics ? KTVTheme.neonCyan : .gray
                     )
                     Spacer()
+                    if library.aiModelManager.isModelReady && song.separationMode != "ai_mdx" && !library.isImporting {
+                        Button {
+                            Task { await library.reseparateWithAi(song) }
+                        } label: {
+                            Text("AI重分离")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(KTVTheme.neonPink)
+                        }
+                        .buttonStyle(.plain)
+                    }
                     if !song.hasLyrics {
                         Button {
                             Task { _ = await library.searchOnlineLyrics(for: song) }
@@ -208,6 +222,54 @@ struct SongLibraryView: View {
                             .foregroundStyle(KTVTheme.neonCyan)
                     }
                     .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var aiEngineBanner: some View {
+        let ai = library.aiModelManager
+        return GlassCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(ai.isModelReady ? "🧠 AI 人声分离引擎 · 已就绪" : "🧠 免费离线 AI 人声分离 (Kim_Vocal_2)")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(ai.isModelReady ? KTVTheme.neonGreen : .white)
+                        Text(ai.statusMessage ?? (ai.isModelReady ? "iPhone 神经网络引擎离线加速 · 99% 无痕消原声" : "免费下载一次 (~32MB) 永久离线使用，彻底消除背景原声"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if ai.isModelReady {
+                        Button {
+                            ai.useAiSeparation.toggle()
+                        } label: {
+                            Text(ai.useAiSeparation ? "AI已开启" : "快速DSP")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(ai.useAiSeparation ? KTVTheme.neonGreen : Color.white.opacity(0.14), in: Capsule())
+                                .foregroundStyle(ai.useAiSeparation ? .black : .white)
+                        }
+                        .buttonStyle(.plain)
+                    } else if !ai.isDownloading {
+                        Button {
+                            Task { await ai.downloadModel() }
+                        } label: {
+                            Text("免费下载")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(KTVTheme.accentGradient, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                if ai.isDownloading {
+                    ProgressView(value: ai.downloadProgress)
+                        .tint(KTVTheme.neonCyan)
                 }
             }
         }

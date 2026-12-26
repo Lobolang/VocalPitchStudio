@@ -10,6 +10,7 @@ public final class SongLibraryStore {
     public var isImporting: Bool = false
     public var importProgress: SeparationProgress = SeparationProgress(stage: "", fraction: 0)
     public var errorMessage: String?
+    public let aiModelManager = AIModelManager()
 
     private let separationService = CoreMLSeparationService()
     private let fm = FileManager.default
@@ -119,8 +120,9 @@ public final class SongLibraryStore {
             // 1. 优先读文件内嵌歌词，若无则自动联网匹配免费精准同步歌词 (LRCLIB)
             let preEmbedded = await LRCParser.extractEmbeddedLyrics(from: localCopy)
 
-            // 后台线程执行高耗时 STFT/CoreML 人声分离与参考 F0 提取
+            // 后台线程执行高耗时 AI CoreML / STFT 人声分离与参考 F0 提取
             let service = separationService
+            let activeAiURL = aiModelManager.activeModelURL()
             var analysis = try await Task.detached(priority: .userInitiated) { [weak self] in
                 let owner = self
                 return try await service.processImportedSong(
@@ -128,7 +130,8 @@ public final class SongLibraryStore {
                     songId: songId,
                     title: title,
                     outputDirectory: destDir,
-                    lrc: preEmbedded
+                    lrc: preEmbedded,
+                    aiModelURL: activeAiURL
                 ) { prog in
                     Task { @MainActor in
                         owner?.importProgress = prog
@@ -250,6 +253,63 @@ public final class SongLibraryStore {
         let url = reportsRootURL.appendingPathComponent("\(report.id).json")
         try? fm.removeItem(at: url)
         loadReports()
+    }
+
+    /// 为曲库中已有歌曲一键使用本地免费 AI 模型重新分离人声与纯伴奏
+    public func reseparateWithAi(_ song: SongPackage) async {
+        guard let activeAiURL = aiModelManager.activeModelURL() else {
+            errorMessage = "请先点击顶部按钮免费下载离线 AI 人声分离模型"
+            return
+        }
+        let destDir = songDirectory(for: song.id)
+        guard let files = try? fm.contentsOfDirectory(at: destDir, includingPropertiesForKeys: nil),
+              let original = files.first(where: { $0.lastPathComponent.hasPrefix("original.") }) else {
+            errorMessage = "未找到原音频文件，请重新导入该歌曲"
+            return
+        }
+
+        isImporting = true
+        errorMessage = nil
+        importProgress = SeparationProgress(stage: "准备 AI 神经网络重分离...", fraction: 0.05)
+
+        do {
+            let existingLrc = loadLyrics(for: song.id)
+            let service = separationService
+            var analysis = try await Task.detached(priority: .userInitiated) { [weak self] in
+                let owner = self
+                return try await service.processImportedSong(
+                    sourceURL: original,
+                    songId: song.id,
+                    title: song.title,
+                    outputDirectory: destDir,
+                    lrc: existingLrc,
+                    aiModelURL: activeAiURL
+                ) { prog in
+                    Task { @MainActor in
+                        owner?.importProgress = prog
+                    }
+                }
+            }.value
+
+            if let lrc = existingLrc, !lrc.lines.isEmpty {
+                analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
+                    analysis.phrases, lrc: lrc, duration: analysis.duration
+                )
+                let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
+                try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
+            }
+
+            var updated = song
+            updated.separationMode = analysis.separationMode
+            updated.estimatedKey = analysis.estimatedKey
+            updated.estimatedBpm = analysis.estimatedBpm
+            let metaURL = destDir.appendingPathComponent("meta.json")
+            try JSONEncoder().encode(updated).write(to: metaURL, options: .atomic)
+            loadSongs()
+        } catch {
+            errorMessage = "AI 重分离失败：\(error.localizedDescription)"
+        }
+        isImporting = false
     }
 
     public func deleteAllReports() {
