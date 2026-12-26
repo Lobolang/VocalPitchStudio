@@ -197,9 +197,9 @@ public final class AudioEngineManager {
             engine.prepare()
             try engine.start()
 
-            accompanimentPlayer.scheduleFile(accFile, at: nil)
+            accompanimentPlayer.scheduleFile(accFile, at: nil, completionHandler: nil)
             if let vFile = vocalGuideFile {
-                vocalGuidePlayer.scheduleFile(vFile, at: nil)
+                vocalGuidePlayer.scheduleFile(vFile, at: nil, completionHandler: nil)
             }
 
             // 同一个渲染时刻同步起播双轨，保证原唱与伴奏 0 采样偏移
