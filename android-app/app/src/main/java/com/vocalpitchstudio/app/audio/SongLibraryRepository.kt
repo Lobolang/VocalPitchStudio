@@ -22,6 +22,7 @@ import java.util.UUID
  */
 class SongLibraryRepository(private val context: Context) {
     private val gson = Gson()
+    val aiModelManager = AIModelManager(context)
     private val songsRoot = File(context.filesDir, "songs").apply { mkdirs() }
     private val reportsRoot = File(context.filesDir, "reports").apply { mkdirs() }
 
@@ -96,7 +97,8 @@ class SongLibraryRepository(private val context: Context) {
                 songId = songId,
                 title = title,
                 outputDir = dir,
-                preEmbeddedLrc = preEmbedded
+                preEmbeddedLrc = preEmbedded,
+                aiModelFile = aiModelManager.activeModelFileOrNull()
             ) { prog ->
                 _importProgress.value = prog
             }
@@ -180,6 +182,52 @@ class SongLibraryRepository(private val context: Context) {
     fun deleteReport(report: VocalReport) {
         File(reportsRoot, "${report.id}.json").delete()
         reloadAll()
+    }
+
+    suspend fun reseparateWithAi(song: SongPackage) = withContext(Dispatchers.IO) {
+        val aiFile = aiModelManager.activeModelFileOrNull()
+        if (aiFile == null) {
+            _errorMessage.value = "请先点击顶部按钮下载免费离线 AI 人声分离模型"
+            return@withContext
+        }
+        val dir = songDir(song.id)
+        val original = dir.listFiles()?.firstOrNull { it.name.startsWith("original.") }
+        if (original == null) {
+            _errorMessage.value = "未找到原音频文件，请重新导入该歌曲"
+            return@withContext
+        }
+        _isImporting.value = true
+        _errorMessage.value = null
+        try {
+            val existingLrc = loadLyrics(song.id)
+            val (analysis, lrc) = SongSeparationService.processImportedSong(
+                sourceFile = original,
+                songId = song.id,
+                title = song.title,
+                outputDir = dir,
+                preEmbeddedLrc = existingLrc,
+                aiModelFile = aiFile
+            ) { prog -> _importProgress.value = prog }
+
+            File(dir, "reference_analysis.json").writeText(gson.toJson(analysis))
+            var hasLrc = song.hasLyrics
+            if (lrc != null && lrc.lines.isNotEmpty()) {
+                hasLrc = true
+                lyricsFile(song.id).writeText(LRCParser.serialize(lrc))
+            }
+            val updated = song.copy(
+                separationMode = analysis.separationMode,
+                hasLyrics = hasLrc,
+                estimatedKey = analysis.estimatedKey,
+                estimatedBpm = analysis.estimatedBpm
+            )
+            File(dir, "meta.json").writeText(gson.toJson(updated))
+            reloadAll()
+        } catch (e: Throwable) {
+            _errorMessage.value = "AI 重分离失败：${e.message}"
+        } finally {
+            _isImporting.value = false
+        }
     }
 
     fun deleteAllReports() {

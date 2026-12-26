@@ -53,6 +53,7 @@ object SongSeparationService {
         title: String,
         outputDir: File,
         preEmbeddedLrc: LRCLyrics? = null,
+        aiModelFile: File? = null,
         onProgress: (SeparationProgress) -> Unit
     ): Pair<ReferenceAnalysis, LRCLyrics?> {
         outputDir.mkdirs()
@@ -64,19 +65,37 @@ object SongSeparationService {
         try {
             onProgress(SeparationProgress("正在流式解码音频 (支持 MP3/FLAC/WAV)...", 0.06f))
             val (sampleRate, totalFrames) = decodeToStereoPcm16File(sourceFile, tempDecodedPcm) { p ->
-                onProgress(SeparationProgress("正在流式解码音频...", 0.06f + p * 0.16f))
+                onProgress(SeparationProgress("正在流式解码音频...", 0.06f + p * 0.14f))
             }
             require(totalFrames > N_FFT) { "音频时长过短或解码失败" }
 
-            onProgress(SeparationProgress("正在强力过滤背景音乐分离人声...", 0.24f))
-            val stats = separateStreamingSTFT(
-                inputPcm = tempDecodedPcm,
-                outVocPcm = tempVocRaw,
-                outAccPcm = tempAccRaw,
-                sampleRate = sampleRate,
-                totalFrames = totalFrames
-            ) { p ->
-                onProgress(SeparationProgress("正在强力过滤背景音乐分离人声...", 0.24f + p * 0.42f))
+            var usedAi = false
+            val stats = if (aiModelFile != null && aiModelFile.exists()) {
+                onProgress(SeparationProgress("AI 神经网络离线人声分离中 (Kim_Vocal_2)...", 0.22f))
+                try {
+                    val aiStats = MdxNetSeparator.separateStreaming(
+                        modelFile = aiModelFile,
+                        inputPcm = tempDecodedPcm,
+                        outVocPcm = tempVocRaw,
+                        outAccPcm = tempAccRaw,
+                        sampleRate = sampleRate,
+                        totalFrames = totalFrames
+                    ) { p ->
+                        onProgress(SeparationProgress("AI 神经网络离线人声分离中 (Kim_Vocal_2)...", 0.22f + p * 0.44f))
+                    }
+                    usedAi = true
+                    aiStats
+                } catch (_: Throwable) {
+                    onProgress(SeparationProgress("AI 分离回退至快速 DSP 分离...", 0.24f))
+                    separateStreamingSTFT(tempDecodedPcm, tempVocRaw, tempAccRaw, sampleRate, totalFrames) { p ->
+                        onProgress(SeparationProgress("正在强力过滤背景音乐分离人声...", 0.24f + p * 0.42f))
+                    }
+                }
+            } else {
+                onProgress(SeparationProgress("正在强力过滤背景音乐分离人声...", 0.24f))
+                separateStreamingSTFT(tempDecodedPcm, tempVocRaw, tempAccRaw, sampleRate, totalFrames) { p ->
+                    onProgress(SeparationProgress("正在强力过滤背景音乐分离人声...", 0.24f + p * 0.42f))
+                }
             }
             tempDecodedPcm.delete()
 
@@ -124,7 +143,7 @@ object SongSeparationService {
                 hopSeconds = f0HopSec,
                 estimatedBpm = estimateBpmFromEnv(stats.vocBlockEnvs, blockSec = 0.04),
                 estimatedKey = estimateKey(rawFrames),
-                separationMode = "dsp_offline_v2",
+                separationMode = if (usedAi) "ai_mdx" else "dsp_offline_v2",
                 frames = rawFrames,
                 phrases = finalPhrases
             )
@@ -138,7 +157,7 @@ object SongSeparationService {
         }
     }
 
-    private data class StreamingStats(
+    data class StreamingStats(
         val vocRms: Float,
         val accRms: Float,
         val vocBlockDbs: DoubleArray,

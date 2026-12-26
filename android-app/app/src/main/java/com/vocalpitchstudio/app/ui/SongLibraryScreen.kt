@@ -48,6 +48,11 @@ fun SongLibraryScreen(
     val isImporting by repo.isImporting.collectAsState()
     val progress by repo.importProgress.collectAsState()
     val errorMsg by repo.errorMessage.collectAsState()
+    val aiReady by repo.aiModelManager.isModelReady.collectAsState()
+    val aiEnabled by repo.aiModelManager.useAiSeparation.collectAsState()
+    val aiDownloading by repo.aiModelManager.isDownloading.collectAsState()
+    val aiDownloadProg by repo.aiModelManager.downloadProgress.collectAsState()
+    val aiStatus by repo.aiModelManager.statusMessage.collectAsState()
     val scope = rememberCoroutineScope()
 
     var lrcTargetSong by remember { mutableStateOf<SongPackage?>(null) }
@@ -91,6 +96,64 @@ fun SongLibraryScreen(
                     }
                     .padding(horizontal = 14.dp, vertical = 7.dp)
             )
+        }
+
+        // 离线免费 AI 人声分离引擎状态卡（Kim_Vocal_2 FP16 ONNX）
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            if (aiReady) "🧠 AI 人声分离引擎 · 已就绪" else "🧠 免费离线 AI 人声分离 (Kim_Vocal_2)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (aiReady) KTVColors.NeonGreen else Color.White
+                        )
+                        Text(
+                            aiStatus ?: if (aiReady) "99% 无痕消原声 · 永久离线零费用" else "下载一次 (~32MB) 永久离线使用，彻底消除背景原声",
+                            fontSize = 10.5.sp,
+                            color = KTVColors.TextSecondary
+                        )
+                    }
+                    if (aiReady) {
+                        Text(
+                            if (aiEnabled) "AI已开启" else "快速DSP",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (aiEnabled) Color.Black else Color.White,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (aiEnabled) KTVColors.NeonGreen else Color.White.copy(alpha = 0.14f))
+                                .clickable { repo.aiModelManager.toggleUseAi() }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    } else if (!aiDownloading) {
+                        Text(
+                            "免费下载",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(KTVColors.AccentBrush)
+                                .clickable { scope.launch { repo.aiModelManager.downloadModel() } }
+                                .padding(horizontal = 11.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+                if (aiDownloading) {
+                    LinearProgressIndicator(
+                        progress = { aiDownloadProg.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                        color = KTVColors.NeonCyan,
+                        trackColor = Color.White.copy(alpha = 0.12f)
+                    )
+                }
+            }
         }
 
         if (isImporting) {
@@ -188,9 +251,23 @@ fun SongLibraryScreen(
                                         if (song.hasLyrics) "✓ 同步歌词就绪" else "无内嵌歌词",
                                         if (song.hasLyrics) KTVColors.NeonCyan else KTVColors.TextSecondary
                                     )
-                                    SmallTag("强力纯伴奏 v2", KTVColors.NeonGreen)
+                                    SmallTag(
+                                        if (song.separationMode == "ai_mdx") "🧠 AI无痕伴奏" else "DSP伴奏",
+                                        if (song.separationMode == "ai_mdx") KTVColors.NeonGreen else KTVColors.NeonAmber
+                                    )
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (aiReady && song.separationMode != "ai_mdx" && !isImporting) {
+                                        Text(
+                                            "AI重分离",
+                                            fontSize = 12.sp,
+                                            color = KTVColors.NeonPink,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.clickable {
+                                                scope.launch { repo.reseparateWithAi(song) }
+                                            }
+                                        )
+                                    }
                                     if (!song.hasLyrics) {
                                         Text(
                                             "搜歌词",
