@@ -114,16 +114,17 @@ public final class SongLibraryStore {
 
             // 后台线程执行高耗时 STFT/CoreML 人声分离与参考 F0 提取
             let service = separationService
-            let analysis = try await Task.detached(priority: .userInitiated) {
-                try await service.processImportedSong(
+            let analysis = try await Task.detached(priority: .userInitiated) { [weak self] in
+                let owner = self
+                return try await service.processImportedSong(
                     sourceURL: localCopy,
                     songId: songId,
                     title: title,
                     outputDirectory: destDir,
                     lrc: nil
-                ) { [weak self] prog in
-                    Task { @MainActor [weak self] in
-                        self?.importProgress = prog
+                ) { prog in
+                    Task { @MainActor in
+                        owner?.importProgress = prog
                     }
                 }
             }.value

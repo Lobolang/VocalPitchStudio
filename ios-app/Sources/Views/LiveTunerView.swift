@@ -22,7 +22,7 @@ struct LiveTunerView: View {
                                         systemImage: audio.isRunning ? "mic.fill" : "mic.slash"
                                     )
                                     .font(.caption.weight(.medium))
-                                    .foregroundStyle(audio.isRunning ? KTVTheme.neonGreen : .secondary)
+                                    .foregroundStyle(audio.isRunning ? KTVTheme.neonGreen : Color.secondary)
                                     Spacer()
                                     if audio.currentPitchFrame.isVoiced {
                                         Text(String(format: "%.1f Hz", audio.currentPitchFrame.frequency))
@@ -78,7 +78,7 @@ struct LiveTunerView: View {
                                         Spacer()
                                         Text(frame.isVoiced ? String(format: "%+.0f 音分", cents) : "标准 0¢")
                                             .font(.caption.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(frame.isVoiced ? KTVTheme.color(forCentError: abs(cents)) : .secondary)
+                                            .foregroundStyle(frame.isVoiced ? KTVTheme.color(forCentError: abs(cents)) : Color.secondary)
                                         Spacer()
                                         Text("偏高 +50¢").font(.caption2).foregroundStyle(.secondary)
                                     }

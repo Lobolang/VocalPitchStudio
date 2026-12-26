@@ -29,6 +29,8 @@ jobs:
       - name: Run iOS Unit Tests on Simulator
         working-directory: ios-app
         run: |
+          set +e
+          set -o pipefail
           SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; sims=[x['udid'] for k,v in sorted(d.items(), reverse=True) if 'iOS' in k for x in v if x.get('isAvailable') and 'iPhone' in x.get('name','')]; print(sims[0] if sims else '')")
           echo "Using Simulator UDID: $SIM_ID"
           if [ -n "$SIM_ID" ]; then
@@ -36,7 +38,12 @@ jobs:
               -project VocalPitchStudio.xcodeproj \
               -scheme VocalPitchStudio \
               -destination "id=$SIM_ID" \
-              CODE_SIGNING_ALLOWED=NO
+              CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log
+            STATUS=$?
+            if [ $STATUS -ne 0 ]; then
+              grep -E "error:|FAILED|fatal:" test.log | head -n 25 | while IFS= read -r line; do echo "::error::$line"; done
+              exit $STATUS
+            fi
           else
             echo "No iPhone simulator found, skipping unit test step"
           fi
@@ -44,6 +51,8 @@ jobs:
       - name: Build Unsigned Release App for iPhone (arm64)
         working-directory: ios-app
         run: |
+          set +e
+          set -o pipefail
           xcodebuild build \
             -project VocalPitchStudio.xcodeproj \
             -scheme VocalPitchStudio \
@@ -54,7 +63,12 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
+            AD_HOC_CODE_SIGNING_ALLOWED=YES 2>&1 | tee build.log
+          STATUS=$?
+          if [ $STATUS -ne 0 ]; then
+            grep -E "error:|fatal:" build.log | head -n 25 | while IFS= read -r line; do echo "::error::$line"; done
+            exit $STATUS
+          fi
 
       - name: Package VocalPitchStudio-unsigned.ipa
         working-directory: ios-app

@@ -111,7 +111,8 @@ struct SingStudioView: View {
     }
 
     private var topBar: some View {
-        HStack {
+        @Bindable var audioBinding = audio
+        return HStack {
             Button {
                 audio.stop()
                 dismiss()
@@ -136,7 +137,7 @@ struct SingStudioView: View {
             }
             Spacer()
 
-            Picker("收音模式", selection: Bindable(audio).routingMode) {
+            Picker("收音模式", selection: $audioBinding.routingMode) {
                 ForEach(AudioRoutingMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
                 }
@@ -200,7 +201,8 @@ struct SingStudioView: View {
     }
 
     private var mixerConsole: some View {
-        GlassCard {
+        @Bindable var audioBinding = audio
+        return GlassCard {
             VStack(spacing: 12) {
                 HStack(spacing: 10) {
                     // 原唱/伴奏切换
@@ -241,7 +243,7 @@ struct SingStudioView: View {
                     Button { audio.pitchShiftSemitones = max(-6, audio.pitchShiftSemitones - 1) } label: {
                         Image(systemName: "minus.circle")
                     }
-                    Slider(value: Bindable(audio).pitchShiftSemitones, in: -6...6, step: 1)
+                    Slider(value: $audioBinding.pitchShiftSemitones, in: -6...6, step: 1)
                         .tint(KTVTheme.neonCyan)
                     Button { audio.pitchShiftSemitones = min(6, audio.pitchShiftSemitones + 1) } label: {
                         Image(systemName: "plus.circle")
@@ -257,7 +259,7 @@ struct SingStudioView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(width: 44, alignment: .leading)
-                    Slider(value: Bindable(audio).playbackRate, in: 0.75...1.25, step: 0.05)
+                    Slider(value: $audioBinding.playbackRate, in: 0.75...1.25, step: 0.05)
                         .tint(KTVTheme.neonPink)
                     Text(String(format: "%.2fx", audio.playbackRate))
                         .font(.caption.monospacedDigit().bold())
