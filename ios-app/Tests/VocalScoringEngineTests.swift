@@ -132,4 +132,17 @@ final class VocalScoringEngineTests: XCTestCase {
         XCTAssertTrue(softFrame.isVoiced)
         XCTAssertLessThan(abs(1200.0 * log2(softFrame.frequency / falsettoHz)), 8.0)
     }
+
+    func testOnlineMusicSearchJSONParsing() {
+        let json = """
+        [
+            {"id":"25642214","name":"爱错","artist":["王力宏"],"album":"心中的日月","url_id":"25642214","lyric_id":"25642214","source":"netease"}
+        ]
+        """.data(using: .utf8)!
+        let items = OnlineMusicService.parseSearchJSON(json, defaultSource: "netease")
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items[0].name, "爱错")
+        XCTAssertEqual(items[0].artist, "王力宏")
+        XCTAssertEqual(items[0].urlId, "25642214")
+    }
 }

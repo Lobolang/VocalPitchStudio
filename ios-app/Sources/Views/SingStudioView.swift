@@ -29,6 +29,7 @@ struct SingStudioView: View {
     @State private var finishedReport: VocalReport?
     @State private var isDraggingSlider: Bool = false
     @State private var sliderTime: Double = 0.0
+    @State private var wasPlayingBeforeScrub: Bool = false
     @State private var showFullscreenRoll: Bool = false
     @State private var showLyricJumpSheet: Bool = false
 
@@ -56,7 +57,8 @@ struct SingStudioView: View {
                             keyTransposeSemitones: Double(audio.pitchShiftSemitones),
                             allowOctaveShift: allowOctaveShift,
                             isFullscreen: false,
-                            onSeek: { target in performSeek(to: target) },
+                            onScrubStart: { beginKtvScrub() },
+                            onSeek: { target in finishKtvScrub(to: target) },
                             onToggleFullscreen: { showFullscreenRoll = true }
                         )
                         .frame(maxHeight: 225)
@@ -364,9 +366,12 @@ struct SingStudioView: View {
                     ),
                     in: 0...totalDur,
                     onEditingChanged: { editing in
-                        isDraggingSlider = editing
-                        if !editing {
-                            performSeek(to: sliderTime)
+                        if editing {
+                            isDraggingSlider = true
+                            beginKtvScrub()
+                        } else {
+                            isDraggingSlider = false
+                            finishKtvScrub(to: sliderTime)
                         }
                     }
                 )
@@ -603,6 +608,21 @@ struct SingStudioView: View {
         }
     }
 
+    private func beginKtvScrub() {
+        wasPlayingBeforeScrub = audio.isPlayingSong && !audio.isPaused
+        if wasPlayingBeforeScrub {
+            audio.pauseSingAlong()
+        }
+    }
+
+    private func finishKtvScrub(to targetSeconds: Double) {
+        performSeek(to: targetSeconds)
+        if wasPlayingBeforeScrub && audio.isPlayingSong && audio.isPaused {
+            audio.resumeSingAlong()
+        }
+        wasPlayingBeforeScrub = false
+    }
+
     private func performSeek(to targetSeconds: Double) {
         let dur = max(1.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
         let clamped = max(0.0, min(dur - 0.15, targetSeconds))
@@ -677,7 +697,8 @@ struct SingStudioView: View {
                     keyTransposeSemitones: Double(audio.pitchShiftSemitones),
                     allowOctaveShift: allowOctaveShift,
                     isFullscreen: true,
-                    onSeek: { target in performSeek(to: target) },
+                    onScrubStart: { beginKtvScrub() },
+                    onSeek: { target in finishKtvScrub(to: target) },
                     onToggleFullscreen: { showFullscreenRoll = false }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

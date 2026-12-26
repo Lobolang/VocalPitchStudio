@@ -17,6 +17,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,12 +53,16 @@ fun LiveTunerScreen(
     val hasLiveRec by audio.hasLiveRecording.collectAsState()
     val isPlayingLive by audio.isPlayingLiveRecording.collectAsState()
     val livePlayTime by audio.livePlaybackTime.collectAsState()
+    val liveRecDur by audio.liveRecordingDuration.collectAsState()
     val frame by audio.currentFrame.collectAsState()
     val history by audio.pitchHistory.collectAsState()
     val errorMsg by audio.errorMessage.collectAsState()
 
     var minMidi by remember { mutableStateOf<Double?>(null) }
     var maxMidi by remember { mutableStateOf<Double?>(null) }
+    var wasPlayingBeforeScrub by remember { mutableStateOf(false) }
+    var isScrubbingLiveSlider by remember { mutableStateOf(false) }
+    var liveSliderVal by remember { mutableStateOf(0.0) }
 
     LaunchedEffect(frame) {
         if (frame.isVoiced && frame.midi > 0.0) {
@@ -225,11 +231,76 @@ fun LiveTunerScreen(
             InteractivePitchTimeline(
                 frames = history,
                 isLive = isRunning,
-                playbackTime = livePlayTime,
+                playbackTime = if (isRunning) null else (if (isScrubbingLiveSlider) liveSliderVal else livePlayTime),
+                onScrubStart = {
+                    if (!isRunning && hasLiveRec) {
+                        wasPlayingBeforeScrub = isPlayingLive
+                        audio.pauseLiveRecordingPlayback()
+                    }
+                },
+                onScrubChange = { t ->
+                    liveSliderVal = t
+                    audio.previewLivePlaybackTime(t)
+                },
+                onScrubEnd = { t ->
+                    audio.seekLiveRecording(t, resume = wasPlayingBeforeScrub)
+                },
+                onTapSeek = { t ->
+                    if (!isRunning && hasLiveRec) {
+                        audio.seekLiveRecording(t, resume = isPlayingLive)
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(250.dp)
             )
+
+            // 练声仪临时录音紧凑回放进度条（拖动即自动暂停，松手精准定位）
+            if (!isRunning && hasLiveRec) {
+                val totalDur = max(0.5, max(liveRecDur, history.lastOrNull()?.time ?: 0.5))
+                val shownT = if (isScrubbingLiveSlider) liveSliderVal else (livePlayTime ?: 0.0)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(KTVColors.NeonAmber.copy(alpha = 0.24f))
+                            .clickable { audio.toggleLiveRecordingPlayback() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(if (isPlayingLive) "⏸" else "▶", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonAmber)
+                    }
+                    Text(fmtTunerClock(shownT), fontSize = 10.sp, color = Color.White.copy(alpha = 0.85f))
+                    Slider(
+                        value = shownT.toFloat().coerceIn(0f, totalDur.toFloat()),
+                        onValueChange = { v ->
+                            if (!isScrubbingLiveSlider) {
+                                wasPlayingBeforeScrub = isPlayingLive
+                                isScrubbingLiveSlider = true
+                                audio.pauseLiveRecordingPlayback()
+                            }
+                            liveSliderVal = v.toDouble()
+                            audio.previewLivePlaybackTime(v.toDouble())
+                        },
+                        onValueChangeFinished = {
+                            isScrubbingLiveSlider = false
+                            audio.seekLiveRecording(liveSliderVal, resume = wasPlayingBeforeScrub)
+                        },
+                        valueRange = 0f..totalDur.toFloat(),
+                        modifier = Modifier.weight(1f).height(24.dp),
+                        colors = SliderDefaults.colors(thumbColor = KTVColors.NeonAmber, activeTrackColor = KTVColors.NeonAmber)
+                    )
+                    Text(fmtTunerClock(totalDur), fontSize = 10.sp, color = KTVColors.TextSecondary)
+                }
+            }
         }
 
         // 3. 底部等高三卡
@@ -273,7 +344,7 @@ fun LiveTunerScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        if (isPlayingLive) "■ 停止回放" else "▶ 回放本次",
+                        if (isPlayingLive) "⏸ 暂停回放" else "▶ 回放本次",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = playColor
@@ -323,4 +394,9 @@ private fun TunerStatCard(title: String, value: String, valueColor: Color, modif
             Text(value, fontSize = 19.sp, fontWeight = FontWeight.Black, color = valueColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
+}
+
+private fun fmtTunerClock(sec: Double): String {
+    val s = sec.toInt().coerceAtLeast(0)
+    return "${s / 60}:${String.format("%02d", s % 60)}"
 }

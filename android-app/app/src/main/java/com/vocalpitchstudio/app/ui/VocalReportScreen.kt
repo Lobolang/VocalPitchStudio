@@ -106,6 +106,7 @@ fun VocalReportScreen(
     var focusTime by remember { mutableStateOf<Double?>(playbackTime) }
     var isScrubbingBar by remember { mutableStateOf(false) }
     var scrubBarTime by remember { mutableDoubleStateOf(playbackTime) }
+    var wasPlayingBeforeScrub by remember { mutableStateOf(false) }
 
     val totalDuration = max(
         1.0,
@@ -402,12 +403,17 @@ fun VocalReportScreen(
                             Slider(
                                 value = shownT.toFloat().coerceIn(0f, totalDuration.toFloat()),
                                 onValueChange = { v ->
-                                    isScrubbingBar = true
+                                    if (!isScrubbingBar) {
+                                        wasPlayingBeforeScrub = isPlaying
+                                        isScrubbingBar = true
+                                        pausePlayback()
+                                    }
                                     scrubBarTime = v.toDouble()
+                                    playbackTime = v.toDouble()
                                 },
                                 onValueChangeFinished = {
                                     isScrubbingBar = false
-                                    seekTo(scrubBarTime, autoPlay = isPlaying)
+                                    seekTo(scrubBarTime, autoPlay = wasPlayingBeforeScrub)
                                 },
                                 valueRange = 0f..totalDuration.toFloat(),
                                 modifier = Modifier.weight(1f).height(24.dp),
@@ -471,13 +477,19 @@ fun VocalReportScreen(
                         playbackTime = shownT,
                         showOriginal = showOriginal,
                         showMine = showMine,
-                        onSeek = { targetT, shouldPlay ->
-                            if (shouldPlay) {
-                                seekTo(targetT, autoPlay = canPlayAny)
-                            } else {
-                                playbackTime = targetT
-                                if (isPlaying) syncPlayersTo(targetT, startPlaying = true)
-                            }
+                        onScrubStart = {
+                            wasPlayingBeforeScrub = isPlaying
+                            pausePlayback()
+                        },
+                        onScrubChange = { targetT ->
+                            playbackTime = targetT
+                            scrubBarTime = targetT
+                        },
+                        onScrubEnd = { targetT ->
+                            seekTo(targetT, autoPlay = wasPlayingBeforeScrub)
+                        },
+                        onTapSeek = { targetT ->
+                            seekTo(targetT, autoPlay = canPlayAny)
                         },
                         modifier = Modifier
                             .fillMaxWidth()

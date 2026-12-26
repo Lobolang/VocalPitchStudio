@@ -13,6 +13,7 @@ struct PitchRollCanvasView: View {
     let keyTransposeSemitones: Double
     let allowOctaveShift: Bool
     let isFullscreen: Bool
+    let onScrubStart: (() -> Void)?
     let onSeek: ((Double) -> Void)?
     let onToggleFullscreen: (() -> Void)?
 
@@ -37,6 +38,7 @@ struct PitchRollCanvasView: View {
         keyTransposeSemitones: Double,
         allowOctaveShift: Bool,
         isFullscreen: Bool = false,
+        onScrubStart: (() -> Void)? = nil,
         onSeek: ((Double) -> Void)? = nil,
         onToggleFullscreen: (() -> Void)? = nil
     ) {
@@ -47,6 +49,7 @@ struct PitchRollCanvasView: View {
         self.keyTransposeSemitones = keyTransposeSemitones
         self.allowOctaveShift = allowOctaveShift
         self.isFullscreen = isFullscreen
+        self.onScrubStart = onScrubStart
         self.onSeek = onSeek
         self.onToggleFullscreen = onToggleFullscreen
     }
@@ -268,11 +271,17 @@ struct PitchRollCanvasView: View {
                         context.stroke(path, with: .color(goldenYellow), style: StrokeStyle(lineWidth: 3.4, lineCap: .round, lineJoin: .round))
                     }
 
-                    // 8. 播放头竖线
+                    // 8. 播放头竖线 + 顶部可拖动圆点手柄
                     var playhead = Path()
                     playhead.move(to: CGPoint(x: playheadX, y: 0))
                     playhead.addLine(to: CGPoint(x: playheadX, y: size.height))
-                    context.stroke(playhead, with: .color(.white.opacity(0.75)), lineWidth: 1.5)
+                    context.stroke(playhead, with: .color(scrubPreviewTime != nil ? goldenYellow : .white.opacity(0.82)), lineWidth: scrubPreviewTime != nil ? 2.6 : 1.7)
+                    if onSeek != nil {
+                        let hr: CGFloat = scrubPreviewTime != nil ? 6.5 : 5.0
+                        let knob = Path(ellipseIn: CGRect(x: playheadX - hr, y: 3, width: hr * 2, height: hr * 2))
+                        context.fill(knob, with: .color(goldenYellow))
+                        context.stroke(knob, with: .color(.white), lineWidth: 1.4)
+                    }
 
                     // 9. 当前实时发声亮点 + 横向虚线直指 Y 轴 + 浮动 Key/音分徽章
                     if let active = activeUserPt {
@@ -306,8 +315,10 @@ struct PitchRollCanvasView: View {
                     DragGesture(minimumDistance: 6)
                         .onChanged { val in
                             if dragAxis == .undecided {
-                                if abs(val.translation.width) > abs(val.translation.height) * 1.15 && onSeek != nil && duration > 1.0 {
+                                let nearPlayhead = abs(val.startLocation.x - playheadX) <= 32
+                                if (nearPlayhead || abs(val.translation.width) > abs(val.translation.height) * 1.15) && onSeek != nil && duration > 1.0 {
                                     dragAxis = .horizontal
+                                    onScrubStart?()
                                 } else {
                                     dragAxis = .vertical
                                     dragStartShift = manualVerticalShift

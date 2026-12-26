@@ -15,7 +15,10 @@ struct InteractivePitchTimelineView: View {
     let showOriginal: Bool
     let showMine: Bool
     let isFullscreenInstance: Bool
-    let onSeek: ((Double, Bool) -> Void)?  // (targetTime, autoPlay)
+    let onScrubStart: (() -> Void)?
+    let onScrubChange: ((Double) -> Void)?
+    let onScrubEnd: ((Double) -> Void)?
+    let onTapSeek: ((Double) -> Void)?
 
     @State private var viewportEndTime: Double = 10.0
     @State private var viewportCenterMidi: Double = 60.0
@@ -24,6 +27,8 @@ struct InteractivePitchTimelineView: View {
     @State private var isAutoPitchCenter: Bool = true
     @State private var dragStartEndTime: Double?
     @State private var dragStartCenterMidi: Double?
+    @State private var isScrubbingPlayhead: Bool = false
+    @State private var lastScrubTime: Double?
     @State private var showFullscreenModal: Bool = false
 
     private let visibleWindowSec: Double = 10.0
@@ -43,7 +48,10 @@ struct InteractivePitchTimelineView: View {
         showOriginal: Bool = true,
         showMine: Bool = true,
         isFullscreenInstance: Bool = false,
-        onSeek: ((Double, Bool) -> Void)? = nil
+        onScrubStart: (() -> Void)? = nil,
+        onScrubChange: ((Double) -> Void)? = nil,
+        onScrubEnd: ((Double) -> Void)? = nil,
+        onTapSeek: ((Double) -> Void)? = nil
     ) {
         self.frames = frames
         self.referenceFrames = referenceFrames
@@ -55,7 +63,10 @@ struct InteractivePitchTimelineView: View {
         self.showOriginal = showOriginal
         self.showMine = showMine
         self.isFullscreenInstance = isFullscreenInstance
-        self.onSeek = onSeek
+        self.onScrubStart = onScrubStart
+        self.onScrubChange = onScrubChange
+        self.onScrubEnd = onScrubEnd
+        self.onTapSeek = onTapSeek
     }
 
     private var visibleSemitones: Double {
@@ -173,8 +184,10 @@ struct InteractivePitchTimelineView: View {
                 }
                 .gesture(
                     makeTimelineDragGesture(
+                        yAxisWidth: yAxisWidth,
                         plotWidth: plotWidth,
                         plotHeight: plotHeight,
+                        startT: startT,
                         centerMidi: centerMidi,
                         loClamp: loClamp,
                         hiClamp: hiClamp
@@ -258,7 +271,7 @@ struct InteractivePitchTimelineView: View {
             smoothedAutoMidi = computeTargetAutoMidi(startT: newStart, endT: newEnd)
         }
         .onChange(of: playbackTime) { _, pt in
-            guard let t = pt, dragStartEndTime == nil else { return }
+            guard let t = pt, dragStartEndTime == nil, !isScrubbingPlayhead else { return }
             let curStart = max(0.0, effectiveEndTime - visibleWindowSec)
             if t < curStart + 0.6 || t > effectiveEndTime - 1.2 {
                 let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
@@ -317,7 +330,10 @@ struct InteractivePitchTimelineView: View {
                         showOriginal: showOriginal,
                         showMine: showMine,
                         isFullscreenInstance: true,
-                        onSeek: onSeek
+                        onScrubStart: onScrubStart,
+                        onScrubChange: onScrubChange,
+                        onScrubEnd: onScrubEnd,
+                        onTapSeek: onTapSeek
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -325,30 +341,66 @@ struct InteractivePitchTimelineView: View {
         }
     }
 
-    // MARK: - 手势与画布绘制拆分（保持 SwiftUI body 轻量化，加速类型检查）
+    // MARK: - 手势与画布绘制拆分（v1.8 抓住黄色竖线拖选进度且拖动即暂停防卡顿，空白处拖动平移动态视野）
     private func handleSingleTap(location: CGPoint, yAxisWidth: CGFloat, plotWidth: CGFloat, startT: Double) {
-        guard !isLive, let seekCb = onSeek else { return }
+        guard !isLive, let tapCb = onTapSeek else { return }
         let clampedX = max(yAxisWidth, min(yAxisWidth + plotWidth, location.x))
         let ratio = Double((clampedX - yAxisWidth) / max(1, plotWidth))
         let tappedTime = max(0.0, min(max(0.1, totalDuration), startT + ratio * visibleWindowSec))
-        seekCb(tappedTime, true)
+        tapCb(tappedTime)
     }
 
     private func makeTimelineDragGesture(
+        yAxisWidth: CGFloat,
         plotWidth: CGFloat,
         plotHeight: CGFloat,
+        startT: Double,
         centerMidi: Double,
         loClamp: Double,
         hiClamp: Double
     ) -> some Gesture {
-        DragGesture(minimumDistance: 5)
+        DragGesture(minimumDistance: 3, coordinateSpace: .local)
             .onChanged { value in
-                if dragStartEndTime == nil {
+                // 首次触摸判定：若起点靠近黄色播放头竖线（±32pt）且允许拖动进度，则进入「拖竖线选进度」模式
+                if !isScrubbingPlayhead && dragStartEndTime == nil {
+                    if !isLive, let scrubChange = onScrubChange, let pt = playbackTime {
+                        let playheadX = yAxisWidth + CGFloat((pt - startT) / visibleWindowSec) * plotWidth
+                        if abs(value.startLocation.x - playheadX) <= 32 {
+                            isScrubbingPlayhead = true
+                            onScrubStart?()
+                            let clampedX = max(yAxisWidth, min(yAxisWidth + plotWidth, value.location.x))
+                            let ratio = Double((clampedX - yAxisWidth) / max(1, plotWidth))
+                            let targetT = max(0.0, min(max(0.1, totalDuration), startT + ratio * visibleWindowSec))
+                            lastScrubTime = targetT
+                            scrubChange(targetT)
+                            return
+                        }
+                    }
                     dragStartEndTime = effectiveEndTime
                     dragStartCenterMidi = centerMidi
                     isFollowingLive = false
                     isAutoPitchCenter = false
                 }
+
+                if isScrubbingPlayhead {
+                    let curEnd = effectiveEndTime
+                    let curStart = max(0.0, curEnd - visibleWindowSec)
+                    // 拖到画布左右边缘时自动平滑推屏，方便长歌跨窗拖选
+                    let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
+                    if value.location.x > yAxisWidth + plotWidth - 18 && curEnd < maxEnd {
+                        viewportEndTime = min(maxEnd, curEnd + 0.14)
+                    } else if value.location.x < yAxisWidth + 18 && curEnd > visibleWindowSec {
+                        viewportEndTime = max(visibleWindowSec, curEnd - 0.14)
+                    }
+                    let effStart = max(0.0, effectiveEndTime - visibleWindowSec)
+                    let clampedX = max(yAxisWidth, min(yAxisWidth + plotWidth, value.location.x))
+                    let ratio = Double((clampedX - yAxisWidth) / max(1, plotWidth))
+                    let targetT = max(0.0, min(max(0.1, totalDuration), effStart + ratio * visibleWindowSec))
+                    lastScrubTime = targetT
+                    onScrubChange?(targetT)
+                    return
+                }
+
                 let secPerPx = visibleWindowSec / Double(plotWidth)
                 let deltaSec = -Double(value.translation.width) * secPerPx
                 let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
@@ -359,25 +411,20 @@ struct InteractivePitchTimelineView: View {
                 let deltaMidi = Double(value.translation.height) * midiPerPx
                 let candM = (dragStartCenterMidi ?? 60.0) + deltaMidi
                 viewportCenterMidi = max(loClamp, min(hiClamp, candM))
-
-                if !isLive, let seekCb = onSeek, abs(value.translation.width) > 6 {
-                    let curStart = max(0.0, viewportEndTime - visibleWindowSec)
-                    let focusT = max(0.0, min(max(0.1, totalDuration), curStart + visibleWindowSec * 0.28))
-                    seekCb(focusT, false)
-                }
             }
-            .onEnded { value in
-                let movedH = abs(value.translation.width)
+            .onEnded { _ in
+                if isScrubbingPlayhead {
+                    let finalT = lastScrubTime ?? playbackTime ?? 0.0
+                    isScrubbingPlayhead = false
+                    lastScrubTime = nil
+                    onScrubEnd?(finalT)
+                    return
+                }
                 dragStartEndTime = nil
                 dragStartCenterMidi = nil
                 let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
                 if isLive && abs(viewportEndTime - maxEnd) < 0.4 {
                     isFollowingLive = true
-                }
-                if !isLive, let seekCb = onSeek, movedH > 6 {
-                    let curStart = max(0.0, viewportEndTime - visibleWindowSec)
-                    let focusT = max(0.0, min(max(0.1, totalDuration), curStart + visibleWindowSec * 0.28))
-                    seekCb(focusT, true)
                 }
             }
     }
@@ -590,13 +637,38 @@ struct InteractivePitchTimelineView: View {
             }
         }
 
-        // 8. 同步播放头与双音名悬浮标牌
+        // 8. 同步播放头竖线 + 顶部可拖动圆点手柄 + 双音名悬浮标牌
         if let pt = playbackTime, pt >= startT && pt <= endT {
             let px = xForTime(pt)
             var pLine = Path()
             pLine.move(to: CGPoint(x: px, y: topPad))
             pLine.addLine(to: CGPoint(x: px, y: topPad + plotHeight))
-            context.stroke(pLine, with: .color(KTVTheme.neonAmber), lineWidth: 1.8)
+            context.stroke(pLine, with: .color(KTVTheme.neonAmber), lineWidth: isScrubbingPlayhead ? 2.8 : 2.0)
+
+            // 顶部醒目可拖动圆形抓手（练声仪/复盘均可直接抓住此竖线丝滑选进度）
+            if !isLive && onScrubChange != nil {
+                let hr: CGFloat = isScrubbingPlayhead ? 7.5 : 6.0
+                let handleRect = CGRect(x: px - hr, y: topPad + 1, width: hr * 2, height: hr * 2)
+                context.fill(Path(ellipseIn: handleRect), with: .color(KTVTheme.neonAmber))
+                context.stroke(Path(ellipseIn: handleRect), with: .color(.white), lineWidth: 1.8)
+                let footRect = CGRect(x: px - 3.5, y: topPad + plotHeight - 7, width: 7, height: 7)
+                context.fill(Path(ellipseIn: footRect), with: .color(KTVTheme.neonAmber))
+                if isScrubbingPlayhead {
+                    let secInt = max(0, Int(pt))
+                    let tenths = Int((pt - floor(pt)) * 10)
+                    let tStr = String(format: "%d:%02d.%d", secInt / 60, secInt % 60, tenths)
+                    let tx = max(yAxisWidth + 28, min(yAxisWidth + plotWidth - 28, px))
+                    drawPillBadge(
+                        in: &context,
+                        text: tStr,
+                        center: CGPoint(x: tx, y: topPad + 24),
+                        fill: Color.black.opacity(0.88),
+                        border: KTVTheme.neonAmber,
+                        textColor: KTVTheme.neonAmber,
+                        width: 52
+                    )
+                }
+            }
 
             let refFr = showOriginal ? nearestVoicedFrame(in: referenceFrames, around: pt) : nil
             let usrFr = showMine ? nearestVoicedFrame(in: frames, around: pt) : nil

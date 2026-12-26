@@ -191,6 +191,176 @@ public final class SongLibraryStore {
         isImporting = false
     }
 
+    /// 在线搜歌一键下载音频 + 拉取官方 LRC 歌词 + 自动执行免费离线 AI 人声分离入库
+    public func importOnlineSong(_ item: OnlineSongItem) async {
+        guard !isImporting else { return }
+        isImporting = true
+        errorMessage = nil
+        importProgress = SeparationProgress(stage: "正在解析音频下载链接...", fraction: 0.04)
+
+        let songId = UUID().uuidString
+        let destDir = songDirectory(for: songId)
+        let displayTitle = item.artist.isEmpty || item.artist == "未知歌手"
+            ? item.name
+            : "\(item.artist) - \(item.name)"
+
+        do {
+            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+            let (audioURL, ext) = try await OnlineMusicService.resolveAudioURL(for: item)
+            importProgress = SeparationProgress(stage: "正在下载高清音频 (\(item.name))...", fraction: 0.12)
+
+            let localCopy = destDir.appendingPathComponent("original.\(ext)")
+            try await downloadRemoteAudio(from: audioURL, to: localCopy)
+
+            importProgress = SeparationProgress(stage: "正在获取官方同步歌词...", fraction: 0.24)
+            let fetchedLrc = await OnlineMusicService.fetchLyrics(for: item)
+
+            try await runSeparationPipeline(
+                localCopy: localCopy,
+                songId: songId,
+                title: displayTitle,
+                defaultArtist: item.artist,
+                destDir: destDir,
+                preFetchedLrc: fetchedLrc
+            )
+        } catch {
+            try? fm.removeItem(at: destDir)
+            errorMessage = "在线导入失败：\(error.localizedDescription)"
+        }
+
+        isImporting = false
+    }
+
+    /// 通过粘贴任意音频直链 URL（mp3 / flac / m4a / wav）一键下载并自动分离入库
+    public func importFromDirectURL(_ urlString: String, customTitle: String = "") async {
+        guard !isImporting else { return }
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            errorMessage = "请输入有效的 http / https 音频直链地址"
+            return
+        }
+
+        isImporting = true
+        errorMessage = nil
+        importProgress = SeparationProgress(stage: "正在下载音频直链...", fraction: 0.08)
+
+        let songId = UUID().uuidString
+        let destDir = songDirectory(for: songId)
+        let inferredTitle = customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (url.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? "在线音频")
+            : customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        do {
+            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let ext = OnlineMusicService.inferExtension(from: url)
+            let localCopy = destDir.appendingPathComponent("original.\(ext)")
+            try await downloadRemoteAudio(from: url, to: localCopy)
+
+            try await runSeparationPipeline(
+                localCopy: localCopy,
+                songId: songId,
+                title: inferredTitle.isEmpty ? "在线音频" : inferredTitle,
+                defaultArtist: "在线直链",
+                destDir: destDir,
+                preFetchedLrc: nil
+            )
+        } catch {
+            try? fm.removeItem(at: destDir)
+            errorMessage = "直链导入失败：\(error.localizedDescription)"
+        }
+
+        isImporting = false
+    }
+
+    private func downloadRemoteAudio(from url: URL, to destination: URL) async throws {
+        var req = URLRequest(url: url, timeoutInterval: 60)
+        req.setValue("VocalPitchStudio/1.8 (iOS)", forHTTPHeaderField: "User-Agent")
+        let (tmpURL, resp) = try await URLSession.shared.download(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode < 200 || http.statusCode >= 300 {
+            throw OnlineMusicError.httpError(http.statusCode)
+        }
+        try? fm.removeItem(at: destination)
+        try fm.moveItem(at: tmpURL, to: destination)
+        let attrs = try fm.attributesOfItem(atPath: destination.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        if size < 16_384 {
+            throw OnlineMusicError.downloadFailed("返回文件过小或并非有效音频，请切换音源重试")
+        }
+    }
+
+    private func runSeparationPipeline(
+        localCopy: URL,
+        songId: String,
+        title: String,
+        defaultArtist: String,
+        destDir: URL,
+        preFetchedLrc: LRCLyrics?
+    ) async throws {
+        let embedded = await LRCParser.extractEmbeddedLyrics(from: localCopy)
+        let initialLrc = (preFetchedLrc?.lines.isEmpty == false) ? preFetchedLrc : embedded
+
+        let service = separationService
+        let activeAiURL = aiModelManager.activeModelURL()
+        var analysis = try await Task.detached(priority: .userInitiated) { [weak self] in
+            let owner = self
+            return try await service.processImportedSong(
+                sourceURL: localCopy,
+                songId: songId,
+                title: title,
+                outputDirectory: destDir,
+                lrc: initialLrc,
+                aiModelURL: activeAiURL
+            ) { prog in
+                Task { @MainActor in
+                    owner?.importProgress = SeparationProgress(
+                        stage: prog.stage,
+                        fraction: 0.25 + prog.fraction * 0.72
+                    )
+                }
+            }
+        }.value
+
+        var finalLrc = initialLrc
+        if finalLrc == nil || finalLrc?.lines.isEmpty == true {
+            importProgress = SeparationProgress(stage: "正在联网匹配精准同步歌词...", fraction: 0.97)
+            finalLrc = await LRCParser.fetchOnlineLyrics(rawTitle: title, duration: analysis.duration)
+        }
+
+        var hasLyrics = false
+        var artistName = defaultArtist.isEmpty ? "在线导入" : defaultArtist
+        if let lrc = finalLrc, !lrc.lines.isEmpty {
+            hasLyrics = true
+            if let ar = lrc.artist, !ar.isEmpty, artistName == "在线导入" { artistName = ar }
+            let serialized = LRCParser.serialize(lrc)
+            try? serialized.write(to: lyricsURL(for: songId), atomically: true, encoding: .utf8)
+            analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
+                analysis.phrases,
+                lrc: lrc,
+                duration: analysis.duration,
+                isAiSeparated: analysis.separationMode == "ai_mdx"
+            )
+            let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
+            try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
+        }
+
+        let pkg = SongPackage(
+            id: songId,
+            title: title,
+            artist: artistName,
+            duration: analysis.duration,
+            estimatedBpm: analysis.estimatedBpm,
+            estimatedKey: analysis.estimatedKey,
+            separationMode: analysis.separationMode,
+            hasLyrics: hasLyrics
+        )
+        let metaURL = destDir.appendingPathComponent("meta.json")
+        try JSONEncoder().encode(pkg).write(to: metaURL, options: .atomic)
+        loadSongs()
+    }
+
     /// 为指定歌曲绑定或替换 `.lrc` 歌词文件，并同步更新乐句歌词字幕
     public func attachLRC(from securityScopedURL: URL, to song: SongPackage) {
         let accessed = securityScopedURL.startAccessingSecurityScopedResource()

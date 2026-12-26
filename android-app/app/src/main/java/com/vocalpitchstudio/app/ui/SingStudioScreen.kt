@@ -95,6 +95,7 @@ fun SingStudioScreen(
     var navigatedToReport by remember { mutableStateOf(false) }
     var isDraggingProgress by remember { mutableStateOf(false) }
     var dragProgressTime by remember { mutableDoubleStateOf(0.0) }
+    var wasPlayingBeforeScrub by remember { mutableStateOf(false) }
     var showFullscreenRoll by remember { mutableStateOf(false) }
     var showLyricJumpDialog by remember { mutableStateOf(false) }
 
@@ -107,6 +108,21 @@ fun SingStudioScreen(
         val phrases = analysis?.phrases.orEmpty()
         lastScoredPhrase = phrases.lastOrNull { it.endTime <= clamped + 0.05 }?.index ?: -1
         liveRating = null
+    }
+
+    fun beginKtvScrub() {
+        wasPlayingBeforeScrub = isPlayingSong && !isPaused
+        if (wasPlayingBeforeScrub) {
+            audio.pauseSingAlong()
+        }
+    }
+
+    fun finishKtvScrub(targetSeconds: Double) {
+        performSeek(targetSeconds)
+        if (wasPlayingBeforeScrub && isPlayingSong && audio.isPaused.value) {
+            audio.resumeSingAlong()
+        }
+        wasPlayingBeforeScrub = false
     }
 
     val lrcPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -304,7 +320,8 @@ fun SingStudioScreen(
                 keyTransposeSemitones = pitchShift.toDouble(),
                 allowOctaveShift = allowOctaveShift,
                 isFullscreen = false,
-                onSeek = { target -> performSeek(target) },
+                onScrubStart = { beginKtvScrub() },
+                onSeek = { target -> finishKtvScrub(target) },
                 onToggleFullscreen = { showFullscreenRoll = true },
                 modifier = Modifier.fillMaxSize()
             )
@@ -359,12 +376,15 @@ fun SingStudioScreen(
                 Slider(
                     value = shownTime.toFloat().coerceIn(0f, totalDur.toFloat()),
                     onValueChange = { v ->
-                        isDraggingProgress = true
+                        if (!isDraggingProgress) {
+                            isDraggingProgress = true
+                            beginKtvScrub()
+                        }
                         dragProgressTime = v.toDouble()
                     },
                     onValueChangeFinished = {
                         isDraggingProgress = false
-                        performSeek(dragProgressTime)
+                        finishKtvScrub(dragProgressTime)
                     },
                     valueRange = 0f..totalDur.toFloat(),
                     modifier = Modifier.weight(1f).height(26.dp),
@@ -622,7 +642,8 @@ fun SingStudioScreen(
                     keyTransposeSemitones = pitchShift.toDouble(),
                     allowOctaveShift = allowOctaveShift,
                     isFullscreen = true,
-                    onSeek = { target -> performSeek(target) },
+                    onScrubStart = { beginKtvScrub() },
+                    onSeek = { target -> finishKtvScrub(target) },
                     onToggleFullscreen = { showFullscreenRoll = false },
                     modifier = Modifier.fillMaxWidth().weight(1f)
                 )
@@ -635,8 +656,17 @@ fun SingStudioScreen(
                     Text(fmtSec(shownTimeFS), fontSize = 11.sp, color = KTVColors.TextSecondary)
                     Slider(
                         value = shownTimeFS.toFloat().coerceIn(0f, totalDur.toFloat()),
-                        onValueChange = { v -> isDraggingProgress = true; dragProgressTime = v.toDouble() },
-                        onValueChangeFinished = { isDraggingProgress = false; performSeek(dragProgressTime) },
+                        onValueChange = { v ->
+                            if (!isDraggingProgress) {
+                                isDraggingProgress = true
+                                beginKtvScrub()
+                            }
+                            dragProgressTime = v.toDouble()
+                        },
+                        onValueChangeFinished = {
+                            isDraggingProgress = false
+                            finishKtvScrub(dragProgressTime)
+                        },
                         valueRange = 0f..totalDur.toFloat(),
                         modifier = Modifier.weight(1f),
                         colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)

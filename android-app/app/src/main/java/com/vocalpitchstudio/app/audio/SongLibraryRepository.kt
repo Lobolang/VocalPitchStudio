@@ -132,6 +132,109 @@ class SongLibraryRepository(private val context: Context) {
         }
     }
 
+    suspend fun importOnlineSong(item: OnlineSongItem) = withContext(Dispatchers.IO) {
+        if (_isImporting.value) return@withContext
+        _isImporting.value = true
+        _errorMessage.value = null
+        _importProgress.value = SeparationProgress("正在解析音频下载链接...", 0.04f)
+
+        val songId = UUID.randomUUID().toString()
+        val dir = songDir(songId).apply { mkdirs() }
+        val displayTitle = if (item.artist.isBlank() || item.artist == "未知歌手") item.name else "${item.artist} - ${item.name}"
+        val apiBase = OnlineMusicService.getApiBaseUrl(context)
+
+        try {
+            val (audioUrl, ext) = OnlineMusicService.resolveAudioUrl(apiBase, item)
+            _importProgress.value = SeparationProgress("正在下载高清音频 (${item.name})...", 0.12f)
+            val localCopy = File(dir, "original.$ext")
+            OnlineMusicService.downloadFile(audioUrl, localCopy)
+
+            _importProgress.value = SeparationProgress("正在获取官方同步歌词...", 0.24f)
+            val fetchedLrc = OnlineMusicService.fetchLyrics(apiBase, item)
+
+            runSeparationAndSave(localCopy, songId, displayTitle, item.artist, dir, fetchedLrc)
+        } catch (e: Throwable) {
+            dir.deleteRecursively()
+            _errorMessage.value = "在线导入失败：${e.message ?: e::class.java.simpleName}"
+        } finally {
+            _isImporting.value = false
+        }
+    }
+
+    suspend fun importFromDirectUrl(urlStr: String, customTitle: String = "") = withContext(Dispatchers.IO) {
+        if (_isImporting.value) return@withContext
+        val trimmed = urlStr.trim()
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            _errorMessage.value = "请输入有效的 http / https 音频直链地址"
+            return@withContext
+        }
+        _isImporting.value = true
+        _errorMessage.value = null
+        _importProgress.value = SeparationProgress("正在下载音频直链...", 0.08f)
+
+        val songId = UUID.randomUUID().toString()
+        val dir = songDir(songId).apply { mkdirs() }
+        val ext = OnlineMusicService.inferExtension(trimmed)
+        val inferred = customTitle.trim().ifEmpty {
+            trimmed.substringBefore('?').substringAfterLast('/').substringBeforeLast('.').ifBlank { "在线音频" }
+        }
+
+        try {
+            val localCopy = File(dir, "original.$ext")
+            OnlineMusicService.downloadFile(trimmed, localCopy)
+            runSeparationAndSave(localCopy, songId, inferred, "在线直链", dir, null)
+        } catch (e: Throwable) {
+            dir.deleteRecursively()
+            _errorMessage.value = "直链导入失败：${e.message ?: e::class.java.simpleName}"
+        } finally {
+            _isImporting.value = false
+        }
+    }
+
+    private fun runSeparationAndSave(
+        localCopy: File,
+        songId: String,
+        title: String,
+        defaultArtist: String,
+        dir: File,
+        preFetchedLrc: LRCLyrics?
+    ) {
+        val embedded = LRCParser.extractEmbeddedLyrics(localCopy)
+        val initialLrc = if (preFetchedLrc != null && preFetchedLrc.lines.isNotEmpty()) preFetchedLrc else embedded
+        val (analysis, finalLrc) = SongSeparationService.processImportedSong(
+            sourceFile = localCopy,
+            songId = songId,
+            title = title,
+            outputDir = dir,
+            preEmbeddedLrc = initialLrc,
+            aiModelFile = aiModelManager.activeModelFileOrNull()
+        ) { prog ->
+            _importProgress.value = SeparationProgress(prog.stage, 0.25f + prog.fraction * 0.73f)
+        }
+
+        File(dir, "reference_analysis.json").writeText(gson.toJson(analysis))
+        var hasLyrics = false
+        var artist = defaultArtist.ifBlank { "在线导入" }
+        if (finalLrc != null && finalLrc.lines.isNotEmpty()) {
+            hasLyrics = true
+            if (!finalLrc.artist.isNullOrBlank() && artist == "在线导入") artist = finalLrc.artist
+            lyricsFile(songId).writeText(LRCParser.serialize(finalLrc))
+        }
+
+        val pkg = SongPackage(
+            id = songId,
+            title = title,
+            artist = artist,
+            duration = analysis.duration,
+            estimatedBpm = analysis.estimatedBpm,
+            estimatedKey = analysis.estimatedKey,
+            separationMode = analysis.separationMode,
+            hasLyrics = hasLyrics
+        )
+        File(dir, "meta.json").writeText(gson.toJson(pkg))
+        reloadAll()
+    }
+
     suspend fun attachLrc(uri: Uri, song: SongPackage) = withContext(Dispatchers.IO) {
         try {
             val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }

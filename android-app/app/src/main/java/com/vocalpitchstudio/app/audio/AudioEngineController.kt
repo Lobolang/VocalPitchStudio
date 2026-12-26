@@ -64,7 +64,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
     private val _pitchHistory = MutableStateFlow<List<PitchFrame>>(emptyList())
     val pitchHistory: StateFlow<List<PitchFrame>> = _pitchHistory.asStateFlow()
 
-    // 练声仪当次临时回放状态
+    // 练声仪当次临时回放状态（v1.8 支持暂停、继续与竖线拖动定位）
     private val _hasLiveRecording = MutableStateFlow(false)
     val hasLiveRecording: StateFlow<Boolean> = _hasLiveRecording.asStateFlow()
 
@@ -73,6 +73,9 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
     private val _livePlaybackTime = MutableStateFlow<Double?>(null)
     val livePlaybackTime: StateFlow<Double?> = _livePlaybackTime.asStateFlow()
+
+    private val _liveRecordingDuration = MutableStateFlow(0.0)
+    val liveRecordingDuration: StateFlow<Double> = _liveRecordingDuration.asStateFlow()
 
     private val _routingMode = MutableStateFlow(AndroidRoutingMode.SPEAKER_AEC)
     val routingMode: StateFlow<AndroidRoutingMode> = _routingMode.asStateFlow()
@@ -211,9 +214,16 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
     fun toggleLiveRecordingPlayback() {
         if (_isPlayingLiveRecording.value) {
-            stopLiveRecordingPlayback()
+            pauseLiveRecordingPlayback()
             return
         }
+        val cur = _livePlaybackTime.value ?: 0.0
+        val dur = _liveRecordingDuration.value
+        val startT = if (dur > 0.2 && cur < dur - 0.15) cur.coerceAtLeast(0.0) else 0.0
+        startLiveRecordingPlayback(startT)
+    }
+
+    fun startLiveRecordingPlayback(fromSeconds: Double) {
         val wav = liveTempWavFile ?: return
         if (_isRunning.value || !wav.exists() || wav.length() <= 44) {
             _hasLiveRecording.value = false
@@ -221,26 +231,35 @@ class AudioEngineController(private val cacheDir: File? = null) {
         }
 
         try {
-            val mp = MediaPlayer().apply {
+            val mp = livePlayer ?: MediaPlayer().apply {
                 setAudioAttributes(mediaAttributes())
                 setDataSource(wav.absolutePath)
                 setVolume(1.0f, 1.0f)
                 prepare()
-                start()
+            }.also {
+                livePlayer = it
+                val d = max(it.duration / 1000.0, _pitchHistory.value.lastOrNull()?.time ?: 0.0)
+                _liveRecordingDuration.value = d
             }
-            livePlayer = mp
+            val targetMs = (fromSeconds * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
+            mp.seekTo(targetMs)
+            mp.start()
             _isPlayingLiveRecording.value = true
-            _livePlaybackTime.value = 0.0
+            _livePlaybackTime.value = targetMs / 1000.0
 
             livePlayJob?.cancel()
             livePlayJob = scope.launch {
                 while (isActive && _isPlayingLiveRecording.value) {
                     val p = livePlayer
-                    if (p == null || !p.isPlaying) {
-                        stopLiveRecordingPlayback()
+                    if (p == null || !runCatching { p.isPlaying }.getOrDefault(false)) {
+                        val cur = _livePlaybackTime.value ?: 0.0
+                        if (cur >= _liveRecordingDuration.value - 0.25) {
+                            _livePlaybackTime.value = _liveRecordingDuration.value
+                        }
+                        pauseLiveRecordingPlayback()
                         break
                     }
-                    _livePlaybackTime.value = p.currentPosition / 1000.0
+                    _livePlaybackTime.value = runCatching { p.currentPosition / 1000.0 }.getOrDefault(_livePlaybackTime.value ?: 0.0)
                     delay(33L)
                 }
             }
@@ -250,19 +269,47 @@ class AudioEngineController(private val cacheDir: File? = null) {
         }
     }
 
+    fun pauseLiveRecordingPlayback() {
+        livePlayJob?.cancel()
+        livePlayJob = null
+        runCatching { livePlayer?.pause() }
+        _isPlayingLiveRecording.value = false
+    }
+
+    fun previewLivePlaybackTime(targetSeconds: Double) {
+        val maxD = max(_liveRecordingDuration.value, _pitchHistory.value.lastOrNull()?.time ?: 0.0)
+        _livePlaybackTime.value = targetSeconds.coerceIn(0.0, max(0.0, maxD))
+    }
+
+    fun seekLiveRecording(targetSeconds: Double, resume: Boolean) {
+        val maxD = max(_liveRecordingDuration.value, _pitchHistory.value.lastOrNull()?.time ?: 0.0)
+        val clamped = targetSeconds.coerceIn(0.0, max(0.0, maxD))
+        _livePlaybackTime.value = clamped
+        if (resume) {
+            startLiveRecordingPlayback(clamped)
+        } else {
+            livePlayer?.let { mp ->
+                val ms = (clamped * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
+                runCatching { mp.seekTo(ms) }
+            }
+        }
+    }
+
     fun stopLiveRecordingPlayback() {
         livePlayJob?.cancel()
         livePlayJob = null
         runCatching { livePlayer?.stop(); livePlayer?.release() }
         livePlayer = null
         _isPlayingLiveRecording.value = false
-        _livePlaybackTime.value = null
+        _livePlaybackTime.value = if (_hasLiveRecording.value) 0.0 else null
     }
 
     fun deleteLiveTempRecording() {
         stopLiveRecordingPlayback()
         runCatching { liveTempWavFile?.delete() }
         _hasLiveRecording.value = false
+        _liveRecordingDuration.value = 0.0
+        _livePlaybackTime.value = null
     }
 
     @SuppressLint("MissingPermission")
@@ -391,7 +438,16 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
         if (wasLive) {
             val wav = liveTempWavFile
-            _hasLiveRecording.value = wav != null && wav.exists() && wav.length() > 44
+            val exists = wav != null && wav.exists() && wav.length() > 44
+            _hasLiveRecording.value = exists
+            if (exists) {
+                val dur = _pitchHistory.value.lastOrNull()?.time ?: ((wav!!.length() - 44).toDouble() / (sampleRate * 2.0))
+                _liveRecordingDuration.value = max(0.2, dur)
+                _livePlaybackTime.value = 0.0
+            } else {
+                _liveRecordingDuration.value = 0.0
+                _livePlaybackTime.value = null
+            }
         }
 
         return synchronized(capturedFrames) { capturedFrames.toList() }
@@ -532,6 +588,8 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 }
                 if (tempWavFile != null && tempWavFile == liveTempWavFile && writtenDataBytes > 0) {
                     _hasLiveRecording.value = true
+                    _liveRecordingDuration.value = max(writtenDataBytes.toDouble() / (sampleRate * 2.0), _pitchHistory.value.lastOrNull()?.time ?: 0.0)
+                    if (_livePlaybackTime.value == null) _livePlaybackTime.value = 0.0
                 }
                 _pitchHistory.value = synchronized(capturedFrames) { capturedFrames.toList() }
             }

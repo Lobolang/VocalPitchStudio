@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 struct SongLibraryView: View {
     @Environment(SongLibraryStore.self) private var library
     @State private var showAudioImporter = false
+    @State private var showOnlineSearch = false
     @State private var lrcTargetSong: SongPackage?
     @State private var activeSingSong: SongPackage?
 
@@ -64,16 +65,29 @@ struct SongLibraryView: View {
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 32)
-                            Button {
-                                showAudioImporter = true
-                            } label: {
-                                Label("从「文件」导入歌曲", systemImage: "square.and.arrow.down")
-                                    .fontWeight(.bold)
-                                    .padding(.horizontal, 24)
-                                    .padding(.vertical, 14)
-                                    .background(KTVTheme.accentGradient)
-                                    .foregroundStyle(.white)
-                                    .clipShape(Capsule())
+                            HStack(spacing: 12) {
+                                Button {
+                                    showOnlineSearch = true
+                                } label: {
+                                    Label("在线搜歌", systemImage: "magnifyingglass")
+                                        .fontWeight(.bold)
+                                        .padding(.horizontal, 20)
+                                        .padding(.vertical, 13)
+                                        .background(KTVTheme.accentGradient)
+                                        .foregroundStyle(.white)
+                                        .clipShape(Capsule())
+                                }
+                                Button {
+                                    showAudioImporter = true
+                                } label: {
+                                    Label("本地导入", systemImage: "square.and.arrow.down")
+                                        .fontWeight(.bold)
+                                        .padding(.horizontal, 20)
+                                        .padding(.vertical, 13)
+                                        .background(Color.white.opacity(0.14))
+                                        .foregroundStyle(.white)
+                                        .clipShape(Capsule())
+                                }
                             }
                         }
                         Spacer()
@@ -99,7 +113,22 @@ struct SongLibraryView: View {
             }
             .navigationTitle("离线曲库")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showOnlineSearch = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "magnifyingglass")
+                            Text("搜歌")
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(KTVTheme.neonPink.opacity(0.24), in: Capsule())
+                        .foregroundStyle(KTVTheme.neonPink)
+                    }
+                    .disabled(library.isImporting)
+
                     Button {
                         showAudioImporter = true
                     } label: {
@@ -108,6 +137,9 @@ struct SongLibraryView: View {
                     }
                     .disabled(library.isImporting)
                 }
+            }
+            .sheet(isPresented: $showOnlineSearch) {
+                OnlineSongSearchView()
             }
             .fileImporter(
                 isPresented: $showAudioImporter,

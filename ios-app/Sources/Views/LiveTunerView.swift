@@ -8,6 +8,9 @@ struct LiveTunerView: View {
     @Environment(AudioEngineManager.self) private var audio
     @State private var sessionMinMidi: Double?
     @State private var sessionMaxMidi: Double?
+    @State private var wasPlayingLiveBeforeScrub: Bool = false
+    @State private var isScrubbingLiveSlider: Bool = false
+    @State private var liveSliderTime: Double = 0.0
 
     var body: some View {
         NavigationStack {
@@ -125,9 +128,78 @@ struct LiveTunerView: View {
                                 isLive: audio.isRunning,
                                 octaveShiftSemitones: 0,
                                 focusTime: nil,
-                                playbackTime: audio.livePlaybackTime
+                                playbackTime: audio.isRunning ? nil : (isScrubbingLiveSlider ? liveSliderTime : audio.livePlaybackTime),
+                                onScrubStart: {
+                                    guard !audio.isRunning && audio.hasLiveRecording else { return }
+                                    wasPlayingLiveBeforeScrub = audio.isPlayingLiveRecording
+                                    audio.pauseLiveRecordingPlayback()
+                                },
+                                onScrubChange: { t in
+                                    audio.livePlaybackTime = t
+                                    liveSliderTime = t
+                                },
+                                onScrubEnd: { t in
+                                    audio.seekLiveRecording(to: t, resume: wasPlayingLiveBeforeScrub)
+                                },
+                                onTapSeek: { t in
+                                    guard !audio.isRunning && audio.hasLiveRecording else { return }
+                                    audio.seekLiveRecording(to: t, resume: audio.isPlayingLiveRecording)
+                                }
                             )
                             .frame(height: 255)
+
+                            // 练声仪临时录音紧凑回放进度条（拖动即自动暂停，松手精准定位）
+                            if !audio.isRunning && audio.hasLiveRecording {
+                                let totalDur = max(0.5, max(audio.liveRecordingDuration, audio.livePitchHistory.last?.time ?? 0.5))
+                                let shownT = isScrubbingLiveSlider ? liveSliderTime : (audio.livePlaybackTime ?? 0.0)
+                                HStack(spacing: 8) {
+                                    Button {
+                                        audio.toggleLiveRecordingPlayback()
+                                    } label: {
+                                        Image(systemName: audio.isPlayingLiveRecording ? "pause.fill" : "play.fill")
+                                            .font(.caption.bold())
+                                            .frame(width: 28, height: 28)
+                                            .background(KTVTheme.neonAmber.opacity(0.24), in: Circle())
+                                            .foregroundStyle(KTVTheme.neonAmber)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Text(formatTunerClock(shownT))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.85))
+                                        .frame(width: 34, alignment: .leading)
+
+                                    Slider(
+                                        value: Binding(
+                                            get: { min(totalDur, max(0, shownT)) },
+                                            set: { val in
+                                                liveSliderTime = val
+                                                audio.livePlaybackTime = val
+                                            }
+                                        ),
+                                        in: 0...totalDur,
+                                        onEditingChanged: { editing in
+                                            if editing {
+                                                wasPlayingLiveBeforeScrub = audio.isPlayingLiveRecording
+                                                isScrubbingLiveSlider = true
+                                                audio.pauseLiveRecordingPlayback()
+                                            } else {
+                                                isScrubbingLiveSlider = false
+                                                audio.seekLiveRecording(to: liveSliderTime, resume: wasPlayingLiveBeforeScrub)
+                                            }
+                                        }
+                                    )
+                                    .tint(KTVTheme.neonAmber)
+
+                                    Text(formatTunerClock(totalDur))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 34, alignment: .trailing)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                            }
                         }
 
                         // 3. 本次练声音域统计（统一等高、防换行）
@@ -162,8 +234,8 @@ struct LiveTunerView: View {
                                     audio.toggleLiveRecordingPlayback()
                                 } label: {
                                     HStack(spacing: 6) {
-                                        Image(systemName: audio.isPlayingLiveRecording ? "stop.fill" : "play.fill")
-                                        Text(audio.isPlayingLiveRecording ? "停止回放" : "回放本次")
+                                        Image(systemName: audio.isPlayingLiveRecording ? "pause.fill" : "play.fill")
+                                        Text(audio.isPlayingLiveRecording ? "暂停回放" : "回放本次")
                                             .fontWeight(.bold)
                                     }
                                     .frame(maxWidth: .infinity)
@@ -238,5 +310,10 @@ struct LiveTunerView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
         }
+    }
+
+    private func formatTunerClock(_ sec: Double) -> String {
+        let s = max(0, Int(sec))
+        return String(format: "%d:%02d", s / 60, s % 60)
     }
 }

@@ -115,4 +115,16 @@ class VocalScoringEngineTest {
         assertTrue("Expected soft falsetto voiced", softFr.isVoiced)
         assertTrue(abs(1200.0 * log2(softFr.frequency / falsettoHz)) < 8.0)
     }
+
+    @Test
+    fun testOnlineMusicSearchJsonParsing() {
+        val json = """
+            [{"id":"25642214","name":"爱错","artist":["王力宏"],"album":"心中的日月","url_id":"25642214","lyric_id":"25642214","source":"netease"}]
+        """.trimIndent()
+        val items = com.vocalpitchstudio.app.audio.OnlineMusicService.parseSearchJson(json, "netease")
+        assertEquals(1, items.size)
+        assertEquals("爱错", items[0].name)
+        assertEquals("王力宏", items[0].artist)
+        assertEquals("25642214", items[0].urlId)
+    }
 }

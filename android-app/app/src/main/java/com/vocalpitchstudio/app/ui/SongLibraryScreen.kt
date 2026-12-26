@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,10 +20,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -31,13 +35,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.vocalpitchstudio.app.audio.OnlineMusicService
+import com.vocalpitchstudio.app.audio.OnlineMusicSource
+import com.vocalpitchstudio.app.audio.OnlineSongItem
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
 import com.vocalpitchstudio.app.model.SongPackage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SongLibraryScreen(
@@ -56,6 +68,7 @@ fun SongLibraryScreen(
     val scope = rememberCoroutineScope()
 
     var lrcTargetSong by remember { mutableStateOf<SongPackage?>(null) }
+    var showOnlineSearch by remember { mutableStateOf(false) }
 
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -83,19 +96,32 @@ fun SongLibraryScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("离线曲库", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Color.White)
-            Text(
-                "+ 导入歌曲",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(KTVColors.AccentBrush)
-                    .clickable(enabled = !isImporting) {
-                        audioPicker.launch(arrayOf("audio/*", "audio/flac", "audio/x-flac", "application/octet-stream"))
-                    }
-                    .padding(horizontal = 14.dp, vertical = 7.dp)
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "🔍 搜歌",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = KTVColors.NeonPink,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(KTVColors.NeonPink.copy(alpha = 0.22f))
+                        .clickable(enabled = !isImporting) { showOnlineSearch = true }
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                )
+                Text(
+                    "+ 导入",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(KTVColors.AccentBrush)
+                        .clickable(enabled = !isImporting) {
+                            audioPicker.launch(arrayOf("audio/*", "audio/flac", "audio/x-flac", "application/octet-stream"))
+                        }
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                )
+            }
         }
 
         // 离线免费 AI 人声分离引擎状态卡（Kim_Vocal_2 FP16 ONNX）
@@ -189,17 +215,30 @@ fun SongLibraryScreen(
                         color = KTVColors.TextSecondary
                     )
                     Spacer(Modifier.height(6.dp))
-                    Text(
-                        "从手机文件导入歌曲",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(KTVColors.AccentBrush)
-                            .clickable { audioPicker.launch(arrayOf("audio/*", "audio/flac", "audio/x-flac", "application/octet-stream")) }
-                            .padding(horizontal = 24.dp, vertical = 12.dp)
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "🔍 在线搜歌",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(KTVColors.AccentBrush)
+                                .clickable { showOnlineSearch = true }
+                                .padding(horizontal = 20.dp, vertical = 12.dp)
+                        )
+                        Text(
+                            "本地导入",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .clickable { audioPicker.launch(arrayOf("audio/*", "audio/flac", "audio/x-flac", "application/octet-stream")) }
+                                .padding(horizontal = 20.dp, vertical = 12.dp)
+                        )
+                    }
                 }
             }
         } else {
@@ -297,6 +336,299 @@ fun SongLibraryScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showOnlineSearch) {
+        OnlineSongSearchDialog(
+            onDismiss = { showOnlineSearch = false },
+            onPickSong = { item ->
+                showOnlineSearch = false
+                scope.launch { repo.importOnlineSong(item) }
+            },
+            onImportDirectUrl = { url, title ->
+                showOnlineSearch = false
+                scope.launch { repo.importFromDirectUrl(url, title) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun OnlineSongSearchDialog(
+    onDismiss: () -> Unit,
+    onPickSong: (OnlineSongItem) -> Unit,
+    onImportDirectUrl: (String, String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var keyword by remember { mutableStateOf("") }
+    var selectedSource by remember { mutableStateOf(OnlineMusicSource.NETEASE) }
+    var results by remember { mutableStateOf<List<OnlineSongItem>>(emptyList()) }
+    var isSearching by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    var lastSearchMs by remember { mutableLongStateOf(0L) }
+
+    var showSettings by remember { mutableStateOf(false) }
+    var customApiText by remember { mutableStateOf(OnlineMusicService.getApiBaseUrl(context)) }
+    var directUrlText by remember { mutableStateOf("") }
+    var directTitleText by remember { mutableStateOf("") }
+    var savedHint by remember { mutableStateOf<String?>(null) }
+
+    fun doSearch(src: OnlineMusicSource = selectedSource) {
+        val q = keyword.trim()
+        if (q.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - lastSearchMs < 1000L && isSearching) return
+        lastSearchMs = now
+
+        isSearching = true
+        errorText = null
+        scope.launch {
+            try {
+                val apiBase = OnlineMusicService.getApiBaseUrl(context)
+                val list = withContext(Dispatchers.IO) {
+                    OnlineMusicService.searchSongs(apiBase, q, src)
+                }
+                results = list
+                if (list.isEmpty()) {
+                    errorText = "未找到「$q」，可切换「网易云 / JOOX华语」音源重试。"
+                }
+            } catch (e: Throwable) {
+                errorText = e.message ?: "搜索失败"
+            } finally {
+                isSearching = false
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(KTVColors.BackgroundBrush)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("在线搜歌导入", fontSize = 18.sp, fontWeight = FontWeight.Black, color = Color.White)
+                Text(
+                    "✕ 关闭",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = KTVColors.NeonCyan,
+                    modifier = Modifier.clickable { onDismiss() }.padding(4.dp)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = keyword,
+                    onValueChange = { keyword = it },
+                    placeholder = { Text("输入歌名或歌手（如：王力宏 爱错）", fontSize = 12.sp, color = KTVColors.TextSecondary) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = KTVColors.NeonCyan,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f)
+                    )
+                )
+                Text(
+                    if (isSearching) "搜中" else "搜索",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(KTVColors.AccentBrush)
+                        .clickable(enabled = !isSearching && keyword.isNotBlank()) { doSearch() }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OnlineMusicSource.entries.forEach { src ->
+                        val active = (selectedSource == src)
+                        Text(
+                            src.displayName,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (active) KTVColors.NeonCyan else Color.White.copy(alpha = 0.78f),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (active) KTVColors.NeonCyan.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, if (active) KTVColors.NeonCyan else Color.Transparent, CircleShape)
+                                .clickable {
+                                    selectedSource = src
+                                    if (keyword.isNotBlank()) doSearch(src)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                Text(
+                    if (showSettings) "收起设置" else "⚙ 音源/直链",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White.copy(alpha = 0.88f),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .clickable { showSettings = !showSettings }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+
+            if (showSettings) {
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("粘贴音频直链导入 (MP3 / FLAC / M4A)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                        OutlinedTextField(
+                            value = directUrlText,
+                            onValueChange = { directUrlText = it },
+                            placeholder = { Text("https://.../song.mp3", fontSize = 11.sp, color = KTVColors.TextSecondary) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = directTitleText,
+                                onValueChange = { directTitleText = it },
+                                placeholder = { Text("歌曲名（可选）", fontSize = 11.sp, color = KTVColors.TextSecondary) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                                colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                            )
+                            Text(
+                                "下载导入",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.Black,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(KTVColors.NeonCyan)
+                                    .clickable(enabled = directUrlText.isNotBlank()) {
+                                        onImportDirectUrl(directUrlText, directTitleText)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("搜歌接口（默认 GD音乐台，兼容 Meting）", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                            Text(
+                                "恢复默认",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KTVColors.NeonPink,
+                                modifier = Modifier.clickable {
+                                    OnlineMusicService.resetDefaultApiUrl(context)
+                                    customApiText = OnlineMusicService.getApiBaseUrl(context)
+                                    savedHint = "已恢复默认接口"
+                                }
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = customApiText,
+                                onValueChange = { customApiText = it },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                                colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                            )
+                            Text(
+                                "保存",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White.copy(alpha = 0.16f))
+                                    .clickable {
+                                        OnlineMusicService.setApiBaseUrl(context, customApiText)
+                                        savedHint = "✓ 接口已保存"
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                        savedHint?.let { Text(it, fontSize = 10.5.sp, color = KTVColors.NeonGreen) }
+                    }
+                }
+            }
+
+            errorText?.let { Text(it, fontSize = 12.sp, color = KTVColors.NeonAmber) }
+
+            if (isSearching) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = KTVColors.NeonCyan)
+            }
+
+            if (results.isEmpty() && !isSearching) {
+                Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("🎵", fontSize = 40.sp)
+                        Text("搜歌后一键下载 + 自动歌词 + AI 分离", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Text("支持切换「网易云 / JOOX华语」双源，也可点「⚙ 音源/直链」贴音频网址或自定义 Meting 接口。", fontSize = 11.5.sp, color = KTVColors.TextSecondary)
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(results, key = { it.id }) { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(item.name, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    if (item.album.isBlank()) item.artist else "${item.artist} · ${item.album}",
+                                    fontSize = 11.sp,
+                                    color = KTVColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                "⬇ 下载分离",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(KTVColors.AccentBrush)
+                                    .clickable { onPickSong(item) }
+                                    .padding(horizontal = 11.dp, vertical = 7.dp)
+                            )
                         }
                     }
                 }

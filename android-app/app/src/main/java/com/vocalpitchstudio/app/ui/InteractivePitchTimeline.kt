@@ -80,7 +80,10 @@ fun InteractivePitchTimeline(
     showOriginal: Boolean = true,
     showMine: Boolean = true,
     isFullscreenInstance: Boolean = false,
-    onSeek: ((Double, Boolean) -> Unit)? = null,
+    onScrubStart: (() -> Unit)? = null,
+    onScrubChange: ((Double) -> Unit)? = null,
+    onScrubEnd: ((Double) -> Unit)? = null,
+    onTapSeek: ((Double) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val visibleWindowSec = 10.0
@@ -102,6 +105,8 @@ fun InteractivePitchTimeline(
     var isFollowingLive by remember { mutableStateOf(true) }
     var isAutoPitchCenter by remember { mutableStateOf(true) }
     var isDragging by remember { mutableStateOf(false) }
+    var isScrubbingPlayhead by remember { mutableStateOf(false) }
+    var lastScrubTime by remember { mutableStateOf<Double?>(null) }
     var showFullscreenDialog by remember { mutableStateOf(false) }
 
     val halfSpan = visibleSemitones * 0.5
@@ -178,7 +183,7 @@ fun InteractivePitchTimeline(
 
     LaunchedEffect(playbackTime, frames.size) {
         val pt = playbackTime
-        if (pt != null && !isDragging) {
+        if (pt != null && !isDragging && !isScrubbingPlayhead) {
             val endNow = if (isLive && isFollowingLive) max(visibleWindowSec, totalDuration + 0.5) else viewportEndTime
             val startNow = max(0.0, endNow - visibleWindowSec)
             if (pt < startNow + 0.6 || pt > endNow - 1.2) {
@@ -236,15 +241,15 @@ fun InteractivePitchTimeline(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(isFullscreenInstance, isLive, onSeek, startT, totalDuration) {
+                .pointerInput(isFullscreenInstance, isLive, onTapSeek, startT, totalDuration) {
                     detectTapGestures(
                         onTap = { offset ->
-                            if (!isLive && onSeek != null) {
+                            if (!isLive && onTapSeek != null) {
                                 val yAxisW = 44.dp.toPx()
                                 val plotW = max(1f, size.width - yAxisW - 10.dp.toPx())
                                 val ratio = ((offset.x - yAxisW) / plotW).coerceIn(0f, 1f)
                                 val tappedT = (startT + ratio * visibleWindowSec).coerceIn(0.0, max(0.1, totalDuration))
-                                onSeek(tappedT, true)
+                                onTapSeek(tappedT)
                             }
                         },
                         onDoubleTap = {
@@ -252,46 +257,87 @@ fun InteractivePitchTimeline(
                         }
                     )
                 }
-                .pointerInput(totalDuration, isLive, isFullscreenInstance, onSeek) {
-                    var movedH = 0f
+                .pointerInput(totalDuration, isLive, isFullscreenInstance, onScrubStart, onScrubChange, onScrubEnd, playbackTime) {
+                    var scrubbingLine = false
+                    var fingerX = 0f
                     detectDragGestures(
-                        onDragStart = {
-                            isDragging = true
-                            movedH = 0f
-                            isFollowingLive = false
-                            isAutoPitchCenter = false
-                            viewportEndTime = effectiveEnd
-                            viewportCenterMidi = centerMidi
+                        onDragStart = { startOffset ->
+                            val yAxisW = 44.dp.toPx()
+                            val plotW = max(1f, size.width - yAxisW - 10.dp.toPx())
+                            val curEnd = if (isLive && isFollowingLive) max(visibleWindowSec, totalDuration + 0.5) else viewportEndTime
+                            val curStart = max(0.0, curEnd - visibleWindowSec)
+                            val pt = playbackTime
+                            val playheadX = if (pt != null) yAxisW + ((pt - curStart) / visibleWindowSec).toFloat() * plotW else -9999f
+
+                            if (!isLive && onScrubChange != null && pt != null && abs(startOffset.x - playheadX) <= 32.dp.toPx()) {
+                                scrubbingLine = true
+                                fingerX = startOffset.x
+                                isScrubbingPlayhead = true
+                                onScrubStart?.invoke()
+                                val ratio = ((fingerX - yAxisW) / plotW).coerceIn(0f, 1f)
+                                val targetT = (curStart + ratio * visibleWindowSec).coerceIn(0.0, max(0.1, totalDuration))
+                                lastScrubTime = targetT
+                                onScrubChange(targetT)
+                            } else {
+                                scrubbingLine = false
+                                isDragging = true
+                                isFollowingLive = false
+                                isAutoPitchCenter = false
+                                viewportEndTime = curEnd
+                                viewportCenterMidi = centerMidi
+                            }
                         },
                         onDragEnd = {
-                            isDragging = false
-                            val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
-                            if (isLive && abs(viewportEndTime - maxEnd) < 0.4) {
-                                isFollowingLive = true
-                            }
-                            if (!isLive && onSeek != null && movedH > 6f) {
-                                val curStart = max(0.0, viewportEndTime - visibleWindowSec)
-                                val focusT = (curStart + visibleWindowSec * 0.28).coerceIn(0.0, max(0.1, totalDuration))
-                                onSeek(focusT, true)
+                            if (scrubbingLine) {
+                                val finalT = lastScrubTime ?: playbackTime ?: 0.0
+                                scrubbingLine = false
+                                isScrubbingPlayhead = false
+                                lastScrubTime = null
+                                onScrubEnd?.invoke(finalT)
+                            } else {
+                                isDragging = false
+                                val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
+                                if (isLive && abs(viewportEndTime - maxEnd) < 0.4) {
+                                    isFollowingLive = true
+                                }
                             }
                         },
-                        onDragCancel = { isDragging = false },
+                        onDragCancel = {
+                            if (scrubbingLine) {
+                                val finalT = lastScrubTime ?: playbackTime ?: 0.0
+                                scrubbingLine = false
+                                isScrubbingPlayhead = false
+                                lastScrubTime = null
+                                onScrubEnd?.invoke(finalT)
+                            }
+                            isDragging = false
+                        },
                         onDrag = { change, dragAmount ->
                             change.consume()
-                            movedH += abs(dragAmount.x)
-                            val plotW = max(1f, size.width - 48.dp.toPx())
+                            val yAxisW = 44.dp.toPx()
+                            val plotW = max(1f, size.width - yAxisW - 10.dp.toPx())
                             val plotH = max(1f, size.height - 34.dp.toPx())
-                            val deltaSec = -dragAmount.x * (visibleWindowSec / plotW)
                             val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
-                            viewportEndTime = (viewportEndTime + deltaSec).coerceIn(visibleWindowSec, maxEnd)
 
-                            val deltaMidi = dragAmount.y * (visibleSemitones / plotH)
-                            viewportCenterMidi = (viewportCenterMidi + deltaMidi).coerceIn(loClamp, hiClamp)
-
-                            if (!isLive && onSeek != null && movedH > 6f) {
+                            if (scrubbingLine) {
+                                fingerX += dragAmount.x
+                                // 拖到窗口左右边缘时自动平滑推屏
+                                if (fingerX > yAxisW + plotW - 18.dp.toPx() && viewportEndTime < maxEnd) {
+                                    viewportEndTime = min(maxEnd, viewportEndTime + 0.14)
+                                } else if (fingerX < yAxisW + 18.dp.toPx() && viewportEndTime > visibleWindowSec) {
+                                    viewportEndTime = max(visibleWindowSec, viewportEndTime - 0.14)
+                                }
                                 val curStart = max(0.0, viewportEndTime - visibleWindowSec)
-                                val focusT = (curStart + visibleWindowSec * 0.28).coerceIn(0.0, max(0.1, totalDuration))
-                                onSeek(focusT, false)
+                                val ratio = ((fingerX - yAxisW) / plotW).coerceIn(0f, 1f)
+                                val targetT = (curStart + ratio * visibleWindowSec).coerceIn(0.0, max(0.1, totalDuration))
+                                lastScrubTime = targetT
+                                onScrubChange?.invoke(targetT)
+                            } else {
+                                val deltaSec = -dragAmount.x * (visibleWindowSec / plotW)
+                                viewportEndTime = (viewportEndTime + deltaSec).coerceIn(visibleWindowSec, maxEnd)
+
+                                val deltaMidi = dragAmount.y * (visibleSemitones / plotH)
+                                viewportCenterMidi = (viewportCenterMidi + deltaMidi).coerceIn(loClamp, hiClamp)
                             }
                         }
                     )
@@ -519,10 +565,35 @@ fun InteractivePitchTimeline(
                     }
                 }
 
-                // 8. 同步播放头 + 横向瞄准线 + 防重叠双悬浮音名标牌
+                // 8. 同步播放头竖线 + 顶部醒目可拖动圆形抓手 + 防重叠双悬浮音名标牌
                 if (playbackTime != null && playbackTime in startT..effectiveEnd) {
                     val px = xForTime(playbackTime)
-                    drawLine(KTVColors.NeonAmber, Offset(px, topPad), Offset(px, topPad + plotH), 2.5f)
+                    drawLine(KTVColors.NeonAmber, Offset(px, topPad), Offset(px, topPad + plotH), if (isScrubbingPlayhead) 3.2f * density else 2.2f * density)
+
+                    if (!isLive && onScrubChange != null) {
+                        val hr = (if (isScrubbingPlayhead) 7.5f else 6.0f) * density
+                        drawCircle(Color.White, hr + 1.6f * density, Offset(px, topPad + hr + 1f * density))
+                        drawCircle(KTVColors.NeonAmber, hr, Offset(px, topPad + hr + 1f * density))
+                        drawCircle(KTVColors.NeonAmber, 3.5f * density, Offset(px, topPad + plotH - 3.5f * density))
+
+                        if (isScrubbingPlayhead) {
+                            val sInt = playbackTime.toInt().coerceAtLeast(0)
+                            val tenths = ((playbackTime - floor(playbackTime)) * 10.0).toInt().coerceIn(0, 9)
+                            val tStr = "${sInt / 60}:${String.format("%02d", sInt % 60)}.$tenths"
+                            val tx = px.coerceIn(yAxisW + 28f * density, yAxisW + plotW - 28f * density)
+                            pillTextPaint.textSize = 9.5f * density
+                            pillTextPaint.color = android.graphics.Color.rgb(251, 191, 36)
+                            drawPill(
+                                text = tStr,
+                                cx = tx,
+                                cy = topPad + 24f * density,
+                                bgColor = android.graphics.Color.argb(230, 0, 0, 0),
+                                density = density,
+                                pillPaint = pillPaint,
+                                textPaint = pillTextPaint
+                            )
+                        }
+                    }
 
                     val refFr = if (showOriginal) nearestVoiced(referenceFrames, playbackTime) else null
                     val usrFr = if (showMine) nearestVoiced(frames, playbackTime) else null
@@ -684,7 +755,10 @@ fun InteractivePitchTimeline(
                     showOriginal = showOriginal,
                     showMine = showMine,
                     isFullscreenInstance = true,
-                    onSeek = onSeek,
+                    onScrubStart = onScrubStart,
+                    onScrubChange = onScrubChange,
+                    onScrubEnd = onScrubEnd,
+                    onTapSeek = onTapSeek,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)

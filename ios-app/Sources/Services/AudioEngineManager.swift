@@ -29,10 +29,11 @@ public final class AudioEngineManager {
     )
     public var livePitchHistory: [PitchFrame] = []
 
-    // 练声仪当次临时录音回放状态（绝不永久保存）
+    // 练声仪当次临时录音回放状态（绝不永久保存，v1.8 支持暂停、继续与竖线拖动定位）
     public var hasLiveRecording: Bool = false
     public var isPlayingLiveRecording: Bool = false
     public var livePlaybackTime: Double?
+    public var liveRecordingDuration: Double = 0.0
 
     // KTV 调音台参数（默认开启外放防串音，插耳机自动切高保真耳机模式）
     public var routingMode: AudioRoutingMode = .speakerAEC
@@ -188,6 +189,7 @@ public final class AudioEngineManager {
             totalCapturedSamples = 0
             hasLiveRecording = false
             livePlaybackTime = nil
+            liveRecordingDuration = 0.0
 
             installMicrophoneTap(tempRecordingURL: liveTempRecordingURL)
             engine.prepare()
@@ -199,38 +201,55 @@ public final class AudioEngineManager {
         }
     }
 
-    /// 回放/停止练声仪本次临时录音（同步驱动曲线黄色播放头）
+    /// 回放/暂停练声仪本次临时录音（同步驱动曲线黄色播放头竖线）
     public func toggleLiveRecordingPlayback() {
         if isPlayingLiveRecording {
-            stopLiveRecordingPlayback()
+            pauseLiveRecordingPlayback()
             return
         }
+        let startT: Double
+        if let cur = livePlaybackTime, liveRecordingDuration > 0.2, cur < liveRecordingDuration - 0.15 {
+            startT = max(0, cur)
+        } else {
+            startT = 0.0
+        }
+        startLiveRecordingPlayback(from: startT)
+    }
+
+    public func startLiveRecordingPlayback(from targetSeconds: Double) {
         guard !isRunning, FileManager.default.fileExists(atPath: liveTempRecordingURL.path) else {
             hasLiveRecording = false
             return
         }
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
-            try session.setActive(true)
-
-            let player = try AVAudioPlayer(contentsOf: liveTempRecordingURL)
-            player.volume = 1.0
-            player.currentTime = 0
-            player.prepareToPlay()
+            if livePlaybackPlayer == nil {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: [])
+                try session.setActive(true)
+                let player = try AVAudioPlayer(contentsOf: liveTempRecordingURL)
+                player.volume = 1.0
+                player.prepareToPlay()
+                livePlaybackPlayer = player
+                liveRecordingDuration = max(player.duration, livePitchHistory.last?.time ?? 0)
+            }
+            guard let player = livePlaybackPlayer else { return }
+            let clamped = max(0.0, min(max(0.0, player.duration - 0.05), targetSeconds))
+            player.currentTime = clamped
             guard player.play() else { return }
 
-            livePlaybackPlayer = player
             isPlayingLiveRecording = true
-            livePlaybackTime = 0.0
+            livePlaybackTime = clamped
 
             livePlaybackTimer?.invalidate()
             livePlaybackTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, let p = self.livePlaybackPlayer else { return }
                     if !p.isPlaying {
-                        self.stopLiveRecordingPlayback()
+                        if (self.livePlaybackTime ?? 0) >= max(0, p.duration - 0.25) {
+                            self.livePlaybackTime = p.duration
+                        }
+                        self.pauseLiveRecordingPlayback()
                     } else {
                         self.livePlaybackTime = p.currentTime
                     }
@@ -242,19 +261,40 @@ public final class AudioEngineManager {
         }
     }
 
+    public func pauseLiveRecordingPlayback() {
+        livePlaybackTimer?.invalidate()
+        livePlaybackTimer = nil
+        livePlaybackPlayer?.pause()
+        isPlayingLiveRecording = false
+    }
+
+    /// 练声仪拖动竖线/进度条松手后一次性精准定位（避免拖动过程中反复 seek 导致卡顿）
+    public func seekLiveRecording(to targetSeconds: Double, resume: Bool) {
+        let maxDur = max(liveRecordingDuration, livePitchHistory.last?.time ?? 0.0)
+        let clamped = max(0.0, min(max(0.0, maxDur), targetSeconds))
+        livePlaybackTime = clamped
+        if resume {
+            startLiveRecordingPlayback(from: clamped)
+        } else {
+            livePlaybackPlayer?.currentTime = max(0.0, min(max(0.0, (livePlaybackPlayer?.duration ?? maxDur) - 0.05), clamped))
+        }
+    }
+
     public func stopLiveRecordingPlayback() {
         livePlaybackTimer?.invalidate()
         livePlaybackTimer = nil
         livePlaybackPlayer?.stop()
         livePlaybackPlayer = nil
         isPlayingLiveRecording = false
-        livePlaybackTime = nil
+        livePlaybackTime = hasLiveRecording ? 0.0 : nil
     }
 
     public func deleteLiveTempRecording() {
         stopLiveRecordingPlayback()
         try? FileManager.default.removeItem(at: liveTempRecordingURL)
         hasLiveRecording = false
+        liveRecordingDuration = 0.0
+        livePlaybackTime = nil
     }
 
     // MARK: - 2. KTV 跟唱模式（修复起播卡住进度条不动 & 放大响度）
@@ -453,8 +493,19 @@ public final class AudioEngineManager {
         onPitchFrameCallback = nil
 
         if wasLiveTuner {
-            hasLiveRecording = FileManager.default.fileExists(atPath: liveTempRecordingURL.path)
-                && !livePitchHistory.isEmpty
+            let exists = FileManager.default.fileExists(atPath: liveTempRecordingURL.path) && !livePitchHistory.isEmpty
+            hasLiveRecording = exists
+            if exists {
+                if let p = try? AVAudioPlayer(contentsOf: liveTempRecordingURL) {
+                    liveRecordingDuration = max(p.duration, livePitchHistory.last?.time ?? 0)
+                } else {
+                    liveRecordingDuration = livePitchHistory.last?.time ?? 0
+                }
+                livePlaybackTime = 0.0
+            } else {
+                liveRecordingDuration = 0.0
+                livePlaybackTime = nil
+            }
         }
 
         return recordedFrames

@@ -73,6 +73,7 @@ fun PitchRollCanvas(
     keyTransposeSemitones: Double,
     allowOctaveShift: Boolean,
     isFullscreen: Boolean = false,
+    onScrubStart: (() -> Unit)? = null,
     onSeek: ((Double) -> Unit)? = null,
     onToggleFullscreen: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -158,28 +159,37 @@ fun PitchRollCanvas(
                         detectTapGestures(onDoubleTap = { onToggleFullscreen() })
                     }
                 }
-                .pointerInput(duration, onSeek, currentTime, isFullscreen) {
+                .pointerInput(duration, onScrubStart, onSeek, currentTime, isFullscreen) {
                     var axis = 0 // 0=undecided, 1=horizontal, 2=vertical
                     var totalDx = 0f
                     var totalDy = 0f
                     var startShift = 0.0
                     var startScrubT = 0.0
+                    var startNearPlayhead = false
                     detectDragGestures(
-                        onDragStart = {
+                        onDragStart = { startOffset ->
                             axis = 0
                             totalDx = 0f
                             totalDy = 0f
                             startShift = manualVerticalShift
                             startScrubT = currentTime
+                            val yAxisW = 44.dp.toPx()
+                            val plotW = max(1f, size.width - yAxisW)
+                            val phX = yAxisW + plotW * (pastWindow / (pastWindow + futureWindow)).toFloat()
+                            startNearPlayhead = abs(startOffset.x - phX) <= 32.dp.toPx()
                         },
                         onDragEnd = {
                             if (axis == 1) {
-                                scrubPreviewTime?.let { onSeek?.invoke(it) }
+                                val target = scrubPreviewTime ?: startScrubT
+                                onSeek?.invoke(target)
                             }
                             scrubPreviewTime = null
                             axis = 0
                         },
                         onDragCancel = {
+                            if (axis == 1) {
+                                onSeek?.invoke(scrubPreviewTime ?: startScrubT)
+                            }
                             scrubPreviewTime = null
                             axis = 0
                         },
@@ -187,8 +197,13 @@ fun PitchRollCanvas(
                             change.consume()
                             totalDx += dragAmount.x
                             totalDy += dragAmount.y
-                            if (axis == 0 && (abs(totalDx) > 8f || abs(totalDy) > 8f)) {
-                                axis = if (abs(totalDx) > abs(totalDy) * 1.15f && onSeek != null && duration > 1.0) 1 else 2
+                            if (axis == 0 && (abs(totalDx) > 6f || abs(totalDy) > 6f)) {
+                                if ((startNearPlayhead || abs(totalDx) > abs(totalDy) * 1.15f) && onSeek != null && duration > 1.0) {
+                                    axis = 1
+                                    onScrubStart?.invoke()
+                                } else {
+                                    axis = 2
+                                }
                             }
                             if (axis == 1) {
                                 val plotW = max(1f, size.width - 44.dp.toPx())
@@ -384,8 +399,18 @@ fun PitchRollCanvas(
                     drawPath(path, GOLDEN_YELLOW, style = Stroke(width = 3.4f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
                 }
 
-                // 7. 播放头竖线
-                drawLine(Color.White.copy(alpha = 0.75f), Offset(playheadX, 0f), Offset(playheadX, size.height), 2.5f)
+                // 7. 播放头竖线 + 顶部可拖动圆点手柄
+                drawLine(
+                    if (scrubPreviewTime != null) GOLDEN_YELLOW else Color.White.copy(alpha = 0.82f),
+                    Offset(playheadX, 0f),
+                    Offset(playheadX, size.height),
+                    if (scrubPreviewTime != null) 3.0f * density else 2.0f * density
+                )
+                if (onSeek != null) {
+                    val hr = (if (scrubPreviewTime != null) 6.5f else 5.0f) * density
+                    drawCircle(Color.White, hr + 1.4f * density, Offset(playheadX, hr + 3f * density))
+                    drawCircle(GOLDEN_YELLOW, hr, Offset(playheadX, hr + 3f * density))
+                }
 
                 // 8. 实时发声亮点 + 横向虚线直指 Y 轴 + 浮动 Key/音分徽章
                 if (activeUserPt != null) {

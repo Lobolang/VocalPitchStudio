@@ -39,6 +39,7 @@ struct VocalReportView: View {
     @State private var focusedPhraseTime: Double?
     @State private var isScrubbingBar: Bool = false
     @State private var scrubBarTime: Double = 0.0
+    @State private var wasPlayingBeforeScrub: Bool = false
     @State private var syncTimer: Timer?
 
     private let warmOrange = Color(red: 0.99, green: 0.57, blue: 0.24)
@@ -198,9 +199,13 @@ struct VocalReportView: View {
                             ),
                             in: 0...totalDuration,
                             onEditingChanged: { editing in
-                                isScrubbingBar = editing
-                                if !editing {
-                                    seekTo(scrubBarTime, autoPlay: isPlaying)
+                                if editing {
+                                    wasPlayingBeforeScrub = isPlaying
+                                    isScrubbingBar = true
+                                    pausePlayback()
+                                } else {
+                                    isScrubbingBar = false
+                                    seekTo(scrubBarTime, autoPlay: wasPlayingBeforeScrub)
                                 }
                             }
                         )
@@ -256,15 +261,19 @@ struct VocalReportView: View {
                     playbackTime: shownT,
                     showOriginal: showOriginalTrack,
                     showMine: showMyTrack,
-                    onSeek: { targetT, shouldPlay in
-                        if shouldPlay {
-                            seekTo(targetT, autoPlay: canPlayAnyAudio)
-                        } else {
-                            playbackTime = targetT
-                            if isPlaying {
-                                syncPlayersPosition(to: targetT, keepPlaying: true)
-                            }
-                        }
+                    onScrubStart: {
+                        wasPlayingBeforeScrub = isPlaying
+                        pausePlayback()
+                    },
+                    onScrubChange: { targetT in
+                        playbackTime = targetT
+                        scrubBarTime = targetT
+                    },
+                    onScrubEnd: { targetT in
+                        seekTo(targetT, autoPlay: wasPlayingBeforeScrub)
+                    },
+                    onTapSeek: { targetT in
+                        seekTo(targetT, autoPlay: canPlayAnyAudio)
                     }
                 )
                 .frame(height: 205)
