@@ -333,21 +333,21 @@ fun PitchRollCanvas(
                     val rectTop = Offset(x1, y - barH * 0.5f)
                     val rectSize = Size(barW, barH)
                     drawRoundRect(
-                        color = if (active) KTVColors.NeonCyan.copy(alpha = 0.85f) else KTVColors.NeonCyan.copy(alpha = 0.36f),
+                        color = if (active) KTVColors.NeonCyan.copy(alpha = 0.54f) else KTVColors.NeonCyan.copy(alpha = 0.28f),
                         topLeft = rectTop,
                         size = rectSize,
                         cornerRadius = CornerRadius(barH * 0.5f, barH * 0.5f)
                     )
                     drawRoundRect(
-                        color = if (active) Color.White.copy(alpha = 0.95f) else KTVColors.NeonCyan.copy(alpha = 0.65f),
+                        color = if (active) KTVColors.NeonCyan.copy(alpha = 0.95f) else KTVColors.NeonCyan.copy(alpha = 0.58f),
                         topLeft = rectTop,
                         size = rectSize,
                         cornerRadius = CornerRadius(barH * 0.5f, barH * 0.5f),
-                        style = Stroke(width = if (active) 2.5f else 1.5f)
+                        style = Stroke(width = if (active) 2.2f else 1.4f)
                     )
                     if (barW >= 24f * density) {
                         labelPaint.textSize = (if (isFullscreen) 9.5f else 8.5f) * density
-                        labelPaint.color = if (active) android.graphics.Color.BLACK else android.graphics.Color.argb(225, 255, 255, 255)
+                        labelPaint.color = if (active) android.graphics.Color.WHITE else android.graphics.Color.argb(220, 255, 255, 255)
                         labelPaint.isFakeBoldText = true
                         drawContext.canvas.nativeCanvas.drawText(
                             PitchMath.midiToNoteName(targetM),
@@ -358,8 +358,15 @@ fun PitchRollCanvas(
                     }
                 }
 
-                // 6. 单条丝滑亮金黄演唱曲线 (#FACC15)
+                // 6. 深暗色外描边 + 单条丝滑亮金黄演唱曲线 (#FACC15)，与原唱蓝条重合依旧锐利醒目！
+                val darkOutline = Color(0xEB0A0D1F)
                 for (seg in segments) {
+                    if (seg.size == 1) {
+                        val pt = Offset(xForTime(seg[0].first), yForMidi(seg[0].second))
+                        drawCircle(darkOutline, 4.5f * density, pt)
+                        drawCircle(GOLDEN_YELLOW, 2.8f * density, pt)
+                        continue
+                    }
                     if (seg.size < 2) continue
                     val path = Path()
                     path.moveTo(xForTime(seg[0].first), yForMidi(seg[0].second))
@@ -372,8 +379,9 @@ fun PitchRollCanvas(
                     }
                     val lastPt = seg.last()
                     path.lineTo(xForTime(lastPt.first), yForMidi(lastPt.second))
-                    drawPath(path, GOLDEN_YELLOW.copy(alpha = 0.30f), style = Stroke(width = 8.5f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                    drawPath(path, GOLDEN_YELLOW, style = Stroke(width = 3.3f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(path, GOLDEN_YELLOW.copy(alpha = 0.24f), style = Stroke(width = 9.5f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(path, darkOutline, style = Stroke(width = 6.4f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(path, GOLDEN_YELLOW, style = Stroke(width = 3.4f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
                 }
 
                 // 7. 播放头竖线
@@ -433,7 +441,7 @@ fun PitchRollCanvas(
             }
         }
 
-        // 右上角交互工具条：自动追音归位 + 全屏切换
+        // 右上角极简工具条：仅手动偏离时显示归位 + 全屏按钮（无冗余文字提示）
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -452,17 +460,6 @@ fun PitchRollCanvas(
                         .background(KTVColors.NeonCyan)
                         .clickable { manualVerticalShift = 0.0 }
                         .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-            } else if (onSeek != null) {
-                Text(
-                    "↔滑进度 · ↕看音域",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = KTVColors.NeonCyan,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.58f))
-                        .padding(horizontal = 7.dp, vertical = 4.dp)
                 )
             }
 
@@ -496,9 +493,8 @@ private fun buildSmoothRollSegments(
     var cur = ArrayList<Pair<Double, Double>>()
     for (fr in userFrames) {
         if (fr.time < startTime || fr.time > endTime) continue
+        // v1.7 抗重叠微断点桥接：仅在间隔 > 160ms 或大跳音时分段，绝不因单帧 AEC 跌落消失
         if (!fr.isVoiced || fr.midi <= 0.0) {
-            if (cur.size >= 2) rawSegs.add(cur)
-            cur = ArrayList()
             continue
         }
         var displayMidi = fr.midi
@@ -514,13 +510,13 @@ private fun buildSmoothRollSegments(
             }
         }
         val last = cur.lastOrNull()
-        if (last != null && ((fr.time - last.first) > 0.13 || abs(displayMidi - last.second) > 3.8)) {
-            if (cur.size >= 2) rawSegs.add(cur)
+        if (last != null && ((fr.time - last.first) > 0.16 || abs(displayMidi - last.second) > 3.8)) {
+            if (cur.isNotEmpty()) rawSegs.add(cur)
             cur = ArrayList()
         }
         cur.add(fr.time to displayMidi)
     }
-    if (cur.size >= 2) rawSegs.add(cur)
+    if (cur.isNotEmpty()) rawSegs.add(cur)
 
     return rawSegs.map { seg ->
         val n = seg.size

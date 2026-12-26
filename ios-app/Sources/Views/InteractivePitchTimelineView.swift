@@ -15,6 +15,7 @@ struct InteractivePitchTimelineView: View {
     let showOriginal: Bool
     let showMine: Bool
     let isFullscreenInstance: Bool
+    let onSeek: ((Double, Bool) -> Void)?  // (targetTime, autoPlay)
 
     @State private var viewportEndTime: Double = 10.0
     @State private var viewportCenterMidi: Double = 60.0
@@ -41,7 +42,8 @@ struct InteractivePitchTimelineView: View {
         playbackTime: Double? = nil,
         showOriginal: Bool = true,
         showMine: Bool = true,
-        isFullscreenInstance: Bool = false
+        isFullscreenInstance: Bool = false,
+        onSeek: ((Double, Bool) -> Void)? = nil
     ) {
         self.frames = frames
         self.referenceFrames = referenceFrames
@@ -53,6 +55,7 @@ struct InteractivePitchTimelineView: View {
         self.showOriginal = showOriginal
         self.showMine = showMine
         self.isFullscreenInstance = isFullscreenInstance
+        self.onSeek = onSeek
     }
 
     private var visibleSemitones: Double {
@@ -419,8 +422,17 @@ struct InteractivePitchTimelineView: View {
                         showFullscreenModal = true
                     }
                 }
+                .onTapGesture(count: 1) { location in
+                    // 复盘模式下点击曲线窗口任意位置，直接定位播放头并从此处连续播放
+                    if !isLive, let seekCb = onSeek {
+                        let clampedX = max(yAxisWidth, min(yAxisWidth + plotWidth, location.x))
+                        let ratio = Double((clampedX - yAxisWidth) / max(1, plotWidth))
+                        let tappedTime = max(0.0, min(max(0.1, totalDuration), startT + ratio * visibleWindowSec))
+                        seekCb(tappedTime, true)
+                    }
+                }
                 .gesture(
-                    DragGesture(minimumDistance: 4)
+                    DragGesture(minimumDistance: 5)
                         .onChanged { value in
                             if dragStartEndTime == nil {
                                 dragStartEndTime = effectiveEndTime
@@ -438,19 +450,32 @@ struct InteractivePitchTimelineView: View {
                             let deltaMidi = Double(value.translation.height) * midiPerPx
                             let candM = (dragStartCenterMidi ?? 60.0) + deltaMidi
                             viewportCenterMidi = max(loClamp, min(hiClamp, candM))
+
+                            // 复盘模式下左右拖动窗口时，同步实时更新播放头位置到窗口焦区（28% 处）
+                            if !isLive, let seekCb = onSeek, abs(value.translation.width) > 6 {
+                                let curStart = max(0.0, viewportEndTime - visibleWindowSec)
+                                let focusT = max(0.0, min(max(0.1, totalDuration), curStart + visibleWindowSec * 0.28))
+                                seekCb(focusT, false)
+                            }
                         }
-                        .onEnded { _ in
+                        .onEnded { value in
+                            let movedH = abs(value.translation.width)
                             dragStartEndTime = nil
                             dragStartCenterMidi = nil
                             let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
                             if isLive && abs(viewportEndTime - maxEnd) < 0.4 {
                                 isFollowingLive = true
                             }
+                            if !isLive, let seekCb = onSeek, movedH > 6 {
+                                let curStart = max(0.0, viewportEndTime - visibleWindowSec)
+                                let focusT = max(0.0, min(max(0.1, totalDuration), curStart + visibleWindowSec * 0.28))
+                                seekCb(focusT, true)
+                            }
                         }
                 )
             }
 
-            // 顶部右侧交互胶囊：自动追音/回到实时 + 一键全屏放大
+            // 顶部右侧交互工具条：仅保留归位按钮(偏离时) + 极简全屏按钮（移除拖音高/拖时间提示字）
             HStack(spacing: 6) {
                 if !isAutoPitchCenter || (isLive && !isFollowingLive) {
                     Button {
@@ -469,13 +494,6 @@ struct InteractivePitchTimelineView: View {
                             .background(KTVTheme.neonCyan.opacity(0.88), in: Capsule())
                             .foregroundStyle(.black)
                     }
-                } else {
-                    Text("↕拖音高 · ↔拖时间")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(KTVTheme.neonCyan.opacity(0.9))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.55), in: Capsule())
                 }
 
                 if !isFullscreenInstance {
@@ -561,7 +579,7 @@ struct InteractivePitchTimelineView: View {
                                     .font(.caption.monospacedDigit().bold())
                                     .foregroundStyle(mineGold)
                             } else {
-                                Text("支持上下拖动看 C1–E6 · 左右拖动回看历史")
+                                Text("自动追踪当前 Key")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -591,7 +609,8 @@ struct InteractivePitchTimelineView: View {
                         playbackTime: playbackTime,
                         showOriginal: showOriginal,
                         showMine: showMine,
-                        isFullscreenInstance: true
+                        isFullscreenInstance: true,
+                        onSeek: onSeek
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -616,13 +635,11 @@ struct InteractivePitchTimelineView: View {
         for i in startIdx..<endIdx {
             let fr = source[i]
             guard fr.isVoiced && fr.midi > 0 else {
-                if cur.count >= 2 { rawSegments.append(cur) }
-                cur.removeAll(keepingCapacity: true)
                 continue
             }
             let m = fr.midi - shiftSemitones
             if let last = cur.last {
-                if (fr.time - last.time) > 0.13 || abs(m - last.midi) > 3.8 {
+                if (fr.time - last.time) > 0.16 || abs(m - last.midi) > 3.8 {
                     if cur.count >= 2 { rawSegments.append(cur) }
                     cur.removeAll(keepingCapacity: true)
                 }

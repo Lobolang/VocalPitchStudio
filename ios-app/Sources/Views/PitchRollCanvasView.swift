@@ -227,23 +227,31 @@ struct PitchRollCanvasView: View {
                         let isActive = displayTime >= note.startTime && displayTime <= note.endTime
                         context.fill(
                             rounded,
-                            with: .color(isActive ? KTVTheme.neonCyan.opacity(0.85) : KTVTheme.neonCyan.opacity(0.36))
+                            with: .color(isActive ? KTVTheme.neonCyan.opacity(0.54) : KTVTheme.neonCyan.opacity(0.28))
                         )
                         context.stroke(
                             rounded,
-                            with: .color(isActive ? .white.opacity(0.95) : KTVTheme.neonCyan.opacity(0.65)),
-                            lineWidth: isActive ? 1.4 : 0.85
+                            with: .color(isActive ? KTVTheme.neonCyan.opacity(0.95) : KTVTheme.neonCyan.opacity(0.58)),
+                            lineWidth: isActive ? 1.3 : 0.8
                         )
                         if barW >= 24 {
                             let noteTxt = Text(PitchMath.midiToNoteName(targetM))
                                 .font(.system(size: isFullscreen ? 9.5 : 8.5, weight: .bold, design: .monospaced))
-                                .foregroundColor(isActive ? .black : .white.opacity(0.88))
+                                .foregroundColor(.white.opacity(isActive ? 0.96 : 0.85))
                             context.draw(noteTxt, at: CGPoint(x: x1 + barW * 0.5, y: y), anchor: .center)
                         }
                     }
 
-                    // 7. 用户实时演唱音高：单条丝滑亮金黄曲线 (#FACC15)
-                    for seg in segments where seg.count >= 2 {
+                    // 7. 用户实时演唱音高：深暗色外描边 + 亮金黄粗实线 (#FACC15)，与原唱蓝条重合时依旧锐利醒目！
+                    let darkOutline = Color(red: 0.04, green: 0.05, blue: 0.12).opacity(0.92)
+                    for seg in segments {
+                        if seg.count == 1 {
+                            let pt = CGPoint(x: xForTime(seg[0].time), y: yForMidi(seg[0].midi))
+                            context.fill(Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9)), with: .color(darkOutline))
+                            context.fill(Path(ellipseIn: CGRect(x: pt.x - 2.8, y: pt.y - 2.8, width: 5.6, height: 5.6)), with: .color(goldenYellow))
+                            continue
+                        }
+                        guard seg.count >= 2 else { continue }
                         var path = Path()
                         path.move(to: CGPoint(x: xForTime(seg[0].time), y: yForMidi(seg[0].midi)))
                         for i in 1..<seg.count {
@@ -255,8 +263,9 @@ struct PitchRollCanvasView: View {
                         if let last = seg.last {
                             path.addLine(to: CGPoint(x: xForTime(last.time), y: yForMidi(last.midi)))
                         }
-                        context.stroke(path, with: .color(goldenYellow.opacity(0.30)), style: StrokeStyle(lineWidth: 8.5, lineCap: .round, lineJoin: .round))
-                        context.stroke(path, with: .color(goldenYellow), style: StrokeStyle(lineWidth: 3.3, lineCap: .round, lineJoin: .round))
+                        context.stroke(path, with: .color(goldenYellow.opacity(0.24)), style: StrokeStyle(lineWidth: 9.5, lineCap: .round, lineJoin: .round))
+                        context.stroke(path, with: .color(darkOutline), style: StrokeStyle(lineWidth: 6.4, lineCap: .round, lineJoin: .round))
+                        context.stroke(path, with: .color(goldenYellow), style: StrokeStyle(lineWidth: 3.4, lineCap: .round, lineJoin: .round))
                     }
 
                     // 8. 播放头竖线
@@ -344,7 +353,7 @@ struct PitchRollCanvasView: View {
                 .allowsHitTesting(false)
             }
 
-            // 顶部右侧交互工具条：自动追音归位 + 全屏切换
+            // 顶部右侧交互工具条：仅在手动偏离时显示归位 + 极简全屏按钮（无冗余文字提示）
             HStack(spacing: 6) {
                 if abs(manualVerticalShift) > 1.0 {
                     Button("🎯 自动追音") {
@@ -355,13 +364,6 @@ struct PitchRollCanvasView: View {
                     .padding(.vertical, 4)
                     .background(KTVTheme.neonCyan.opacity(0.9), in: Capsule())
                     .foregroundStyle(.black)
-                } else if onSeek != nil {
-                    Text("↔滑进度 · ↕看音域")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(KTVTheme.neonCyan.opacity(0.9))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.58), in: Capsule())
                 }
 
                 if let toggleFS = onToggleFullscreen {
@@ -411,9 +413,8 @@ struct PitchRollCanvasView: View {
         var cur: [(time: Double, midi: Double)] = []
 
         for fr in visibleUser {
+            // v1.7 抗重叠微断点桥接：不再因单帧 AEC 跌落立即切断或丢弃短音段，仅在间隔 > 160ms 或大跳音时分段
             guard fr.isVoiced && fr.midi > 0 else {
-                if cur.count >= 2 { rawSegs.append(cur) }
-                cur.removeAll(keepingCapacity: true)
                 continue
             }
             var displayMidi = fr.midi
@@ -426,14 +427,14 @@ struct PitchRollCanvasView: View {
                 else if dUp < d0 && dUp < dDown { displayMidi = fr.midi + 12 }
             }
             if let last = cur.last {
-                if (fr.time - last.time) > 0.13 || abs(displayMidi - last.midi) > 3.8 {
-                    if cur.count >= 2 { rawSegs.append(cur) }
+                if (fr.time - last.time) > 0.16 || abs(displayMidi - last.midi) > 3.8 {
+                    if !cur.isEmpty { rawSegs.append(cur) }
                     cur.removeAll(keepingCapacity: true)
                 }
             }
             cur.append((fr.time, displayMidi))
         }
-        if cur.count >= 2 { rawSegs.append(cur) }
+        if !cur.isEmpty { rawSegs.append(cur) }
 
         return rawSegs.map { seg in
             let n = seg.count

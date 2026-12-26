@@ -122,7 +122,7 @@ struct SingStudioView: View {
                 audio.isAccompanimentEnabled = true
                 audio.isGuideVocalEnabled = false
                 audio.accompanimentVolume = 1.0
-                audio.guideVocalVolume = 0.95
+                audio.guideVocalVolume = 0.65
                 audio.updateVolumes()
             }
             .onDisappear {
@@ -399,11 +399,14 @@ struct SingStudioView: View {
     private var mixerConsole: some View {
         @Bindable var audioBinding = audio
         return GlassCard {
-            VStack(spacing: 10) {
-                // 背景音乐开关 + 原唱引导开关（完全独立可任意组合）
+            VStack(spacing: 8) {
+                // 背景音乐开关 + 原唱引导开关（完全独立可任意组合，并与下方双音量滑块联动）
                 HStack(spacing: 8) {
                     Button {
                         audio.isAccompanimentEnabled.toggle()
+                        if audio.isAccompanimentEnabled && audio.accompanimentVolume < 0.05 {
+                            audio.accompanimentVolume = 0.85
+                        }
                     } label: {
                         Label(
                             audio.isAccompanimentEnabled ? "背景音乐：开" : "背景音乐：关",
@@ -411,7 +414,7 @@ struct SingStudioView: View {
                         )
                         .font(.caption.weight(.bold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
                         .background(audio.isAccompanimentEnabled ? KTVTheme.neonGreen.opacity(0.24) : Color.white.opacity(0.08))
                         .foregroundStyle(audio.isAccompanimentEnabled ? KTVTheme.neonGreen : Color.white.opacity(0.7))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -419,6 +422,9 @@ struct SingStudioView: View {
 
                     Button {
                         audio.isGuideVocalEnabled.toggle()
+                        if audio.isGuideVocalEnabled && audio.guideVocalVolume < 0.05 {
+                            audio.guideVocalVolume = 0.65
+                        }
                     } label: {
                         Label(
                             audio.isGuideVocalEnabled ? "原唱引导：开" : "原唱引导：关",
@@ -426,33 +432,66 @@ struct SingStudioView: View {
                         )
                         .font(.caption.weight(.bold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
                         .background(audio.isGuideVocalEnabled ? KTVTheme.neonPink.opacity(0.28) : Color.white.opacity(0.08))
                         .foregroundStyle(audio.isGuideVocalEnabled ? KTVTheme.neonPink : Color.white.opacity(0.7))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
                 }
 
-                // 伴奏音量
-                HStack {
+                // 伴奏音量（拖动随时生效）
+                HStack(spacing: 6) {
                     Text("伴奏量")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, alignment: .leading)
-                    Slider(value: $audioBinding.accompanimentVolume, in: 0...1, step: 0.05)
-                        .tint(KTVTheme.neonGreen)
-                        .disabled(!audio.isAccompanimentEnabled)
+                        .frame(width: 42, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { audio.isAccompanimentEnabled ? audio.accompanimentVolume : 0 },
+                            set: { val in
+                                audio.accompanimentVolume = val
+                                audio.isAccompanimentEnabled = val > 0.01
+                            }
+                        ),
+                        in: 0...1,
+                        step: 0.05
+                    )
+                    .tint(KTVTheme.neonGreen)
                     Text("\(Int((audio.isAccompanimentEnabled ? audio.accompanimentVolume : 0) * 100))%")
                         .font(.caption.monospacedDigit().bold())
                         .frame(width: 36, alignment: .trailing)
                 }
 
+                // 原唱音量（拖动随时实时生效，>0 自动开启原唱引导，0 自动关闭）
+                HStack(spacing: 6) {
+                    Text("原唱量")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 42, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { audio.isGuideVocalEnabled ? audio.guideVocalVolume : 0 },
+                            set: { val in
+                                audio.guideVocalVolume = val
+                                audio.isGuideVocalEnabled = val > 0.01
+                            }
+                        ),
+                        in: 0...1,
+                        step: 0.05
+                    )
+                    .tint(KTVTheme.neonPink)
+                    Text("\(Int((audio.isGuideVocalEnabled ? audio.guideVocalVolume : 0) * 100))%")
+                        .font(.caption.monospacedDigit().bold())
+                        .foregroundStyle(audio.isGuideVocalEnabled ? KTVTheme.neonPink : .secondary)
+                        .frame(width: 36, alignment: .trailing)
+                }
+
                 // 升降调 (-6 ... +6 半音) + 八度容错开关
-                HStack {
+                HStack(spacing: 6) {
                     Text("升降调")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, alignment: .leading)
+                        .frame(width: 42, alignment: .leading)
                     Button { audio.pitchShiftSemitones = max(-6, audio.pitchShiftSemitones - 1) } label: {
                         Image(systemName: "minus.circle")
                     }

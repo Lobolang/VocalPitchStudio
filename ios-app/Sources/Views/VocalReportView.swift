@@ -1,21 +1,24 @@
 import AVFoundation
 import SwiftUI
 
-private enum ReviewAudioSource: Equatable {
-    case mine
-    case original
+private enum ReviewAudioMode: String, CaseIterable, Identifiable {
+    case mine = "听我的"
+    case original = "听原唱"
+    case both = "我+原唱"
+
+    var id: String { rawValue }
 }
 
 private enum ReportTab: String, CaseIterable {
-    case phraseCompare = "逐句音高复盘"
-    case overview = "六维雷达与建议"
+    case phraseCompare = "音高对比复盘"
+    case overview = "六维雷达与诊断"
 }
 
-/// 魅 KTV 式多维唱功诊断报告页（v1.3 吸顶固定双轨曲线架构）：
-/// - 「逐句音高复盘」页：顶部永久固定双轨音高对比曲线（全音名 CDEFGAB 双向可拖 + 原唱蓝带 vs 我的橙粉粗线 + 独立显隐开关），
-///   下方逐句列表独立滚动，下拉到第 30 句也始终看得到上方曲线同步联动！
-/// - 「六维雷达与建议」页：综合评级 (SSS~C)、声音画像标签、6 维雷达图、细项分与 AI 声乐教练建议。
-/// - 个人干声仅放系统临时缓存，离开报告页立即自动物理删除。
+/// 魅KTV 同款六维唱功诊断与全曲连续复盘页（v1.7）：
+/// - 「音高对比复盘」：全曲连续可点可拖 + 听我的 / 听原唱 / 我+原唱合听（延迟自动对齐）三模式实时秒切，
+///   点击曲线窗口或拖动窗口直接定位连续播放，下方逐句列表作为快捷书签联动高亮。
+/// - 「六维雷达与诊断」：对齐魅K六维（音准/节奏/感情/气息/吐字/技巧）+ 公开评分公式弹窗
+///   + 分音区实测音准热力卡 + 节奏/尾音指标卡 + 逐曲实测诊断（每条支持一键跳回合听校准）。
 struct VocalReportView: View {
     let report: VocalReport
     let reference: ReferenceAnalysis?
@@ -25,14 +28,21 @@ struct VocalReportView: View {
     @State private var selectedTab: ReportTab = .phraseCompare
     @State private var showOriginalTrack: Bool = true
     @State private var showMyTrack: Bool = true
+    @State private var showRulesSheet: Bool = false
 
-    @State private var reviewPlayer: AVAudioPlayer?
-    @State private var activePhraseIndex: Int?
-    @State private var activeSource: ReviewAudioSource?
-    @State private var playbackTime: Double?
+    // 全曲连续双轨同步播放状态
+    @State private var audioMode: ReviewAudioMode = .both
+    @State private var minePlayer: AVAudioPlayer?
+    @State private var origPlayer: AVAudioPlayer?
+    @State private var isPlaying: Bool = false
+    @State private var playbackTime: Double = 0.0
     @State private var focusedPhraseTime: Double?
-    @State private var playbackEndTime: Double = 0
+    @State private var isScrubbingBar: Bool = false
+    @State private var scrubBarTime: Double = 0.0
     @State private var syncTimer: Timer?
+
+    private let warmOrange = Color(red: 0.99, green: 0.57, blue: 0.24)
+    private let mixPurple = Color(red: 0.72, green: 0.45, blue: 0.98)
 
     init(report: VocalReport, reference: ReferenceAnalysis?, tempUserAudioURL: URL? = nil) {
         self.report = report
@@ -50,12 +60,23 @@ struct VocalReportView: View {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    private var totalDuration: Double {
+        let refDur = reference?.duration ?? 0
+        let phraseDur = report.phrases.map(\.endTime).max() ?? 0
+        let userDur = report.userFrames.last?.time ?? 0
+        let playerDur = max(origPlayer?.duration ?? 0, minePlayer?.duration ?? 0)
+        return max(1.0, max(max(refDur, phraseDur), max(userDur, playerDur)))
+    }
+
+    private var canPlayAnyAudio: Bool {
+        hasTempUserAudio || originalVocalsURL != nil
+    }
+
     var body: some View {
         ZStack {
             KTVTheme.backgroundGradient.ignoresSafeArea()
 
             VStack(spacing: 10) {
-                // 顶部紧凑总分条 + 分段 Tab 切换
                 compactHeaderBar
                     .padding(.horizontal)
                     .padding(.top, 6)
@@ -77,85 +98,154 @@ struct VocalReportView: View {
         }
         .navigationTitle("唱功复盘")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if hasTempUserAudio && originalVocalsURL != nil {
+                audioMode = .both
+            } else if hasTempUserAudio {
+                audioMode = .mine
+            } else {
+                audioMode = .original
+            }
+            if let firstStart = report.phrases.first?.startTime {
+                playbackTime = max(0, firstStart - 0.2)
+                focusedPhraseTime = playbackTime
+            }
+            prepareReviewPlayers()
+        }
         .onDisappear {
-            stopPlayback()
+            tearDownPlayers()
             library.deleteTemporaryReviewFile(at: tempUserAudioURL)
+        }
+        .sheet(isPresented: $showRulesSheet) {
+            scoringFormulaSheet
         }
     }
 
     private var compactHeaderBar: some View {
         HStack(spacing: 10) {
             Text(report.grade)
-                .font(.system(size: 32, weight: .black, design: .rounded))
+                .font(.system(size: 30, weight: .black, design: .rounded))
                 .foregroundStyle(KTVTheme.accentGradient)
             VStack(alignment: .leading, spacing: 2) {
                 Text(report.title)
                     .font(.subheadline.bold())
                     .lineLimit(1)
-                Text(String(format: "总分 %.1f · 音准 %.0f · 节奏 %.0f · 气息 %.0f",
-                            report.totalScore, report.dimensions.pitch, report.dimensions.rhythm, report.dimensions.breathStability))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                Text(String(
+                    format: "总分 %.1f · 完整度 %.0f%% · 音准 %.0f · 吐字 %.0f",
+                    report.totalScore,
+                    report.dimensions.completeness,
+                    report.dimensions.pitch,
+                    report.dimensions.articulation
+                ))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
             }
             Spacer()
-            Text(hasTempUserAudio ? "退出即删录音" : "仅原唱对比")
+            Button {
+                showRulesSheet = true
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "info.circle")
+                    Text("评分公式")
+                }
                 .font(.caption2.bold())
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
                 .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
                 .foregroundStyle(KTVTheme.neonCyan)
+            }
+            .buttonStyle(.plain)
         }
     }
 
-    // MARK: - Tab 1: 顶部永久吸顶双轨曲线 + 底部独立滚动逐句列表
+    // MARK: - Tab 1: 全曲连续播放 + 三模式秒切 + 可点可拖吸顶双轨曲线
     private var phraseCompareSplitView: some View {
-        VStack(spacing: 10) {
-            // 顶部固定不滚走的双轨音高对比卡片
+        let shownT = isScrubbingBar ? scrubBarTime : playbackTime
+        let activePhraseIdx = report.phrases.first(where: { shownT >= $0.startTime && shownT <= $0.endTime })?.phraseIndex
+
+        return VStack(spacing: 9) {
             VStack(alignment: .leading, spacing: 8) {
-                // 轨道显隐开关 + 停止按钮
-                HStack(spacing: 8) {
-                    Button {
-                        showOriginalTrack.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
+                // 1. 三模式秒切（听我的 / 听原唱 / 我+原唱合听，播放中无缝切换不中断）
+                if canPlayAnyAudio {
+                    HStack(spacing: 6) {
+                        modeChip(.mine, icon: "person.fill", tint: warmOrange, enabled: hasTempUserAudio)
+                        modeChip(.original, icon: "music.mic", tint: KTVTheme.neonCyan, enabled: originalVocalsURL != nil)
+                        modeChip(.both, icon: "person.2.wave.2.fill", tint: mixPurple, enabled: hasTempUserAudio && originalVocalsURL != nil)
+                    }
+
+                    // 2. 全曲连续播放控制条
+                    HStack(spacing: 8) {
+                        Button {
+                            togglePlayPause()
+                        } label: {
+                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                .font(.caption.bold())
+                                .frame(width: 30, height: 30)
+                                .background(KTVTheme.accentGradient, in: Circle())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+
+                        Text(formatTime(shownT))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 34, alignment: .leading)
+
+                        Slider(
+                            value: Binding(
+                                get: { min(totalDuration, max(0, shownT)) },
+                                set: { val in scrubBarTime = val }
+                            ),
+                            in: 0...totalDuration,
+                            onEditingChanged: { editing in
+                                isScrubbingBar = editing
+                                if !editing {
+                                    seekTo(scrubBarTime, autoPlay: isPlaying)
+                                }
+                            }
+                        )
+                        .tint(modeColor(audioMode))
+
+                        Text(formatTime(totalDuration))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+
+                // 3. 双轨曲线显隐开关 + 实时音高偏差读数条
+                HStack(spacing: 6) {
+                    Button { showOriginalTrack.toggle() } label: {
+                        HStack(spacing: 3) {
                             Image(systemName: showOriginalTrack ? "checkmark.circle.fill" : "circle")
-                            Text("原唱(蓝带)")
+                            Text("原唱")
                         }
                         .font(.caption2.bold())
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(showOriginalTrack ? KTVTheme.neonCyan.opacity(0.24) : Color.white.opacity(0.08), in: Capsule())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(showOriginalTrack ? KTVTheme.neonCyan.opacity(0.22) : Color.white.opacity(0.08), in: Capsule())
                         .foregroundStyle(showOriginalTrack ? KTVTheme.neonCyan : .secondary)
                     }
                     .buttonStyle(.plain)
 
-                    Button {
-                        showMyTrack.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
+                    Button { showMyTrack.toggle() } label: {
+                        HStack(spacing: 3) {
                             Image(systemName: showMyTrack ? "checkmark.circle.fill" : "circle")
-                            Text("我的(暖橙)")
+                            Text("我的")
                         }
                         .font(.caption2.bold())
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(showMyTrack ? Color(red: 0.99, green: 0.57, blue: 0.24).opacity(0.24) : Color.white.opacity(0.08), in: Capsule())
-                        .foregroundStyle(showMyTrack ? Color(red: 0.99, green: 0.57, blue: 0.24) : .secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(showMyTrack ? warmOrange.opacity(0.22) : Color.white.opacity(0.08), in: Capsule())
+                        .foregroundStyle(showMyTrack ? warmOrange : .secondary)
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
-                    if activeSource != nil {
-                        Button("■ 停止") {
-                            stopPlayback()
-                        }
-                        .font(.caption.bold())
-                        .foregroundStyle(KTVTheme.neonRed)
-                    }
+                    livePitchReadoutCompact(at: shownT)
                 }
 
-                livePitchReadoutBar
-
+                // 4. 可点击/可拖动连续定位的双轨曲线时间轴
                 InteractivePitchTimelineView(
                     frames: report.userFrames,
                     referenceFrames: reference?.frames ?? [],
@@ -163,13 +253,23 @@ struct VocalReportView: View {
                     isLive: false,
                     octaveShiftSemitones: report.octaveShiftSemitones,
                     focusTime: focusedPhraseTime,
-                    playbackTime: playbackTime,
+                    playbackTime: shownT,
                     showOriginal: showOriginalTrack,
-                    showMine: showMyTrack
+                    showMine: showMyTrack,
+                    onSeek: { targetT, shouldPlay in
+                        if shouldPlay {
+                            seekTo(targetT, autoPlay: canPlayAnyAudio)
+                        } else {
+                            playbackTime = targetT
+                            if isPlaying {
+                                syncPlayersPosition(to: targetT, keepPlaying: true)
+                            }
+                        }
+                    }
                 )
-                .frame(height: 215)
+                .frame(height: 205)
             }
-            .padding(12)
+            .padding(11)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(KTVTheme.cardBg)
@@ -177,22 +277,22 @@ struct VocalReportView: View {
             )
             .padding(.horizontal)
 
-            // 底部独立滚动的逐句列表（无论下拉到第几句，上方曲线始终固定在视野内！）
+            // 5. 底部独立滚动逐句快捷书签列表（点哪句直接跳到哪句连续往后播）
             HStack {
-                Text("逐句听音对比（下方独立滚动，上方曲线实时联动）")
+                Text("点击任意乐句直接跳转连续播放")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("共 \(report.phrases.count) 句")
+                Text(hasTempUserAudio ? "退出即删录音 · 共 \(report.phrases.count) 句" : "仅原唱 · 共 \(report.phrases.count) 句")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(KTVTheme.neonCyan)
             }
             .padding(.horizontal, 18)
 
             ScrollView {
-                LazyVStack(spacing: 10) {
+                LazyVStack(spacing: 8) {
                     ForEach(report.phrases) { phrase in
-                        phraseCard(phrase)
+                        phraseBookmarkRow(phrase, isCurrent: activePhraseIdx == phrase.phraseIndex)
                     }
                 }
                 .padding(.horizontal)
@@ -201,49 +301,166 @@ struct VocalReportView: View {
         }
     }
 
-    // MARK: - Tab 2: 六维总览雷达与 AI 教练诊断
+    @ViewBuilder
+    private func modeChip(_ mode: ReviewAudioMode, icon: String, tint: Color, enabled: Bool) -> some View {
+        let selected = (audioMode == mode)
+        Button {
+            guard enabled else { return }
+            audioMode = mode
+            applyMixVolumes()
+            if !isPlaying {
+                startPlayback(from: playbackTime)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                Text(mode.rawValue)
+            }
+            .font(.caption2.bold())
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .background(selected ? tint.opacity(0.28) : Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(selected ? tint : Color.white.opacity(0.10), lineWidth: selected ? 1.2 : 0.8)
+            )
+            .foregroundStyle(enabled ? (selected ? tint : Color.white.opacity(0.85)) : Color.white.opacity(0.30))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    @ViewBuilder
+    private func livePitchReadoutCompact(at curT: Double) -> some View {
+        let refFrame = nearestVoiced(in: reference?.frames ?? [], at: curT)
+        let usrFrame = nearestVoiced(in: report.userFrames, at: curT)
+        let refName = refFrame.map { PitchMath.midiToNoteName($0.midi) } ?? "--"
+        let usrName = usrFrame.map { PitchMath.midiToNoteName($0.midi) } ?? "--"
+        let centText: String = {
+            if let r = refFrame, let u = usrFrame {
+                let diff = ((u.midi - Double(report.octaveShiftSemitones)) - r.midi) * 100.0
+                return String(format: "%+.0f¢", diff)
+            }
+            return "--"
+        }()
+
+        HStack(spacing: 5) {
+            Text("原 \(refName)").foregroundStyle(KTVTheme.neonCyan)
+            Text("我 \(usrName)").foregroundStyle(warmOrange)
+            Text(centText).foregroundStyle(KTVTheme.neonAmber)
+        }
+        .font(.caption2.bold().monospacedDigit())
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Color.black.opacity(0.45), in: Capsule())
+    }
+
+    private func phraseBookmarkRow(_ phrase: PhraseEvaluation, isCurrent: Bool) -> some View {
+        Button {
+            focusedPhraseTime = max(0, phrase.startTime - 0.15)
+            seekTo(max(0, phrase.startTime - 0.15), autoPlay: canPlayAnyAudio)
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Image(systemName: isCurrent && isPlaying ? "waveform" : "play.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(isCurrent ? KTVTheme.neonAmber : KTVTheme.neonCyan)
+                    Text(phrase.lyric.isEmpty ? "第 \(phrase.phraseIndex + 1) 乐句" : "\(phrase.phraseIndex + 1). \(phrase.lyric)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(Int(phrase.score.rounded()))")
+                        .font(.subheadline.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                    Text(phrase.rating)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(ratingColor(phrase.rating).opacity(0.22), in: Capsule())
+                        .foregroundStyle(ratingColor(phrase.rating))
+                }
+
+                HStack(spacing: 10) {
+                    Text("\(formatTime(phrase.startTime))–\(formatTime(phrase.endTime))")
+                    Text(String(format: "音准 %+.0f¢", phrase.signedCentBias))
+                    Text(String(format: "进唱 %+.0fms", phrase.onsetOffsetMs))
+                    Text(phrase.feedback)
+                        .lineLimit(1)
+                        .foregroundStyle(phrase.score < 75 ? KTVTheme.neonAmber : Color.white.opacity(0.72))
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(isCurrent ? KTVTheme.neonAmber.opacity(0.12) : KTVTheme.cardBg)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(isCurrent ? KTVTheme.neonAmber.opacity(0.65) : KTVTheme.cardBorder, lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Tab 2: 魅K同款六维雷达 + 逐曲实测数据驱动诊断（每条支持一键跳回合听！）
     private var overviewScrollView: some View {
-        ScrollView {
-            VStack(spacing: 16) {
+        let diag = report.diagnostics
+        let weightsLabel: [String: String] = [
+            "音准": "30%", "节奏": "20%", "感情": "15%", "气息": "15%", "吐字": "10%", "技巧": "10%"
+        ]
+
+        return ScrollView {
+            VStack(spacing: 14) {
+                // 1. 声音画像 + 核心指标
                 GlassCard {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 10) {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(report.personaTags, id: \.self) { tag in
                                     Text(tag)
                                         .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 12)
+                                        .padding(.horizontal, 11)
                                         .padding(.vertical, 5)
-                                        .background(KTVTheme.neonPink.opacity(0.20))
+                                        .background(KTVTheme.neonPink.opacity(0.20), in: Capsule())
                                         .overlay(Capsule().stroke(KTVTheme.neonPink.opacity(0.5), lineWidth: 1))
                                         .foregroundStyle(.white)
-                                        .clipShape(Capsule())
                                 }
                             }
                         }
 
-                        HStack(spacing: 10) {
-                            metricBox(title: "有效音域", value: "\(report.lowestNote ?? "--") ~ \(report.highestNote ?? "--")")
+                        HStack(spacing: 8) {
+                            metricBox(title: "有效音域", value: "\(report.lowestNote ?? "--")–\(report.highestNote ?? "--")")
                             metricBox(title: "颤音 / 滑音", value: "\(report.vibratoCount)次 / \(report.glissandoCount)次")
                             metricBox(title: "对齐 / 八度", value: "\(Int(report.estimatedLatencyMs))ms / \(report.octaveShiftSemitones >= 0 ? "+\(report.octaveShiftSemitones)" : "\(report.octaveShiftSemitones)")")
                         }
                     }
                 }
 
+                // 2. 魅K同款六维雷达图（音准/节奏/感情/气息/吐字/技巧）
                 GlassCard {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("六维唱功能力雷达")
-                            .font(.headline)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("六维唱功能力雷达")
+                                .font(.headline)
+                            Spacer()
+                            Button("ⓘ 查看规则") { showRulesSheet = true }
+                                .font(.caption2.bold())
+                                .foregroundStyle(KTVTheme.neonCyan)
+                        }
 
                         RadarChartView(dimensions: report.dimensions)
-                            .frame(height: 245)
+                            .frame(height: 235)
 
                         VStack(spacing: 8) {
                             ForEach(report.dimensions.radarItems, id: \.label) { item in
-                                HStack {
-                                    Text(item.label)
-                                        .font(.caption)
-                                        .frame(width: 62, alignment: .leading)
+                                HStack(spacing: 8) {
+                                    Text("\(item.label) \(weightsLabel[item.label] ?? "")")
+                                        .font(.caption.monospacedDigit())
+                                        .frame(width: 68, alignment: .leading)
                                     GeometryReader { geo in
                                         ZStack(alignment: .leading) {
                                             Capsule().fill(Color.white.opacity(0.08))
@@ -262,62 +479,233 @@ struct VocalReportView: View {
                     }
                 }
 
-                GlassCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("声乐诊断与提升建议", systemImage: "sparkles")
-                            .font(.headline)
-                            .foregroundStyle(KTVTheme.neonCyan)
-                        ForEach(report.summaryAdvice, id: \.self) { tip in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text("•").foregroundStyle(KTVTheme.neonPink)
-                                Text(tip)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white.opacity(0.9))
+                // 3. 分音区实测音准热力卡 + 节奏/尾音/吐字双指标胶囊
+                if let d = diag {
+                    GlassCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Label("分音区实测音准", systemImage: "target")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Text("均差 \(Int(d.meanAbsCentError))¢")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if !d.registers.isEmpty {
+                                HStack(spacing: 8) {
+                                    ForEach(d.registers) { reg in
+                                        let absBias = abs(reg.signedCentBias)
+                                        let accent: Color = absBias >= 30 ? warmOrange : (absBias >= 18 ? KTVTheme.neonAmber : KTVTheme.neonGreen)
+                                        VStack(spacing: 3) {
+                                            Text(reg.label)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                            Text(reg.noteRange)
+                                                .font(.caption2.bold().monospacedDigit())
+                                                .foregroundStyle(.white.opacity(0.85))
+                                            Text(String(format: "%+.0f¢", reg.signedCentBias))
+                                                .font(.headline.weight(.black).monospacedDigit())
+                                                .foregroundStyle(accent)
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+                                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(accent.opacity(0.42), lineWidth: 1))
+                                    }
+                                }
+                            }
+
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("🥁 节奏分布")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text("准 \(d.onBeatCount) · 抢 \(d.earlyCount) · 拖 \(d.lateCount)")
+                                        .font(.caption.bold().monospacedDigit())
+                                        .foregroundStyle(.white)
+                                    Text(d.worstRhythmDetail)
+                                        .font(.caption2)
+                                        .foregroundStyle(.white.opacity(0.72))
+                                        .lineLimit(2)
+                                }
+                                .padding(9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("🫁 尾音与吐字")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text(d.tailPitchDropCents < -18
+                                         ? "尾音掉 \(Int(abs(d.tailPitchDropCents)))¢"
+                                         : "咬字明亮 \(Int(d.articulationBrightness))%")
+                                        .font(.caption.bold().monospacedDigit())
+                                        .foregroundStyle(d.tailPitchDropCents < -18 ? warmOrange : KTVTheme.neonCyan)
+                                    Text(d.tailPitchDropCents < -18 ? d.tailDropSummary : d.articulationSummary)
+                                        .font(.caption2)
+                                        .foregroundStyle(.white.opacity(0.72))
+                                        .lineLimit(2)
+                                }
+                                .padding(9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
                             }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    // 4. 逐曲实测数据驱动专属诊断（每条都能一键跳转合听校准！）
+                    GlassCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Label("本场专属实测诊断", systemImage: "sparkles")
+                                    .font(.headline)
+                                    .foregroundStyle(KTVTheme.neonCyan)
+                                Spacer()
+                                Text("基于 \(report.phrases.count) 句实测")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            ForEach(d.items) { item in
+                                diagnosisCard(item)
+                            }
+                        }
+                    }
+                } else {
+                    // 兼容旧版历史报告
+                    GlassCard {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("声乐诊断与提升建议", systemImage: "sparkles")
+                                .font(.headline)
+                                .foregroundStyle(KTVTheme.neonCyan)
+                            ForEach(report.summaryAdvice, id: \.self) { tip in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("•").foregroundStyle(KTVTheme.neonPink)
+                                    Text(tip)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white.opacity(0.9))
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
             .padding()
         }
     }
 
-    @ViewBuilder
-    private var livePitchReadoutBar: some View {
-        let curT = playbackTime ?? focusedPhraseTime ?? 0
-        let refFrame = nearestVoiced(in: reference?.frames ?? [], at: curT)
-        let usrFrame = nearestVoiced(in: report.userFrames, at: curT)
-        let refName = refFrame.map { PitchMath.midiToNoteName($0.midi) } ?? "--"
-        let usrName = usrFrame.map { PitchMath.midiToNoteName($0.midi) } ?? "--"
-        let centText: String = {
-            if let r = refFrame, let u = usrFrame {
-                let diff = ((u.midi - Double(report.octaveShiftSemitones)) - r.midi) * 100.0
-                return String(format: "%+.0f¢", diff)
+    private func diagnosisCard(_ item: DiagnosisItem) -> some View {
+        let accent: Color = {
+            switch item.severity {
+            case "warn": return warmOrange
+            case "amber": return KTVTheme.neonAmber
+            case "good": return KTVTheme.neonGreen
+            default: return KTVTheme.neonCyan
             }
-            return "--"
         }()
 
-        HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                Text("原唱").foregroundStyle(.secondary)
-                Text(refName).fontWeight(.bold).foregroundStyle(KTVTheme.neonCyan)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(item.badge)
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(accent.opacity(0.22), in: RoundedRectangle(cornerRadius: 6))
+                    .foregroundStyle(accent)
+
+                Spacer()
+
+                if let jt = item.jumpTime, let label = item.jumpLabel, canPlayAnyAudio {
+                    Button {
+                        jumpToCompareAndPlay(at: jt)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "play.fill")
+                            Text(label)
+                        }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
+                        .overlay(Capsule().stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.9))
+                        .foregroundStyle(KTVTheme.neonCyan)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            Text("vs").foregroundStyle(.secondary)
-            HStack(spacing: 4) {
-                Text("我").foregroundStyle(.secondary)
-                Text(usrName).fontWeight(.bold).foregroundStyle(Color(red: 0.99, green: 0.57, blue: 0.24))
+
+            Text(item.body)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let tip = item.actionTip, !tip.isEmpty {
+                HStack(alignment: .top, spacing: 4) {
+                    Text("练法：")
+                        .font(.caption2.bold())
+                        .foregroundStyle(KTVTheme.neonCyan)
+                    Text(tip)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
             }
-            Spacer()
-            Text("偏差 \(centText) · \(String(format: "%.1fs", curT))")
-                .font(.caption.bold().monospacedDigit())
-                .foregroundStyle(KTVTheme.neonAmber)
         }
-        .font(.caption)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(KTVTheme.neonCyan.opacity(0.32), lineWidth: 1))
+        .padding(10)
+        .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 11))
+        .overlay(
+            HStack {
+                Rectangle().fill(accent).frame(width: 3)
+                Spacer()
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 11))
+        )
+    }
+
+    private var scoringFormulaSheet: some View {
+        NavigationStack {
+            List {
+                Section("魅K同款六维评分权重（纯端侧离线实测）") {
+                    formulaRow("音准", "30%", "全局延迟自动对齐 + 男女跨八度适配 + 自然颤音容差，剔除起音瞬态毛刺后按句长加权。")
+                    formulaRow("节奏", "20%", "逐句测算实际进唱时刻与原唱的毫秒差（±60ms 满分，同步区分抢拍与拖拍）。")
+                    formulaRow("感情", "15%", "60% 衡量你音量强弱起伏与原唱情感包络的相关度 + 40% 衡量整曲动态跨度 (dB)。")
+                    formulaRow("气息", "15%", "针对 ≥0.30s 长音测算中段音高漂移与尾段下落幅度，捕捉气短晃动与尾音泄气。")
+                    formulaRow("吐字", "10%", "40% 字头起音与音节分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。")
+                    formulaRow("技巧", "10%", "基础分 + 自然颤音 (4.4–7.6Hz) + 丝滑滑音/转音 + 有效音域跨度加分。")
+                }
+                Section("总分与完整度兜底说明") {
+                    Text("跟唱完整度展示在报告顶部，不占六维名额；若有效开口率低于 30%，总分会自动按完成比例封顶，防止只唱一两句刷出虚高 S 级。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("六维评分规则")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("知道了") { showRulesSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func formulaRow(_ name: String, _ weight: String, _ desc: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(name).font(.subheadline.bold())
+                Spacer()
+                Text("权重 \(weight)").font(.caption.bold()).foregroundStyle(KTVTheme.neonCyan)
+            }
+            Text(desc).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 
     private func metricBox(title: String, value: String) -> some View {
@@ -325,164 +713,170 @@ struct VocalReportView: View {
             Text(title).font(.caption2).foregroundStyle(.secondary)
             Text(value).font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.75)
         }
-        .padding(10)
+        .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 11))
     }
 
-    @ViewBuilder
-    private func phraseCard(_ phrase: PhraseEvaluation) -> some View {
-        let isMinePlaying = activePhraseIndex == phrase.phraseIndex && activeSource == .mine
-        let isOrigPlaying = activePhraseIndex == phrase.phraseIndex && activeSource == .original
-        let isActive = isMinePlaying || isOrigPlaying
-
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text(phrase.lyric.isEmpty ? "第 \(phrase.phraseIndex + 1) 乐句" : "\(phrase.phraseIndex + 1). \(phrase.lyric)")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Spacer()
-                Text("\(Int(phrase.score.rounded()))")
-                    .font(.subheadline.bold().monospacedDigit())
-                    .foregroundStyle(.white)
-                Text(phrase.rating)
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(ratingColor(phrase.rating).opacity(0.22))
-                    .foregroundStyle(ratingColor(phrase.rating))
-                    .clipShape(Capsule())
-            }
-
-            HStack(spacing: 10) {
-                Text(String(format: "%.1fs–%.1fs", phrase.startTime, phrase.endTime))
-                Text(String(format: "音准 %+.0f¢", phrase.signedCentBias))
-                Text(String(format: "进唱 %+.0fms", phrase.onsetOffsetMs))
-                Text(phrase.feedback)
-                    .lineLimit(1)
-                    .foregroundStyle(phrase.score < 75 ? KTVTheme.neonAmber : Color.white.opacity(0.72))
-            }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-
-            HStack(spacing: 8) {
-                if hasTempUserAudio {
-                    Button {
-                        togglePlayback(phrase: phrase, source: .mine)
-                    } label: {
-                        Label(isMinePlaying ? "停止(我的)" : "听我的", systemImage: isMinePlaying ? "stop.fill" : "play.fill")
-                            .font(.caption.bold())
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(isMinePlaying ? Color(red: 0.99, green: 0.57, blue: 0.24) : Color(red: 0.99, green: 0.57, blue: 0.24).opacity(0.22))
-                            .foregroundStyle(isMinePlaying ? Color.black : Color(red: 0.99, green: 0.57, blue: 0.24))
-                            .clipShape(RoundedRectangle(cornerRadius: 9))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                if originalVocalsURL != nil {
-                    Button {
-                        togglePlayback(phrase: phrase, source: .original)
-                    } label: {
-                        Label(isOrigPlaying ? "停止(原唱)" : "听原唱", systemImage: isOrigPlaying ? "stop.fill" : "music.mic")
-                            .font(.caption.bold())
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(isOrigPlaying ? KTVTheme.neonCyan : KTVTheme.neonCyan.opacity(0.22))
-                            .foregroundStyle(isOrigPlaying ? Color.black : KTVTheme.neonCyan)
-                            .clipShape(RoundedRectangle(cornerRadius: 9))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    focusedPhraseTime = phrase.startTime
-                    if activeSource == nil { playbackTime = phrase.startTime }
-                } label: {
-                    Text("定位")
-                        .font(.caption.bold())
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.white.opacity(0.09))
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(11)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(isActive ? KTVTheme.neonAmber.opacity(0.10) : KTVTheme.cardBg)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .stroke(isActive ? KTVTheme.neonAmber.opacity(0.6) : KTVTheme.cardBorder, lineWidth: 1)
-                )
-        )
-    }
-
-    private func togglePlayback(phrase: PhraseEvaluation, source: ReviewAudioSource) {
-        if activePhraseIndex == phrase.phraseIndex && activeSource == source {
-            stopPlayback()
-            return
-        }
-        stopPlayback()
-
-        let targetURL: URL?
-        switch source {
-        case .mine: targetURL = tempUserAudioURL
-        case .original: targetURL = originalVocalsURL
-        }
-        guard let fileURL = targetURL, FileManager.default.fileExists(atPath: fileURL.path) else { return }
-
+    // MARK: - 全曲连续双轨同步播放引擎（听我的 / 听原唱 / 我+原唱合听，自动对齐延迟）
+    private func prepareReviewPlayers() {
+        tearDownPlayers()
+        guard canPlayAnyAudio else { return }
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
             try AVAudioSession.sharedInstance().setActive(true)
-            let player = try AVAudioPlayer(contentsOf: fileURL)
-            player.volume = 1.0
-            let startSec = max(0, phrase.startTime)
-            let endSec = min(player.duration, phrase.endTime + 0.35)
-            guard startSec < player.duration else { return }
-
-            player.currentTime = startSec
-            player.prepareToPlay()
-            player.play()
-
-            reviewPlayer = player
-            activePhraseIndex = phrase.phraseIndex
-            activeSource = source
-            playbackEndTime = endSec
-            focusedPhraseTime = startSec
-            playbackTime = startSec
-
-            syncTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { _ in
-                Task { @MainActor in
-                    guard let p = reviewPlayer, p.isPlaying else {
-                        stopPlayback()
-                        return
-                    }
-                    let t = p.currentTime
-                    playbackTime = t
-                    if t >= playbackEndTime {
-                        stopPlayback()
-                    }
-                }
+            if let uURL = tempUserAudioURL, FileManager.default.fileExists(atPath: uURL.path) {
+                let mp = try AVAudioPlayer(contentsOf: uURL)
+                mp.prepareToPlay()
+                minePlayer = mp
             }
+            if let oURL = originalVocalsURL, FileManager.default.fileExists(atPath: oURL.path) {
+                let op = try AVAudioPlayer(contentsOf: oURL)
+                op.prepareToPlay()
+                origPlayer = op
+            }
+            applyMixVolumes()
         } catch {
-            stopPlayback()
+            tearDownPlayers()
         }
     }
 
-    private func stopPlayback() {
+    private func applyMixVolumes() {
+        switch audioMode {
+        case .mine:
+            minePlayer?.volume = 1.0
+            origPlayer?.volume = 0.0
+        case .original:
+            minePlayer?.volume = 0.0
+            origPlayer?.volume = 1.0
+        case .both:
+            // 合听时略微突出我的干声，方便一眼一耳听清偏高/偏低
+            minePlayer?.volume = 1.0
+            origPlayer?.volume = 0.62
+        }
+    }
+
+    private func togglePlayPause() {
+        if isPlaying {
+            pausePlayback()
+        } else {
+            let startT = (playbackTime >= totalDuration - 0.25) ? 0.0 : playbackTime
+            startPlayback(from: startT)
+        }
+    }
+
+    private func jumpToCompareAndPlay(at targetTime: Double) {
+        selectedTab = .phraseCompare
+        if hasTempUserAudio && originalVocalsURL != nil {
+            audioMode = .both
+        } else if hasTempUserAudio {
+            audioMode = .mine
+        } else {
+            audioMode = .original
+        }
+        applyMixVolumes()
+        let startT = max(0, targetTime - 0.25)
+        focusedPhraseTime = startT
+        seekTo(startT, autoPlay: canPlayAnyAudio)
+    }
+
+    private func seekTo(_ targetTime: Double, autoPlay: Bool) {
+        let clamped = max(0.0, min(max(0.0, totalDuration - 0.1), targetTime))
+        playbackTime = clamped
+        scrubBarTime = clamped
+        if autoPlay && canPlayAnyAudio {
+            startPlayback(from: clamped)
+        } else {
+            syncPlayersPosition(to: clamped, keepPlaying: false)
+        }
+    }
+
+    private func startPlayback(from targetTime: Double) {
+        if minePlayer == nil && origPlayer == nil {
+            prepareReviewPlayers()
+        }
+        guard minePlayer != nil || origPlayer != nil else { return }
+        applyMixVolumes()
+        syncPlayersPosition(to: targetTime, keepPlaying: true)
+        isPlaying = true
+
+        syncTimer?.invalidate()
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { _ in
+            Task { @MainActor in
+                guard isPlaying else { return }
+                let lagSec = report.estimatedLatencyMs / 1000.0
+                let activePlayer: AVAudioPlayer? = {
+                    if audioMode == .mine { return minePlayer }
+                    return origPlayer ?? minePlayer
+                }()
+                guard let p = activePlayer else {
+                    pausePlayback()
+                    return
+                }
+                if !p.isPlaying {
+                    if playbackTime >= totalDuration - 0.35 {
+                        playbackTime = totalDuration
+                    }
+                    pausePlayback()
+                    return
+                }
+                let rawT = p.currentTime
+                let refT = (p === minePlayer) ? (rawT - lagSec) : rawT
+                if !isScrubbingBar {
+                    playbackTime = max(0.0, min(totalDuration, refT))
+                }
+            }
+        }
+    }
+
+    private func syncPlayersPosition(to refTime: Double, keepPlaying: Bool) {
+        let lagSec = report.estimatedLatencyMs / 1000.0
+        minePlayer?.pause()
+        origPlayer?.pause()
+
+        if let op = origPlayer {
+            op.currentTime = max(0, min(max(0, op.duration - 0.05), refTime))
+        }
+        if let mp = minePlayer {
+            let alignedMineT = max(0, min(max(0, mp.duration - 0.05), refTime + lagSec))
+            mp.currentTime = alignedMineT
+        }
+
+        if keepPlaying {
+            let lead = 0.035
+            if let op = origPlayer, let mp = minePlayer {
+                let startAt = op.deviceCurrentTime + lead
+                op.play(atTime: startAt)
+                mp.play(atTime: startAt)
+            } else {
+                origPlayer?.play()
+                minePlayer?.play()
+            }
+        }
+    }
+
+    private func pausePlayback() {
         syncTimer?.invalidate()
         syncTimer = nil
-        reviewPlayer?.stop()
-        reviewPlayer = nil
-        activePhraseIndex = nil
-        activeSource = nil
+        minePlayer?.pause()
+        origPlayer?.pause()
+        isPlaying = false
+    }
+
+    private func tearDownPlayers() {
+        pausePlayback()
+        minePlayer?.stop()
+        origPlayer?.stop()
+        minePlayer = nil
+        origPlayer = nil
+    }
+
+    private func modeColor(_ mode: ReviewAudioMode) -> Color {
+        switch mode {
+        case .mine: return warmOrange
+        case .original: return KTVTheme.neonCyan
+        case .both: return mixPurple
+        }
     }
 
     private func nearestVoiced(in frames: [PitchFrame], at time: Double) -> PitchFrame? {
@@ -511,8 +905,13 @@ struct VocalReportView: View {
         case "Perfect": return KTVTheme.neonGreen
         case "Great": return KTVTheme.neonCyan
         case "Good": return KTVTheme.neonAmber
-        case "OK": return Color(red: 0.99, green: 0.57, blue: 0.24)
+        case "OK": return warmOrange
         default: return KTVTheme.neonRed
         }
+    }
+
+    private func formatTime(_ sec: Double) -> String {
+        let s = max(0, Int(sec))
+        return String(format: "%d:%02d", s / 60, s % 60)
     }
 }

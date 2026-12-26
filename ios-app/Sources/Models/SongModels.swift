@@ -29,7 +29,7 @@ public enum PitchMath {
     }
 }
 
-/// 单帧音高与能量数据（10ms 步长，与 Python PitchFrame 对齐）
+/// 单帧音高与能量数据（10ms 步长，含 2–6kHz 咬字明亮度特征，向后兼容旧版 JSON）
 public struct PitchFrame: Codable, Sendable, Hashable {
     public var time: Double
     public var frequency: Double
@@ -37,6 +37,7 @@ public struct PitchFrame: Codable, Sendable, Hashable {
     public var confidence: Double
     public var rmsDb: Double
     public var isVoiced: Bool
+    public var articulationClarity: Double
 
     enum CodingKeys: String, CodingKey {
         case time
@@ -45,6 +46,7 @@ public struct PitchFrame: Codable, Sendable, Hashable {
         case confidence
         case rmsDb = "rms_db"
         case isVoiced = "is_voiced"
+        case articulationClarity = "articulation_clarity"
     }
 
     public init(
@@ -53,7 +55,8 @@ public struct PitchFrame: Codable, Sendable, Hashable {
         midi: Double,
         confidence: Double,
         rmsDb: Double,
-        isVoiced: Bool
+        isVoiced: Bool,
+        articulationClarity: Double = 0.0
     ) {
         self.time = time
         self.frequency = frequency
@@ -61,6 +64,18 @@ public struct PitchFrame: Codable, Sendable, Hashable {
         self.confidence = confidence
         self.rmsDb = rmsDb
         self.isVoiced = isVoiced
+        self.articulationClarity = articulationClarity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.time = try c.decode(Double.self, forKey: .time)
+        self.frequency = try c.decode(Double.self, forKey: .frequency)
+        self.midi = try c.decode(Double.self, forKey: .midi)
+        self.confidence = try c.decode(Double.self, forKey: .confidence)
+        self.rmsDb = try c.decode(Double.self, forKey: .rmsDb)
+        self.isVoiced = try c.decode(Bool.self, forKey: .isVoiced)
+        self.articulationClarity = try c.decodeIfPresent(Double.self, forKey: .articulationClarity) ?? 0.0
     }
 }
 

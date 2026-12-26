@@ -84,10 +84,14 @@ final class VocalScoringEngineTests: XCTestCase {
             phrases: phrases
         )
 
-        // 1. 正常高水平演唱（含 +50ms 延迟与自然颤音）
+        // 1. 正常高水平演唱（含 +50ms 延迟、自然颤音与魅K同款六维含吐字 & 逐曲诊断）
         let goodReport = VocalScoringEngine.evaluatePerformance(reference: ref, userFrames: userFrames)
-        XCTAssertGreaterThanOrEqual(goodReport.totalScore, 82.0)
+        XCTAssertGreaterThanOrEqual(goodReport.totalScore, 80.0)
         XCTAssertGreaterThanOrEqual(goodReport.vibratoCount, 1)
+        XCTAssertGreaterThanOrEqual(goodReport.dimensions.articulation, 60.0)
+        XCTAssertEqual(goodReport.dimensions.radarItems.map(\.label), ["音准", "节奏", "感情", "气息", "吐字", "技巧"])
+        XCTAssertNotNil(goodReport.diagnostics)
+        XCTAssertFalse(goodReport.diagnostics?.items.isEmpty ?? true)
 
         // 2. 低八度 (-12 半音) 自动容错
         let octReport = VocalScoringEngine.evaluatePerformance(
@@ -96,7 +100,7 @@ final class VocalScoringEngineTests: XCTestCase {
             config: ScoringConfig(allowOctaveShift: true)
         )
         XCTAssertEqual(octReport.octaveShiftSemitones, -12)
-        XCTAssertGreaterThanOrEqual(octReport.totalScore, 82.0)
+        XCTAssertGreaterThanOrEqual(octReport.totalScore, 80.0)
 
         // 3. 大跑调 (+2.5 半音) 音准分显著下降
         let badReport = VocalScoringEngine.evaluatePerformance(

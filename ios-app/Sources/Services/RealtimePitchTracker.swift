@@ -54,25 +54,25 @@ public final class RealtimePitchTracker {
         recentMidis.removeAll(keepingCapacity: true)
     }
 
-    /// 分析单帧 PCM 样本并应用实时平滑状态（适合实时麦克风回调，内置续音滞回保护避免假声/弱音断录）
+    /// 分析单帧 PCM 样本并应用实时平滑状态（v1.7 加强抗 AEC 续音滞回保护，防止与原唱重合时曲线消失）
     public func processRealtimeFrame(
         samples: [Float],
         sampleRate: Double,
         timestamp: Double
     ) -> PitchFrame {
-        let isContinuing = (prevMidi != nil && unvoicedGap <= 4)
+        let isContinuing = (prevMidi != nil && unvoicedGap <= 7)
         var frame = detectSingleFrame(
             samples: samples,
             sampleRate: sampleRate,
             timestamp: timestamp,
             hintMidi: isContinuing ? prevMidi : nil,
-            clarityBonus: isContinuing ? -0.08 : 0.0,
-            rmsBonusDb: isContinuing ? -4.0 : 0.0
+            clarityBonus: isContinuing ? -0.11 : 0.0,
+            rmsBonusDb: isContinuing ? -6.5 : 0.0
         )
 
         if !frame.isVoiced || frame.midi <= 0 {
             unvoicedGap += 1
-            if unvoicedGap > 8 {
+            if unvoicedGap > 10 {
                 prevMidi = nil
                 recentMidis.removeAll(keepingCapacity: true)
             }
@@ -80,7 +80,7 @@ public final class RealtimePitchTracker {
         }
 
         // 八度跳变纠偏
-        if let prev = prevMidi, unvoicedGap <= 4 {
+        if let prev = prevMidi, unvoicedGap <= 6 {
             let diff = frame.midi - prev
             if abs(diff - 12.0) < 1.3 && frame.confidence < 0.94 {
                 frame.midi -= 12.0
@@ -154,8 +154,8 @@ public final class RealtimePitchTracker {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: rmsDb, isVoiced: false)
         }
 
-        // 3. 利用 vDSP FFT 计算快速自相关 acf[0..<n]
-        let acf = computeAutocorrelationFFT(centered)
+        // 3. 利用 vDSP FFT 计算快速自相关 acf[0..<n] 并顺带提取 2–6kHz 咬字明亮度
+        let (acf, articulationClarity) = computeAutocorrelationAndClarityFFT(centered, sampleRate: sampleRate)
 
         // 4. 计算前缀平方和以获得精确 NSDF(tau) = 2 * acf(tau) / m(tau)
         var sq = [Float](repeating: 0, count: n)
@@ -253,7 +253,8 @@ public final class RealtimePitchTracker {
             midi: midi,
             confidence: min(1.0, max(0.0, refinedClarity)),
             rmsDb: rmsDb,
-            isVoiced: true
+            isVoiced: true,
+            articulationClarity: articulationClarity
         )
     }
 
@@ -283,7 +284,7 @@ public final class RealtimePitchTracker {
         return frames
     }
 
-    private func computeAutocorrelationFFT(_ x: [Float]) -> [Float] {
+    private func computeAutocorrelationAndClarityFFT(_ x: [Float], sampleRate: Double) -> ([Float], Double) {
         let halfN = fftLength / 2
         var padded = [Float](repeating: 0, count: fftLength)
         for i in 0..<x.count { padded[i] = x[i] }
@@ -292,6 +293,9 @@ public final class RealtimePitchTracker {
         var imagp = [Float](repeating: 0, count: halfN)
 
         var result = [Float](repeating: 0, count: fftLength)
+        var vocalBandPower = 0.0
+        var articulationBandPower = 0.0
+        let binHz = sampleRate / Double(fftLength)
 
         realp.withUnsafeMutableBufferPointer { rBuf in
             imagp.withUnsafeMutableBufferPointer { iBuf in
@@ -305,14 +309,22 @@ public final class RealtimePitchTracker {
                 // 正向实数 FFT
                 vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
 
-                // 功率谱 |X(k)|^2：实部为 r^2 + i^2，虚部清零（注意 DC 与 Nyquist 打包在 index 0）
+                // 功率谱 |X(k)|^2：实部为 r^2 + i^2，虚部清零（并顺带统计 150–7000Hz vs 1800–6000Hz 咬字明亮度）
                 let dc = rBuf[0]
                 let nyq = iBuf[0]
                 for k in 1..<halfN {
                     let r = rBuf[k]
                     let im = iBuf[k]
-                    rBuf[k] = r * r + im * im
+                    let p = Double(r * r + im * im)
+                    rBuf[k] = Float(p)
                     iBuf[k] = 0
+                    let f = Double(k) * binHz
+                    if f >= 150.0 && f <= 7000.0 {
+                        vocalBandPower += p
+                        if f >= 1800.0 && f <= 6000.0 {
+                            articulationBandPower += p
+                        }
+                    }
                 }
                 rBuf[0] = dc * dc
                 iBuf[0] = nyq * nyq
@@ -327,8 +339,9 @@ public final class RealtimePitchTracker {
             }
         }
 
-        // Apple vDSP 正向+逆向实数 FFT 总缩放系数为 2 * fftLength（正向缩放 2，逆向缩放 N）
-        // 正向功率谱平方引入 4x，逆向引入 N，再加 ztoc/ctoz 因子 -> 总缩放为 2 * 4 * N? 精确校验用 acf[0] 对齐总能量！
+        let bandRatio = vocalBandPower > 1e-12 ? (articulationBandPower / vocalBandPower) : 0.0
+        let clarityScore = min(1.0, max(0.0, sqrt(bandRatio) * 1.85))
+
         var energy: Float = 0
         vDSP_svesq(x, 1, &energy, vDSP_Length(x.count))
         let acf0 = result[0]
@@ -336,9 +349,9 @@ public final class RealtimePitchTracker {
             var scale = energy / acf0
             var scaled = [Float](repeating: 0, count: x.count)
             vDSP_vsmul(result, 1, &scale, &scaled, 1, vDSP_Length(x.count))
-            return scaled
+            return (scaled, clarityScore)
         }
-        return Array(result.prefix(x.count))
+        return (Array(result.prefix(x.count)), clarityScore)
     }
 
     private func parabolicInterpolation(_ array: [Double], index: Int) -> (Double, Double) {

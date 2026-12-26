@@ -42,7 +42,7 @@ public final class AudioEngineManager {
     public var isGuideVocalEnabled: Bool = false {
         didSet { updateVolumes() }
     }
-    public var guideVocalVolume: Float = 0.95 {
+    public var guideVocalVolume: Float = 0.65 {
         didSet { updateVolumes() }
     }
     public var accompanimentVolume: Float = 1.0 {
@@ -149,9 +149,9 @@ public final class AudioEngineManager {
         if engine.inputNode.isVoiceProcessingEnabled != wantAEC {
             try? engine.inputNode.setVoiceProcessingEnabled(wantAEC)
         }
-        // v1.6 灵敏收音参数：搭配 65Hz 高通 + 续音滞回保护，大幅提升气声/弱音/高音假声捕获率，外放模式下由硬件 AEC 抑制伴奏串音
-        let micGate = wantAEC ? -46.0 : -54.0
-        let clarity = wantAEC ? 0.56 : 0.52
+        // v1.7 抗重叠吞音灵敏收音参数：搭配 65Hz 高通 + 强续音滞回 (-6.5dB)，外放叠唱原唱时曲线绝不消失
+        let micGate = wantAEC ? -48.5 : -54.0
+        let clarity = wantAEC ? 0.52 : 0.50
         pitchTracker = RealtimePitchTracker(
             frameSize: 2048,
             minFrequency: 60.0,

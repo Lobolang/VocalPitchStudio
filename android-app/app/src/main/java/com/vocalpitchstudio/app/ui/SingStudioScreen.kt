@@ -83,6 +83,7 @@ fun SingStudioScreen(
     val isBgmOn by audio.isAccompanimentEnabled.collectAsState()
     val isGuideOn by audio.isGuideVocalEnabled.collectAsState()
     val bgmVolume by audio.accompanimentVolume.collectAsState()
+    val guideVolume by audio.guideVocalVolume.collectAsState()
     val pitchShift by audio.pitchShiftSemitones.collectAsState()
     val playbackRate by audio.playbackRate.collectAsState()
 
@@ -419,14 +420,30 @@ fun SingStudioScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("伴奏量", fontSize = 11.sp, color = KTVColors.TextSecondary)
                     Slider(
-                        value = bgmVolume,
+                        value = if (isBgmOn) bgmVolume else 0f,
                         onValueChange = { audio.setAccompanimentVolume(it) },
                         valueRange = 0f..1f,
-                        enabled = isBgmOn,
-                        modifier = Modifier.weight(1f).height(28.dp),
+                        modifier = Modifier.weight(1f).height(26.dp),
                         colors = SliderDefaults.colors(thumbColor = KTVColors.NeonGreen, activeTrackColor = KTVColors.NeonGreen)
                     )
                     Text("${((if (isBgmOn) bgmVolume else 0f) * 100).toInt()}%", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("原唱量", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                    Slider(
+                        value = if (isGuideOn) guideVolume else 0f,
+                        onValueChange = { audio.setGuideVocalVolume(it) },
+                        valueRange = 0f..1f,
+                        modifier = Modifier.weight(1f).height(26.dp),
+                        colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)
+                    )
+                    Text(
+                        "${((if (isGuideOn) guideVolume else 0f) * 100).toInt()}%",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isGuideOn) KTVColors.NeonPink else KTVColors.TextSecondary
+                    )
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {

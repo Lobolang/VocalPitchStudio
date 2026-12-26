@@ -1,19 +1,22 @@
 import Foundation
 
-/// 魅KTV式 6 维能力得分 (0 - 100)
+/// 魅KTV 同款 6 维唱功能力得分 (0 - 100)：音准、节奏、感情、气息、吐字、技巧
+/// （完整度保留用于顶部展示与防漏唱兜底，并向后兼容旧版报告反序列化）
 public struct DimensionScores: Codable, Sendable, Hashable {
-    public var pitch: Double            // 音准 (35%)
+    public var pitch: Double            // 音准 (30%)
     public var rhythm: Double           // 节奏 (20%)
-    public var breathStability: Double  // 气息与稳音 (15%)
-    public var expression: Double       // 表现力与情感 (10%)
-    public var techniques: Double       // 声乐技巧 (10%)
-    public var completeness: Double     // 完整度 (10%)
+    public var breathStability: Double  // 气息 (15%)
+    public var expression: Double       // 感情 (15%)
+    public var articulation: Double     // 吐字 (10%)
+    public var techniques: Double       // 技巧 (10%)
+    public var completeness: Double     // 跟唱完整度（顶部展示 & 防漏唱系数）
 
     enum CodingKeys: String, CodingKey {
         case pitch
         case rhythm
         case breathStability = "breath_stability"
         case expression
+        case articulation
         case techniques
         case completeness
     }
@@ -23,6 +26,7 @@ public struct DimensionScores: Codable, Sendable, Hashable {
         rhythm: Double,
         breathStability: Double,
         expression: Double,
+        articulation: Double? = nil,
         techniques: Double,
         completeness: Double
     ) {
@@ -30,18 +34,30 @@ public struct DimensionScores: Codable, Sendable, Hashable {
         self.rhythm = rhythm
         self.breathStability = breathStability
         self.expression = expression
+        self.articulation = articulation ?? completeness
         self.techniques = techniques
         self.completeness = completeness
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pitch = try c.decode(Double.self, forKey: .pitch)
+        self.rhythm = try c.decode(Double.self, forKey: .rhythm)
+        self.breathStability = try c.decode(Double.self, forKey: .breathStability)
+        self.expression = try c.decode(Double.self, forKey: .expression)
+        self.techniques = try c.decode(Double.self, forKey: .techniques)
+        self.completeness = try c.decode(Double.self, forKey: .completeness)
+        self.articulation = try c.decodeIfPresent(Double.self, forKey: .articulation) ?? self.completeness
     }
 
     public var radarItems: [(label: String, score: Double)] {
         [
             ("音准", pitch),
             ("节奏", rhythm),
-            ("气息稳音", breathStability),
-            ("表现力", expression),
-            ("声乐技巧", techniques),
-            ("完整度", completeness),
+            ("感情", expression),
+            ("气息", breathStability),
+            ("吐字", articulation),
+            ("技巧", techniques),
         ]
     }
 }
@@ -140,6 +156,104 @@ public struct PhraseEvaluation: Codable, Identifiable, Sendable, Hashable {
     }
 }
 
+/// 分音区实测音准统计（低音区 / 中音区 / 高音换声区）
+public struct RegisterPitchStat: Codable, Identifiable, Sendable, Hashable {
+    public var id: String { label }
+    public var label: String           // "低音区" | "中音区" | "高音/换声区"
+    public var noteRange: String       // 例如 "F#4–A4"
+    public var signedCentBias: Double  // >0 偏高, <0 偏低
+    public var meanAbsCents: Double
+    public var sampleCount: Int
+
+    public init(label: String, noteRange: String, signedCentBias: Double, meanAbsCents: Double, sampleCount: Int) {
+        self.label = label
+        self.noteRange = noteRange
+        self.signedCentBias = signedCentBias
+        self.meanAbsCents = meanAbsCents
+        self.sampleCount = sampleCount
+    }
+}
+
+/// 单条逐曲实测数据驱动的声乐诊断卡片（支持一键跳回复盘对应秒数合听）
+public struct DiagnosisItem: Codable, Identifiable, Sendable, Hashable {
+    public var id: String { "\(badge)-\(Int((jumpTime ?? -1) * 10))" }
+    public var badge: String
+    public var severity: String        // "warn" | "amber" | "info" | "good"
+    public var body: String
+    public var actionTip: String?
+    public var jumpTime: Double?
+    public var jumpLabel: String?
+
+    public init(
+        badge: String,
+        severity: String,
+        body: String,
+        actionTip: String? = nil,
+        jumpTime: Double? = nil,
+        jumpLabel: String? = nil
+    ) {
+        self.badge = badge
+        self.severity = severity
+        self.body = body
+        self.actionTip = actionTip
+        self.jumpTime = jumpTime
+        self.jumpLabel = jumpLabel
+    }
+}
+
+/// 逐曲实测数据驱动的综合声乐诊断摘要
+public struct PerformanceDiagnostics: Codable, Sendable, Hashable {
+    public var registers: [RegisterPitchStat]
+    public var onBeatCount: Int
+    public var earlyCount: Int
+    public var lateCount: Int
+    public var worstRhythmDetail: String
+    public var tailPitchDropCents: Double       // 长音尾段平均下落音分（负值代表尾音掉高泄气）
+    public var tailDropSummary: String
+    public var userDynamicRangeDb: Double
+    public var refDynamicRangeDb: Double
+    public var articulationBrightness: Double   // 2–6kHz 咬字明亮度 (0–100)
+    public var swallowedNoteCount: Int          // 快词/句尾吞字数
+    public var articulationSummary: String
+    public var meanAbsCentError: Double
+    public var meanOnsetMs: Double
+    public var items: [DiagnosisItem]
+
+    public init(
+        registers: [RegisterPitchStat] = [],
+        onBeatCount: Int = 0,
+        earlyCount: Int = 0,
+        lateCount: Int = 0,
+        worstRhythmDetail: String = "",
+        tailPitchDropCents: Double = 0,
+        tailDropSummary: String = "",
+        userDynamicRangeDb: Double = 0,
+        refDynamicRangeDb: Double = 0,
+        articulationBrightness: Double = 0,
+        swallowedNoteCount: Int = 0,
+        articulationSummary: String = "",
+        meanAbsCentError: Double = 0,
+        meanOnsetMs: Double = 0,
+        items: [DiagnosisItem] = []
+    ) {
+        self.registers = registers
+        self.onBeatCount = onBeatCount
+        self.earlyCount = earlyCount
+        self.lateCount = lateCount
+        self.worstRhythmDetail = worstRhythmDetail
+        self.tailPitchDropCents = tailPitchDropCents
+        self.tailDropSummary = tailDropSummary
+        self.userDynamicRangeDb = userDynamicRangeDb
+        self.refDynamicRangeDb = refDynamicRangeDb
+        self.articulationBrightness = articulationBrightness
+        self.swallowedNoteCount = swallowedNoteCount
+        self.articulationSummary = articulationSummary
+        self.meanAbsCentError = meanAbsCentError
+        self.meanOnsetMs = meanOnsetMs
+        self.items = items
+    }
+}
+
 /// 终局完整多维唱功诊断报告
 public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
     public var id: String
@@ -163,6 +277,7 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
     public var weakSpots: [PhraseEvaluation]
     public var userFrames: [PitchFrame]
     public var userRecordingFilename: String?
+    public var diagnostics: PerformanceDiagnostics?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -186,6 +301,7 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
         case weakSpots = "weak_spots"
         case userFrames = "user_frames"
         case userRecordingFilename = "user_recording_filename"
+        case diagnostics
     }
 
     public init(
@@ -209,7 +325,8 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
         highlights: [PhraseEvaluation],
         weakSpots: [PhraseEvaluation],
         userFrames: [PitchFrame] = [],
-        userRecordingFilename: String? = nil
+        userRecordingFilename: String? = nil,
+        diagnostics: PerformanceDiagnostics? = nil
     ) {
         self.id = id
         self.songId = songId
@@ -232,5 +349,6 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
         self.weakSpots = weakSpots
         self.userFrames = userFrames
         self.userRecordingFilename = userRecordingFilename
+        self.diagnostics = diagnostics
     }
 }

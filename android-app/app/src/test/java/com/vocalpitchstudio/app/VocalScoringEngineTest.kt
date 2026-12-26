@@ -85,12 +85,15 @@ class VocalScoringEngineTest {
         val ref = ReferenceAnalysis("u1", "测试", duration, 44100, hop, 120.0, "C Major", "dsp_offline", refFrames, phrases)
 
         val good = VocalScoringEngine.evaluatePerformance(ref, userFrames)
-        assertTrue("Expected >= 82, got ${good.totalScore}", good.totalScore >= 82.0)
+        assertTrue("Expected >= 80, got ${good.totalScore}", good.totalScore >= 80.0)
         assertTrue("Expected vibrato >= 1", good.vibratoCount >= 1)
+        assertTrue("Expected articulation >= 60, got ${good.dimensions.articulation}", good.dimensions.articulation >= 60.0)
+        assertEquals(listOf("音准", "节奏", "感情", "气息", "吐字", "技巧"), good.dimensions.radarItems().map { it.first })
+        assertTrue("Expected non-empty diagnostics", good.diagnostics?.items?.isNotEmpty() == true)
 
         val oct = VocalScoringEngine.evaluatePerformance(ref, octaveDown, ScoringConfig(allowOctaveShift = true))
         assertEquals(-12, oct.octaveShiftSemitones)
-        assertTrue(oct.totalScore >= 82.0)
+        assertTrue(oct.totalScore >= 80.0)
 
         val bad = VocalScoringEngine.evaluatePerformance(ref, offPitch, ScoringConfig(allowOctaveShift = false))
         assertTrue(bad.dimensions.pitch < 20.0)

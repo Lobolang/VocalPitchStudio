@@ -205,7 +205,7 @@ fun LiveTunerScreen(
             ) {
                 Column {
                     Text("音高时间轴 (C–D–E–F–G–A–B)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                    Text("上下拖动看全音域 · 左右拖动看时间 · 支持本次临时回放", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                    Text("支持本次临时回放，离开即删不留存", fontSize = 11.sp, color = KTVColors.TextSecondary)
                 }
                 if (!isRunning && history.isNotEmpty()) {
                     Text(

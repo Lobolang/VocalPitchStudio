@@ -86,6 +86,9 @@ class AudioEngineController(private val cacheDir: File? = null) {
     private val _accompanimentVolume = MutableStateFlow(1.0f)
     val accompanimentVolume: StateFlow<Float> = _accompanimentVolume.asStateFlow()
 
+    private val _guideVocalVolume = MutableStateFlow(0.65f)
+    val guideVocalVolume: StateFlow<Float> = _guideVocalVolume.asStateFlow()
+
     private val _pitchShiftSemitones = MutableStateFlow(0f)
     val pitchShiftSemitones: StateFlow<Float> = _pitchShiftSemitones.asStateFlow()
 
@@ -124,17 +127,34 @@ class AudioEngineController(private val cacheDir: File? = null) {
     }
 
     fun toggleAccompaniment() {
-        _isAccompanimentEnabled.value = !_isAccompanimentEnabled.value
+        val next = !_isAccompanimentEnabled.value
+        _isAccompanimentEnabled.value = next
+        if (next && _accompanimentVolume.value < 0.05f) {
+            _accompanimentVolume.value = 0.85f
+        }
         applyVolumes()
     }
 
     fun toggleGuideVocal() {
-        _isGuideVocalEnabled.value = !_isGuideVocalEnabled.value
+        val next = !_isGuideVocalEnabled.value
+        _isGuideVocalEnabled.value = next
+        if (next && _guideVocalVolume.value < 0.05f) {
+            _guideVocalVolume.value = 0.65f
+        }
         applyVolumes()
     }
 
     fun setAccompanimentVolume(vol: Float) {
-        _accompanimentVolume.value = vol.coerceIn(0f, 1f)
+        val v = vol.coerceIn(0f, 1f)
+        _accompanimentVolume.value = v
+        _isAccompanimentEnabled.value = v > 0.01f
+        applyVolumes()
+    }
+
+    fun setGuideVocalVolume(vol: Float) {
+        val v = vol.coerceIn(0f, 1f)
+        _guideVocalVolume.value = v
+        _isGuideVocalEnabled.value = v > 0.01f
         applyVolumes()
     }
 
@@ -156,7 +176,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
     private fun applyVolumes() {
         val accVol = if (_isAccompanimentEnabled.value) _accompanimentVolume.value else 0f
-        val vocVol = if (_isGuideVocalEnabled.value) 0.95f else 0f
+        val vocVol = if (_isGuideVocalEnabled.value) _guideVocalVolume.value else 0f
         runCatching { accPlayer?.setVolume(accVol, accVol) }
         runCatching { vocalPlayer?.setVolume(vocVol, vocVol) }
     }
@@ -429,8 +449,8 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 frameSize = frameSize,
                 minFrequency = 60.0,
                 maxFrequency = 1350.0,
-                clarityThreshold = if (wantAec) 0.56 else 0.52,
-                rmsDbThreshold = if (wantAec) -46.0 else -54.0
+                clarityThreshold = if (wantAec) 0.52 else 0.50,
+                rmsDbThreshold = if (wantAec) -48.5 else -54.0
             )
             val readShortBuf = ShortArray(1024)
             val ring = FloatArray(frameSize * 4)

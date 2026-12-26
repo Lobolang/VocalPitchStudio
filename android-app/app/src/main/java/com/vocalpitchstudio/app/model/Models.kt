@@ -37,7 +37,8 @@ data class PitchFrame(
     val midi: Double,
     val confidence: Double,
     val rmsDb: Double,
-    val isVoiced: Boolean
+    val isVoiced: Boolean,
+    val articulationClarity: Double = 0.0
 )
 
 data class NoteBlock(
@@ -123,15 +124,19 @@ data class DimensionScores(
     val breathStability: Double,
     val expression: Double,
     val techniques: Double,
-    val completeness: Double
+    val completeness: Double,
+    val articulation: Double = 0.0
 ) {
+    val effectiveArticulation: Double
+        get() = if (articulation <= 0.0 && completeness > 0.0 && pitch > 0.0) completeness else articulation
+
     fun radarItems(): List<Pair<String, Double>> = listOf(
         "音准" to pitch,
         "节奏" to rhythm,
-        "气息稳音" to breathStability,
-        "表现力" to expression,
-        "声乐技巧" to techniques,
-        "完整度" to completeness
+        "感情" to expression,
+        "气息" to breathStability,
+        "吐字" to effectiveArticulation,
+        "技巧" to techniques
     )
 }
 
@@ -160,6 +165,41 @@ data class PhraseEvaluation(
     val feedback: String
 )
 
+data class RegisterPitchStat(
+    val label: String,
+    val noteRange: String,
+    val signedCentBias: Double,
+    val meanAbsCents: Double,
+    val sampleCount: Int
+)
+
+data class DiagnosisItem(
+    val badge: String,
+    val severity: String, // "warn" | "amber" | "info" | "good"
+    val body: String,
+    val actionTip: String? = null,
+    val jumpTime: Double? = null,
+    val jumpLabel: String? = null
+)
+
+data class PerformanceDiagnostics(
+    val registers: List<RegisterPitchStat> = emptyList(),
+    val onBeatCount: Int = 0,
+    val earlyCount: Int = 0,
+    val lateCount: Int = 0,
+    val worstRhythmDetail: String = "",
+    val tailPitchDropCents: Double = 0.0,
+    val tailDropSummary: String = "",
+    val userDynamicRangeDb: Double = 0.0,
+    val refDynamicRangeDb: Double = 0.0,
+    val articulationBrightness: Double = 0.0,
+    val swallowedNoteCount: Int = 0,
+    val articulationSummary: String = "",
+    val meanAbsCentError: Double = 0.0,
+    val meanOnsetMs: Double = 0.0,
+    val items: List<DiagnosisItem> = emptyList()
+)
+
 data class VocalReport(
     val id: String,
     val songId: String,
@@ -178,7 +218,8 @@ data class VocalReport(
     val summaryAdvice: List<String>,
     val techniques: List<TechniqueEvent>,
     val phrases: List<PhraseEvaluation>,
-    val userFrames: List<PitchFrame> = emptyList()
+    val userFrames: List<PitchFrame> = emptyList(),
+    val diagnostics: PerformanceDiagnostics? = null
 )
 
 data class SeparationProgress(

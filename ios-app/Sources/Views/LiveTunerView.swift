@@ -103,7 +103,7 @@ struct LiveTunerView: View {
                                     Text("音高时间轴 (C–D–E–F–G–A–B)")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.white.opacity(0.92))
-                                    Text("支持上下拖音高 · 左右拖时间 · 临时回放离开即删不留存")
+                                    Text("临时回放离开即删，不永久留存录音")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }

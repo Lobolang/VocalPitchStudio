@@ -35,18 +35,18 @@ class RealtimePitchTracker(
     }
 
     fun processRealtimeFrame(samples: FloatArray, sampleRate: Double, timestamp: Double): PitchFrame {
-        val isContinuing = prevMidi != null && unvoicedGap <= 4
+        val isContinuing = prevMidi != null && unvoicedGap <= 7
         var frame = detectSingleFrame(
             samples = samples,
             sampleRate = sampleRate,
             timestamp = timestamp,
             hintMidi = if (isContinuing) prevMidi else null,
-            clarityBonus = if (isContinuing) -0.08 else 0.0,
-            rmsBonusDb = if (isContinuing) -4.0 else 0.0
+            clarityBonus = if (isContinuing) -0.11 else 0.0,
+            rmsBonusDb = if (isContinuing) -6.5 else 0.0
         )
         if (!frame.isVoiced || frame.midi <= 0.0) {
             unvoicedGap += 1
-            if (unvoicedGap > 8) {
+            if (unvoicedGap > 10) {
                 prevMidi = null
                 recentMidis.clear()
             }
@@ -54,7 +54,7 @@ class RealtimePitchTracker(
         }
 
         val prev = prevMidi
-        if (prev != null && unvoicedGap <= 4) {
+        if (prev != null && unvoicedGap <= 6) {
             val diff = frame.midi - prev
             if (abs(diff - 12.0) < 1.3 && frame.confidence < 0.94) {
                 val fixed = frame.midi - 12.0
@@ -113,15 +113,29 @@ class RealtimePitchTracker(
             return PitchFrame(timestamp, 0.0, 0.0, 0.0, rmsDb, false)
         }
 
-        // FFT 快速计算自相关
+        // FFT 快速计算自相关，并顺带统计 1800–6000Hz 唇齿咬字明亮度
         val re = DoubleArray(fftLength)
         val im = DoubleArray(fftLength)
         for (i in 0 until n) re[i] = centered[i]
         FFT.transform(re, im, inverse = false)
+        var vocalBandPower = 0.0
+        var artBandPower = 0.0
+        val binHz = sampleRate / fftLength.toDouble()
+        val halfFft = fftLength / 2
         for (i in 0 until fftLength) {
-            re[i] = re[i] * re[i] + im[i] * im[i]
+            val p = re[i] * re[i] + im[i] * im[i]
+            re[i] = p
             im[i] = 0.0
+            if (i in 1 until halfFft) {
+                val f = i * binHz
+                if (f in 150.0..7000.0) {
+                    vocalBandPower += p
+                    if (f in 1800.0..6000.0) artBandPower += p
+                }
+            }
         }
+        val bandRatio = if (vocalBandPower > 1e-12) artBandPower / vocalBandPower else 0.0
+        val articulationClarity = (sqrt(bandRatio) * 1.85).coerceIn(0.0, 1.0)
         FFT.transform(re, im, inverse = true)
 
         val nsdf = DoubleArray(n)
@@ -188,7 +202,7 @@ class RealtimePitchTracker(
         }
 
         val midi = PitchMath.freqToMidi(freq)
-        return PitchFrame(timestamp, freq, midi, min(1.0, max(0.0, refinedClarity)), rmsDb, true)
+        return PitchFrame(timestamp, freq, midi, min(1.0, max(0.0, refinedClarity)), rmsDb, true, articulationClarity)
     }
 
     fun extractTrack(monoSamples: FloatArray, sampleRate: Double, hopSize: Int): List<PitchFrame> {

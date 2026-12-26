@@ -80,6 +80,7 @@ fun InteractivePitchTimeline(
     showOriginal: Boolean = true,
     showMine: Boolean = true,
     isFullscreenInstance: Boolean = false,
+    onSeek: ((Double, Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val visibleWindowSec = 10.0
@@ -235,15 +236,28 @@ fun InteractivePitchTimeline(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(isFullscreenInstance) {
-                    if (!isFullscreenInstance) {
-                        detectTapGestures(onDoubleTap = { showFullscreenDialog = true })
-                    }
+                .pointerInput(isFullscreenInstance, isLive, onSeek, startT, totalDuration) {
+                    detectTapGestures(
+                        onTap = { offset ->
+                            if (!isLive && onSeek != null) {
+                                val yAxisW = 44.dp.toPx()
+                                val plotW = max(1f, size.width - yAxisW - 10.dp.toPx())
+                                val ratio = ((offset.x - yAxisW) / plotW).coerceIn(0f, 1f)
+                                val tappedT = (startT + ratio * visibleWindowSec).coerceIn(0.0, max(0.1, totalDuration))
+                                onSeek(tappedT, true)
+                            }
+                        },
+                        onDoubleTap = {
+                            if (!isFullscreenInstance) showFullscreenDialog = true
+                        }
+                    )
                 }
-                .pointerInput(totalDuration, isLive, isFullscreenInstance) {
+                .pointerInput(totalDuration, isLive, isFullscreenInstance, onSeek) {
+                    var movedH = 0f
                     detectDragGestures(
                         onDragStart = {
                             isDragging = true
+                            movedH = 0f
                             isFollowingLive = false
                             isAutoPitchCenter = false
                             viewportEndTime = effectiveEnd
@@ -255,10 +269,16 @@ fun InteractivePitchTimeline(
                             if (isLive && abs(viewportEndTime - maxEnd) < 0.4) {
                                 isFollowingLive = true
                             }
+                            if (!isLive && onSeek != null && movedH > 6f) {
+                                val curStart = max(0.0, viewportEndTime - visibleWindowSec)
+                                val focusT = (curStart + visibleWindowSec * 0.28).coerceIn(0.0, max(0.1, totalDuration))
+                                onSeek(focusT, true)
+                            }
                         },
                         onDragCancel = { isDragging = false },
                         onDrag = { change, dragAmount ->
                             change.consume()
+                            movedH += abs(dragAmount.x)
                             val plotW = max(1f, size.width - 48.dp.toPx())
                             val plotH = max(1f, size.height - 34.dp.toPx())
                             val deltaSec = -dragAmount.x * (visibleWindowSec / plotW)
@@ -267,6 +287,12 @@ fun InteractivePitchTimeline(
 
                             val deltaMidi = dragAmount.y * (visibleSemitones / plotH)
                             viewportCenterMidi = (viewportCenterMidi + deltaMidi).coerceIn(loClamp, hiClamp)
+
+                            if (!isLive && onSeek != null && movedH > 6f) {
+                                val curStart = max(0.0, viewportEndTime - visibleWindowSec)
+                                val focusT = (curStart + visibleWindowSec * 0.28).coerceIn(0.0, max(0.1, totalDuration))
+                                onSeek(focusT, false)
+                            }
                         }
                     )
                 }
@@ -559,7 +585,7 @@ fun InteractivePitchTimeline(
             }
         }
 
-        // 右上角交互提示 + 一键全屏按钮
+        // 右上角极简工具条：仅保留归位按钮(偏离时) + 全屏按钮（移除拖音高/拖时间提示字）
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -584,17 +610,6 @@ fun InteractivePitchTimeline(
                             }
                         }
                         .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-            } else {
-                Text(
-                    "↕拖音高 · ↔拖时间",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = KTVColors.NeonCyan,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.58f))
-                        .padding(horizontal = 7.dp, vertical = 4.dp)
                 )
             }
 
@@ -639,7 +654,7 @@ fun InteractivePitchTimeline(
                             if (lastV != null) {
                                 val m = lastV.midi - octaveShiftSemitones
                                 "当前音高：${PitchMath.midiToNoteName(m)} · ${String.format("%.1f Hz", lastV.frequency)} · ${String.format("%+.0f¢", PitchMath.centsFromNearestSemitone(m))}"
-                            } else "上下拖动看 C1–E6 · 左右拖动回看历史",
+                            } else "自动追踪当前 Key",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = MINE_GOLD
@@ -669,6 +684,7 @@ fun InteractivePitchTimeline(
                     showOriginal = showOriginal,
                     showMine = showMine,
                     isFullscreenInstance = true,
+                    onSeek = onSeek,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
@@ -745,13 +761,11 @@ private fun cleanSmoothSegments(
     for (i in sIdx until eIdx) {
         val fr = source[i]
         if (!fr.isVoiced || fr.midi <= 0.0) {
-            if (cur.size >= 2) rawSegs.add(cur)
-            cur = ArrayList()
             continue
         }
         val m = fr.midi - shiftSemitones
         val last = cur.lastOrNull()
-        if (last != null && ((fr.time - last.first) > 0.13 || abs(m - last.second) > 3.8)) {
+        if (last != null && ((fr.time - last.first) > 0.16 || abs(m - last.second) > 3.8)) {
             if (cur.size >= 2) rawSegs.add(cur)
             cur = ArrayList()
         }

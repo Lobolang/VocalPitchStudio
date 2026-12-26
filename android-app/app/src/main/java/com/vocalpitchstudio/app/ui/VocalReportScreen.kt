@@ -14,13 +14,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -39,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
+import com.vocalpitchstudio.app.model.DiagnosisItem
 import com.vocalpitchstudio.app.model.PhraseEvaluation
 import com.vocalpitchstudio.app.model.PitchFrame
 import com.vocalpitchstudio.app.model.PitchMath
@@ -51,14 +58,19 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private enum class ReviewSource { MINE, ORIGINAL }
+private enum class ReviewAudioMode(val label: String) {
+    MINE("🟠 听我的"),
+    ORIGINAL("🔵 听原唱"),
+    BOTH("🟣 我+原唱")
+}
+
 private val REPORT_ORANGE = Color(0xFFFB923C)
+private val REPORT_PURPLE = Color(0xFFB873FA)
 
 /**
- * Android v1.3 吸顶固定双轨对比复盘页：
- * - Tab 0「🎧 逐句音高复盘」：顶部永久固定双轨音高对比曲线（全音名 CDEFGAB 双向拖动 + 原唱/我的独立显隐开关），
- *   底部逐句列表独立 LazyColumn 滚动，下拉到任意一句都始终看得见上方音高曲线实时同步走！
- * - Tab 1「📊 六维雷达与建议」：综合评级、声音画像、6 维雷达图与 AI 诊断建议。
+ * Android v1.7 魅K同款六维唱功复盘页：
+ * - Tab 0「🎧 音高对比复盘」：全曲连续播放 + 点击/拖动时间轴任意定位 + 听我的/听原唱/我+原唱合听三模式无缝秒切（自动补偿延迟）
+ * - Tab 1「📊 六维雷达与诊断」：魅K六维（音准/节奏/感情/气息/吐字/技巧）+ 公开评分公式弹窗 + 分音区音准热力 + 逐曲实测诊断（一键跳回合听）
  */
 @Composable
 fun VocalReportScreen(
@@ -70,80 +82,156 @@ fun VocalReportScreen(
 ) {
     val hasTempMine = tempUserWavFile?.exists() == true
     val origVocalsFile = repo.vocalsFile(report.songId).takeIf { it.exists() }
+    val canPlayAny = hasTempMine || origVocalsFile != null
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = 逐句复盘(吸顶), 1 = 六维雷达
+    var selectedTab by remember { mutableIntStateOf(0) }
     var showOriginal by remember { mutableStateOf(true) }
     var showMine by remember { mutableStateOf(true) }
+    var showRulesDialog by remember { mutableStateOf(false) }
 
-    var player by remember { mutableStateOf<MediaPlayer?>(null) }
-    var activePhraseIdx by remember { mutableStateOf<Int?>(null) }
-    var activeSource by remember { mutableStateOf<ReviewSource?>(null) }
-    var playbackTime by remember { mutableStateOf<Double?>(null) }
-    var focusTime by remember { mutableStateOf<Double?>(null) }
-    var endLimitSec by remember { mutableDoubleStateOf(0.0) }
-
-    fun stopPlayback() {
-        runCatching { player?.stop(); player?.release() }
-        player = null
-        activePhraseIdx = null
-        activeSource = null
+    var audioMode by remember {
+        mutableStateOf(
+            when {
+                hasTempMine && origVocalsFile != null -> ReviewAudioMode.BOTH
+                hasTempMine -> ReviewAudioMode.MINE
+                else -> ReviewAudioMode.ORIGINAL
+            }
+        )
     }
 
-    fun togglePlay(phrase: PhraseEvaluation, source: ReviewSource) {
-        if (activePhraseIdx == phrase.phraseIndex && activeSource == source) {
-            stopPlayback()
-            return
-        }
-        stopPlayback()
-        val file = when (source) {
-            ReviewSource.MINE -> tempUserWavFile
-            ReviewSource.ORIGINAL -> origVocalsFile
-        } ?: return
-        if (!file.exists()) return
+    var minePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var origPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var isPlaying by remember { mutableStateOf(false) }
+    var playbackTime by remember { mutableDoubleStateOf(max(0.0, (report.phrases.firstOrNull()?.startTime ?: 0.0) - 0.2)) }
+    var focusTime by remember { mutableStateOf<Double?>(playbackTime) }
+    var isScrubbingBar by remember { mutableStateOf(false) }
+    var scrubBarTime by remember { mutableDoubleStateOf(playbackTime) }
 
-        try {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setDataSource(file.absolutePath)
-                setVolume(1.0f, 1.0f)
-                prepare()
+    val totalDuration = max(
+        1.0,
+        max(
+            max(reference?.duration ?: 0.0, report.phrases.maxOfOrNull { it.endTime } ?: 0.0),
+            max(
+                report.userFrames.lastOrNull()?.time ?: 0.0,
+                max((origPlayer?.duration ?: 0) / 1000.0, (minePlayer?.duration ?: 0) / 1000.0)
+            )
+        )
+    )
+
+    fun mediaAttrs(): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+
+    fun applyMixVolumes(mode: ReviewAudioMode = audioMode) {
+        when (mode) {
+            ReviewAudioMode.MINE -> {
+                runCatching { minePlayer?.setVolume(1.0f, 1.0f) }
+                runCatching { origPlayer?.setVolume(0.0f, 0.0f) }
             }
-            val startMs = max(0, (phrase.startTime * 1000.0).toInt())
-            val durSec = mp.duration / 1000.0
-            if (startMs >= mp.duration) {
-                mp.release()
-                return
+            ReviewAudioMode.ORIGINAL -> {
+                runCatching { minePlayer?.setVolume(0.0f, 0.0f) }
+                runCatching { origPlayer?.setVolume(1.0f, 1.0f) }
             }
-            mp.seekTo(startMs)
-            mp.start()
-            player = mp
-            activePhraseIdx = phrase.phraseIndex
-            activeSource = source
-            endLimitSec = min(durSec, phrase.endTime + 0.35)
-            focusTime = phrase.startTime
-            playbackTime = phrase.startTime
-        } catch (_: Exception) {
-            stopPlayback()
+            ReviewAudioMode.BOTH -> {
+                runCatching { minePlayer?.setVolume(1.0f, 1.0f) }
+                runCatching { origPlayer?.setVolume(0.62f, 0.62f) }
+            }
         }
     }
 
-    LaunchedEffect(activeSource, activePhraseIdx) {
-        while (activeSource != null) {
-            val mp = player
-            if (mp == null || !mp.isPlaying) {
-                stopPlayback()
+    fun preparePlayers() {
+        if (minePlayer == null && hasTempMine && tempUserWavFile != null) {
+            runCatching {
+                minePlayer = MediaPlayer().apply {
+                    setAudioAttributes(mediaAttrs())
+                    setDataSource(tempUserWavFile.absolutePath)
+                    prepare()
+                }
+            }
+        }
+        if (origPlayer == null && origVocalsFile != null) {
+            runCatching {
+                origPlayer = MediaPlayer().apply {
+                    setAudioAttributes(mediaAttrs())
+                    setDataSource(origVocalsFile.absolutePath)
+                    prepare()
+                }
+            }
+        }
+        applyMixVolumes()
+    }
+
+    fun pausePlayback() {
+        runCatching { minePlayer?.pause() }
+        runCatching { origPlayer?.pause() }
+        isPlaying = false
+    }
+
+    fun syncPlayersTo(refTimeSec: Double, startPlaying: Boolean) {
+        preparePlayers()
+        val lagSec = report.estimatedLatencyMs / 1000.0
+        val op = origPlayer
+        val mp = minePlayer
+
+        if (op != null) {
+            val targetMs = (refTimeSec * 1000.0).toInt().coerceIn(0, max(0, op.duration - 50))
+            runCatching { op.seekTo(targetMs) }
+        }
+        if (mp != null) {
+            val alignedMineSec = refTimeSec + lagSec
+            val targetMs = (alignedMineSec * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
+            runCatching { mp.seekTo(targetMs) }
+        }
+        applyMixVolumes()
+        if (startPlaying && (op != null || mp != null)) {
+            runCatching { op?.start() }
+            runCatching { mp?.start() }
+            isPlaying = true
+        }
+    }
+
+    fun seekTo(targetSec: Double, autoPlay: Boolean) {
+        val clamped = targetSec.coerceIn(0.0, max(0.0, totalDuration - 0.1))
+        playbackTime = clamped
+        scrubBarTime = clamped
+        if (autoPlay && canPlayAny) {
+            syncPlayersTo(clamped, startPlaying = true)
+        } else {
+            syncPlayersTo(clamped, startPlaying = false)
+        }
+    }
+
+    fun jumpToCompareAndPlay(targetSec: Double) {
+        selectedTab = 0
+        val nextMode = when {
+            hasTempMine && origVocalsFile != null -> ReviewAudioMode.BOTH
+            hasTempMine -> ReviewAudioMode.MINE
+            else -> ReviewAudioMode.ORIGINAL
+        }
+        audioMode = nextMode
+        val startT = max(0.0, targetSec - 0.25)
+        focusTime = startT
+        seekTo(startT, autoPlay = canPlayAny)
+    }
+
+    LaunchedEffect(Unit) {
+        preparePlayers()
+    }
+
+    LaunchedEffect(isPlaying, audioMode) {
+        while (isPlaying) {
+            val lagSec = report.estimatedLatencyMs / 1000.0
+            val activeMp = if (audioMode == ReviewAudioMode.MINE) minePlayer else (origPlayer ?: minePlayer)
+            if (activeMp == null || !runCatching { activeMp.isPlaying }.getOrDefault(false)) {
+                if (playbackTime >= totalDuration - 0.35) playbackTime = totalDuration
+                pausePlayback()
                 break
             }
-            val t = mp.currentPosition / 1000.0
-            playbackTime = t
-            if (t >= endLimitSec) {
-                stopPlayback()
-                break
+            val rawSec = runCatching { activeMp.currentPosition / 1000.0 }.getOrDefault(playbackTime)
+            val refSec = if (activeMp === minePlayer) rawSec - lagSec else rawSec
+            if (!isScrubbingBar) {
+                playbackTime = refSec.coerceIn(0.0, totalDuration)
             }
             delay(33L)
         }
@@ -151,9 +239,34 @@ fun VocalReportScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            stopPlayback()
+            runCatching { minePlayer?.stop(); minePlayer?.release() }
+            runCatching { origPlayer?.stop(); origPlayer?.release() }
+            minePlayer = null
+            origPlayer = null
+            isPlaying = false
             repo.deleteTemporaryReviewFile(tempUserWavFile)
         }
+    }
+
+    if (showRulesDialog) {
+        AlertDialog(
+            onDismissRequest = { showRulesDialog = false },
+            title = { Text("魅K同款六维评分规则", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("• 音准 (30%)：自动延迟对齐 + 跨八度适配 + 自然颤音容差，剔除起音毛刺帧后按句长加权。", fontSize = 12.sp)
+                    Text("• 节奏 (20%)：逐句实测进唱毫秒偏移（±60ms 满分，区分抢拍与拖拍）。", fontSize = 12.sp)
+                    Text("• 感情 (15%)：60% 强弱起伏与原唱相关性 + 40% 整曲动态跨度 (dB)。", fontSize = 12.sp)
+                    Text("• 气息 (15%)：针对 ≥0.30s 长音测算中段稳音度与尾段掉高泄气幅度。", fontSize = 12.sp)
+                    Text("• 吐字 (10%)：40% 字头起音分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。", fontSize = 12.sp)
+                    Text("• 技巧 (10%)：基础分 + 自然颤音 + 滑音/转音 + 有效音域跨度加分。", fontSize = 12.sp)
+                    Text("注：完整度展示在报告顶部，开口率低于 30% 时按比例封顶总分防虚高。", fontSize = 11.sp, color = Color.Gray)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showRulesDialog = false }) { Text("知道了") }
+            }
+        )
     }
 
     Column(
@@ -161,13 +274,13 @@ fun VocalReportScreen(
             .fillMaxSize()
             .background(KTVColors.BackgroundBrush)
             .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
-        // 顶部返回 + 紧凑总分摘要
+        // 顶部返回 + 紧凑总分摘要 + 评分公式入口
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(9.dp)
         ) {
             Text(
                 "‹ 返回",
@@ -185,20 +298,23 @@ fun VocalReportScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text(report.title, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "总分 ${report.totalScore} · 音准 ${report.dimensions.pitch.toInt()} · 节奏 ${report.dimensions.rhythm.toInt()}",
-                    fontSize = 10.5.sp,
-                    color = KTVColors.TextSecondary
+                    "总分 ${report.totalScore} · 完整度 ${report.dimensions.completeness.toInt()}% · 音准 ${report.dimensions.pitch.toInt()} · 吐字 ${report.dimensions.effectiveArticulation.toInt()}",
+                    fontSize = 10.sp,
+                    color = KTVColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Text(
-                if (hasTempMine) "退出即删录音" else "仅原唱对比",
-                fontSize = 9.5.sp,
+                "ⓘ 规则",
+                fontSize = 10.5.sp,
                 fontWeight = FontWeight.Bold,
                 color = KTVColors.NeonCyan,
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(KTVColors.NeonCyan.copy(alpha = 0.16f))
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .clickable { showRulesDialog = true }
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
             )
         }
 
@@ -211,47 +327,102 @@ fun VocalReportScreen(
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            ReportTabPill("🎧 逐句音高复盘", selectedTab == 0, Modifier.weight(1f)) { selectedTab = 0 }
-            ReportTabPill("📊 六维雷达与建议", selectedTab == 1, Modifier.weight(1f)) { selectedTab = 1 }
+            ReportTabPill("🎧 音高对比复盘", selectedTab == 0, Modifier.weight(1f)) { selectedTab = 0 }
+            ReportTabPill("📊 六维雷达与诊断", selectedTab == 1, Modifier.weight(1f)) { selectedTab = 1 }
         }
 
         if (selectedTab == 0) {
-            // === Tab 0：顶部永久吸顶双轨曲线 + 下方独立滚动逐句列表 ===
+            // === Tab 0：全曲连续播放 + 三模式秒切 + 可点可拖吸顶双轨曲线 ===
+            val shownT = if (isScrubbingBar) scrubBarTime else playbackTime
+            val activePhraseIdx = report.phrases.firstOrNull { shownT in it.startTime..it.endTime }?.phraseIndex
+
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    // 原唱/我的显隐开关 + 停止按钮
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TrackTogglePill(
-                                label = if (showOriginal) "✓ 原唱(蓝带)" else "○ 原唱(蓝带)",
-                                active = showOriginal,
-                                color = KTVColors.NeonCyan
-                            ) { showOriginal = !showOriginal }
-                            TrackTogglePill(
-                                label = if (showMine) "✓ 我的(暖橙)" else "○ 我的(暖橙)",
-                                active = showMine,
-                                color = REPORT_ORANGE
-                            ) { showMine = !showMine }
+                    if (canPlayAny) {
+                        // 1. 三模式无缝秒切（播放中切不中断）
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            AudioModeChip(
+                                mode = ReviewAudioMode.MINE,
+                                selected = audioMode == ReviewAudioMode.MINE,
+                                enabled = hasTempMine,
+                                tint = REPORT_ORANGE,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                audioMode = ReviewAudioMode.MINE
+                                applyMixVolumes(ReviewAudioMode.MINE)
+                                if (!isPlaying) syncPlayersTo(playbackTime, startPlaying = true)
+                            }
+                            AudioModeChip(
+                                mode = ReviewAudioMode.ORIGINAL,
+                                selected = audioMode == ReviewAudioMode.ORIGINAL,
+                                enabled = origVocalsFile != null,
+                                tint = KTVColors.NeonCyan,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                audioMode = ReviewAudioMode.ORIGINAL
+                                applyMixVolumes(ReviewAudioMode.ORIGINAL)
+                                if (!isPlaying) syncPlayersTo(playbackTime, startPlaying = true)
+                            }
+                            AudioModeChip(
+                                mode = ReviewAudioMode.BOTH,
+                                selected = audioMode == ReviewAudioMode.BOTH,
+                                enabled = hasTempMine && origVocalsFile != null,
+                                tint = REPORT_PURPLE,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                audioMode = ReviewAudioMode.BOTH
+                                applyMixVolumes(ReviewAudioMode.BOTH)
+                                if (!isPlaying) syncPlayersTo(playbackTime, startPlaying = true)
+                            }
                         }
-                        if (activeSource != null) {
-                            Text(
-                                "■ 停止",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KTVColors.NeonRed,
-                                modifier = Modifier.clickable { stopPlayback() }
+
+                        // 2. 全曲连续播放控制条
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(KTVColors.AccentBrush)
+                                    .clickable {
+                                        if (isPlaying) pausePlayback()
+                                        else {
+                                            val startT = if (playbackTime >= totalDuration - 0.25) 0.0 else playbackTime
+                                            syncPlayersTo(startT, startPlaying = true)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(if (isPlaying) "⏸" else "▶", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            }
+                            Text(fmtClock(shownT), fontSize = 10.sp, color = Color.White.copy(alpha = 0.85f))
+                            Slider(
+                                value = shownT.toFloat().coerceIn(0f, totalDuration.toFloat()),
+                                onValueChange = { v ->
+                                    isScrubbingBar = true
+                                    scrubBarTime = v.toDouble()
+                                },
+                                onValueChangeFinished = {
+                                    isScrubbingBar = false
+                                    seekTo(scrubBarTime, autoPlay = isPlaying)
+                                },
+                                valueRange = 0f..totalDuration.toFloat(),
+                                modifier = Modifier.weight(1f).height(24.dp),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = modeTint(audioMode),
+                                    activeTrackColor = modeTint(audioMode)
+                                )
                             )
+                            Text(fmtClock(totalDuration), fontSize = 10.sp, color = KTVColors.TextSecondary)
                         }
                     }
 
-                    // 实时音高对比读数条
-                    val curT = playbackTime ?: focusTime ?: 0.0
-                    val rf = findNearestVoiced(reference?.frames.orEmpty(), curT)
-                    val uf = findNearestVoiced(report.userFrames, curT)
+                    // 3. 曲线显隐 + 紧凑实时音高偏差条
+                    val rf = findNearestVoiced(reference?.frames.orEmpty(), shownT)
+                    val uf = findNearestVoiced(report.userFrames, shownT)
                     val rName = rf?.let { PitchMath.midiToNoteName(it.midi) } ?: "--"
                     val uName = uf?.let { PitchMath.midiToNoteName(it.midi) } ?: "--"
                     val centStr = if (rf != null && uf != null) {
@@ -260,22 +431,36 @@ fun VocalReportScreen(
                     } else "--"
 
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(Color.Black.copy(alpha = 0.42f))
-                            .border(1.dp, KTVColors.NeonCyan.copy(alpha = 0.32f), RoundedCornerShape(9.dp))
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("原唱 $rName", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
-                            Text("vs", fontSize = 11.5.sp, color = KTVColors.TextSecondary)
-                            Text("我 $uName", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = REPORT_ORANGE)
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            TrackTogglePill(
+                                label = if (showOriginal) "✓ 原唱" else "○ 原唱",
+                                active = showOriginal,
+                                color = KTVColors.NeonCyan
+                            ) { showOriginal = !showOriginal }
+                            TrackTogglePill(
+                                label = if (showMine) "✓ 我的" else "○ 我的",
+                                active = showMine,
+                                color = REPORT_ORANGE
+                            ) { showMine = !showMine }
                         }
-                        Text("偏差 $centStr · ${String.format("%.1fs", curT)}", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonAmber)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.45f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text("原 $rName", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                            Text("我 $uName", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = REPORT_ORANGE)
+                            Text(centStr, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonAmber)
+                        }
                     }
 
+                    // 4. 可点击/可拖动连续定位的双轨时间轴
                     InteractivePitchTimeline(
                         frames = report.userFrames,
                         referenceFrames = reference?.frames.orEmpty(),
@@ -283,116 +468,116 @@ fun VocalReportScreen(
                         isLive = false,
                         octaveShiftSemitones = report.octaveShiftSemitones,
                         focusTime = focusTime,
-                        playbackTime = playbackTime,
+                        playbackTime = shownT,
                         showOriginal = showOriginal,
                         showMine = showMine,
+                        onSeek = { targetT, shouldPlay ->
+                            if (shouldPlay) {
+                                seekTo(targetT, autoPlay = canPlayAny)
+                            } else {
+                                playbackTime = targetT
+                                if (isPlaying) syncPlayersTo(targetT, startPlaying = true)
+                            }
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(210.dp)
+                            .height(200.dp)
                     )
                 }
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("逐句听音对比（下方独立滚动，上方曲线始终固定）", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
-                Text("共 ${report.phrases.size} 句", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                Text("点击任意乐句直接跳转连续播放", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                Text(
+                    if (hasTempMine) "退出即删录音 · 共 ${report.phrases.size} 句" else "仅原唱 · 共 ${report.phrases.size} 句",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = KTVColors.NeonCyan
+                )
             }
 
-            // 独立滚动逐句列表
+            // 5. 独立滚动逐句快捷书签列表
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                verticalArrangement = Arrangement.spacedBy(9.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(report.phrases, key = { it.phraseIndex }) { ph ->
-                    val isMine = activePhraseIdx == ph.phraseIndex && activeSource == ReviewSource.MINE
-                    val isOrig = activePhraseIdx == ph.phraseIndex && activeSource == ReviewSource.ORIGINAL
-                    val isActive = isMine || isOrig
-
+                    val isCurrent = activePhraseIdx == ph.phraseIndex
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(13.dp))
-                            .background(if (isActive) KTVColors.NeonAmber.copy(alpha = 0.10f) else KTVColors.CardBg)
+                            .background(if (isCurrent) KTVColors.NeonAmber.copy(alpha = 0.12f) else KTVColors.CardBg)
                             .border(
                                 1.dp,
-                                if (isActive) KTVColors.NeonAmber.copy(alpha = 0.6f) else KTVColors.CardBorder,
+                                if (isCurrent) KTVColors.NeonAmber.copy(alpha = 0.65f) else KTVColors.CardBorder,
                                 RoundedCornerShape(13.dp)
                             )
+                            .clickable {
+                                val startT = max(0.0, ph.startTime - 0.15)
+                                focusTime = startT
+                                seekTo(startT, autoPlay = canPlayAny)
+                            }
                             .padding(11.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(
-                                if (ph.lyric.isBlank()) "第 ${ph.phraseIndex + 1} 乐句" else "${ph.phraseIndex + 1}. ${ph.lyric}",
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    if (isCurrent && isPlaying) "🔊" else "▶",
+                                    fontSize = 11.sp,
+                                    color = if (isCurrent) KTVColors.NeonAmber else KTVColors.NeonCyan
+                                )
+                                Text(
+                                    if (ph.lyric.isBlank()) "第 ${ph.phraseIndex + 1} 乐句" else "${ph.phraseIndex + 1}. ${ph.lyric}",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Text(
                                 "${ph.score.roundToInt()} ${ph.rating}",
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = KTVColors.colorForRating(ph.rating)
                             )
                         }
                         Text(
-                            "${String.format("%.1fs–%.1fs", ph.startTime, ph.endTime)} · 音准 ${String.format("%+.0f¢", ph.signedCentBias)} · 进唱 ${String.format("%+.0fms", ph.onsetOffsetMs)} · ${ph.feedback}",
+                            "${fmtClock(ph.startTime)}–${fmtClock(ph.endTime)} · 音准 ${String.format("%+.0f¢", ph.signedCentBias)} · 进唱 ${String.format("%+.0fms", ph.onsetOffsetMs)} · ${ph.feedback}",
                             fontSize = 10.5.sp,
                             color = if (ph.score < 75) KTVColors.NeonAmber else KTVColors.TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                            if (hasTempMine) {
-                                CompareActionButton(
-                                    text = if (isMine) "■ 停止(我的)" else "▶ 听我的",
-                                    active = isMine,
-                                    color = REPORT_ORANGE,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { togglePlay(ph, ReviewSource.MINE) }
-                                )
-                            }
-                            if (origVocalsFile != null) {
-                                CompareActionButton(
-                                    text = if (isOrig) "■ 停止(原唱)" else "▶ 听原唱",
-                                    active = isOrig,
-                                    color = KTVColors.NeonCyan,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { togglePlay(ph, ReviewSource.ORIGINAL) }
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(Color.White.copy(alpha = 0.09f))
-                                    .clickable {
-                                        focusTime = ph.startTime
-                                        if (activeSource == null) playbackTime = ph.startTime
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp)
-                            ) {
-                                Text("定位", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                            }
-                        }
                     }
                 }
             }
         } else {
-            // === Tab 1：六维总览雷达图与 AI 诊断建议 ===
+            // === Tab 1：魅K同款六维雷达 + 分音区实测热力 + 逐曲数据诊断 ===
+            val diag = report.diagnostics
+            val weightsMap = mapOf("音准" to "30%", "节奏" to "20%", "感情" to "15%", "气息" to "15%", "吐字" to "10%", "技巧" to "10%")
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             report.personaTags.take(4).forEach { tag ->
                                 Text(
@@ -408,29 +593,244 @@ fun VocalReportScreen(
                             }
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            MiniMetric("有效音域", "${report.lowestNote ?: "--"} ~ ${report.highestNote ?: "--"}", Modifier.weight(1f))
+                            MiniMetric("有效音域", "${report.lowestNote ?: "--"}–${report.highestNote ?: "--"}", Modifier.weight(1f))
                             MiniMetric("颤音/滑音", "${report.vibratoCount}次 / ${report.glissandoCount}次", Modifier.weight(1f))
                             MiniMetric("对齐/八度", "${report.estimatedLatencyMs.toInt()}ms / ${report.octaveShiftSemitones}", Modifier.weight(1f))
                         }
                     }
                 }
 
+                // 六维雷达图 + 权重进度条
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("六维唱功能力雷达", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                        RadarChart(dimensions = report.dimensions, modifier = Modifier.fillMaxWidth().height(235.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("六维唱功能力雷达", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            Text("ⓘ 查看规则", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan, modifier = Modifier.clickable { showRulesDialog = true })
+                        }
+                        RadarChart(dimensions = report.dimensions, modifier = Modifier.fillMaxWidth().height(225.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            report.dimensions.radarItems().forEach { (label, score) ->
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("$label ${weightsMap[label] ?: ""}", fontSize = 11.sp, color = Color.White.copy(alpha = 0.85f), modifier = Modifier.width(62.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(7.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth((score / 100.0).toFloat().coerceIn(0f, 1f))
+                                                .height(7.dp)
+                                                .clip(CircleShape)
+                                                .background(KTVColors.AccentBrush)
+                                        )
+                                    }
+                                    Text("${score.roundToInt()}", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.width(26.dp))
+                                }
+                            }
+                        }
                     }
                 }
 
-                GlassCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("✨ 声乐诊断与提升建议", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
-                        report.summaryAdvice.forEach { tip ->
-                            Text("• $tip", fontSize = 13.sp, color = Color.White.copy(alpha = 0.9f))
+                // 分音区实测热力卡 + 节奏与尾音吐字指标卡
+                if (diag != null) {
+                    GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("🎯 分音区实测音准", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                Text("均差 ${diag.meanAbsCentError.toInt()}¢", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                            }
+                            if (diag.registers.isNotEmpty()) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                    diag.registers.forEach { reg ->
+                                        val ab = abs(reg.signedCentBias)
+                                        val col = when {
+                                            ab >= 30.0 -> REPORT_ORANGE
+                                            ab >= 18.0 -> KTVColors.NeonAmber
+                                            else -> KTVColors.NeonGreen
+                                        }
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(col.copy(alpha = 0.11f))
+                                                .border(1.dp, col.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+                                                .padding(vertical = 8.dp, horizontal = 4.dp)
+                                        ) {
+                                            Text(reg.label, fontSize = 10.sp, color = KTVColors.TextSecondary)
+                                            Text(reg.noteRange, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.85f))
+                                            Text(String.format("%+.0f¢", reg.signedCentBias), fontSize = 15.sp, fontWeight = FontWeight.Black, color = col)
+                                        }
+                                    }
+                                }
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color.Black.copy(alpha = 0.32f))
+                                        .padding(9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text("🥁 节奏分布", fontSize = 10.sp, color = KTVColors.TextSecondary)
+                                    Text("准 ${diag.onBeatCount} · 抢 ${diag.earlyCount} · 拖 ${diag.lateCount}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                    Text(diag.worstRhythmDetail, fontSize = 10.sp, color = Color.White.copy(alpha = 0.72f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color.Black.copy(alpha = 0.32f))
+                                        .padding(9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text("🫁 尾音与吐字", fontSize = 10.sp, color = KTVColors.TextSecondary)
+                                    Text(
+                                        if (diag.tailPitchDropCents < -18.0) "尾音掉 ${abs(diag.tailPitchDropCents).toInt()}¢"
+                                        else "咬字明亮 ${diag.articulationBrightness.toInt()}%",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (diag.tailPitchDropCents < -18.0) REPORT_ORANGE else KTVColors.NeonCyan
+                                    )
+                                    Text(
+                                        if (diag.tailPitchDropCents < -18.0) diag.tailDropSummary else diag.articulationSummary,
+                                        fontSize = 10.sp,
+                                        color = Color.White.copy(alpha = 0.72f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 本场专属逐句实测诊断（支持一键跳转合听！）
+                    GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("✨ 本场专属实测诊断", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                                Text("基于 ${report.phrases.size} 句实测", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                            }
+                            diag.items.forEach { item ->
+                                DiagnosisCardView(
+                                    item = item,
+                                    canJump = canPlayAny,
+                                    onJump = { jt -> jumpToCompareAndPlay(jt) }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("✨ 声乐诊断与提升建议", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                            report.summaryAdvice.forEach { tip ->
+                                Text("• $tip", fontSize = 13.sp, color = Color.White.copy(alpha = 0.9f))
+                            }
                         }
                     }
                 }
                 Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioModeChip(
+    mode: ReviewAudioMode,
+    selected: Boolean,
+    enabled: Boolean,
+    tint: Color,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (selected) tint.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.07f))
+            .border(if (selected) 1.2.dp else 0.8.dp, if (selected) tint else Color.White.copy(alpha = 0.10f), RoundedCornerShape(9.dp))
+            .clickable(enabled = enabled) { onClick() }
+            .padding(vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            mode.label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = when {
+                !enabled -> Color.White.copy(alpha = 0.3f)
+                selected -> tint
+                else -> Color.White.copy(alpha = 0.85f)
+            }
+        )
+    }
+}
+
+@Composable
+private fun DiagnosisCardView(item: DiagnosisItem, canJump: Boolean, onJump: (Double) -> Unit) {
+    val accent = when (item.severity) {
+        "warn" -> REPORT_ORANGE
+        "amber" -> KTVColors.NeonAmber
+        "good" -> KTVColors.NeonGreen
+        else -> KTVColors.NeonCyan
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(11.dp))
+            .background(Color.Black.copy(alpha = 0.34f))
+            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(11.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                item.badge,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(accent.copy(alpha = 0.22f))
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            )
+            val jt = item.jumpTime
+            val jl = item.jumpLabel
+            if (jt != null && jl != null && canJump) {
+                Text(
+                    "▶ $jl",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = KTVColors.NeonCyan,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(KTVColors.NeonCyan.copy(alpha = 0.18f))
+                        .border(0.9.dp, KTVColors.NeonCyan.copy(alpha = 0.45f), CircleShape)
+                        .clickable { onJump(jt) }
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+        }
+        Text(item.body, fontSize = 12.sp, color = Color.White.copy(alpha = 0.92f), lineHeight = 17.sp)
+        if (!item.actionTip.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(Color.White.copy(alpha = 0.05f))
+                    .padding(7.dp)
+            ) {
+                Text("练法：", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                Text(item.actionTip, fontSize = 11.sp, color = Color.White.copy(alpha = 0.78f), lineHeight = 15.sp)
             }
         }
     }
@@ -466,7 +866,7 @@ private fun TrackTogglePill(label: String, active: Boolean, color: Color, onClic
             .clip(CircleShape)
             .background(if (active) color.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f))
             .clickable { onClick() }
-            .padding(horizontal = 9.dp, vertical = 4.dp)
+            .padding(horizontal = 8.dp, vertical = 3.dp)
     )
 }
 
@@ -483,29 +883,15 @@ private fun MiniMetric(title: String, value: String, modifier: Modifier) {
     }
 }
 
-@Composable
-private fun CompareActionButton(
-    text: String,
-    active: Boolean,
-    color: Color,
-    modifier: Modifier,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (active) color else color.copy(alpha = 0.22f))
-            .clickable { onClick() }
-            .padding(vertical = 7.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            color = if (active) Color.Black else color
-        )
-    }
+private fun modeTint(mode: ReviewAudioMode): Color = when (mode) {
+    ReviewAudioMode.MINE -> REPORT_ORANGE
+    ReviewAudioMode.ORIGINAL -> KTVColors.NeonCyan
+    ReviewAudioMode.BOTH -> REPORT_PURPLE
+}
+
+private fun fmtClock(sec: Double): String {
+    val s = sec.toInt().coerceAtLeast(0)
+    return "${s / 60}:${String.format("%02d", s % 60)}"
 }
 
 private fun findNearestVoiced(frames: List<PitchFrame>, time: Double): PitchFrame? {
