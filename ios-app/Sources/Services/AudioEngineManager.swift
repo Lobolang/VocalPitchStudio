@@ -2,10 +2,10 @@ import AVFoundation
 import Foundation
 import Observation
 
-/// 音频收音防串音模式
+/// 音频收音防串音模式（短命名，单行绝不换行）
 public enum AudioRoutingMode: String, CaseIterable, Identifiable {
-    case headphoneMeasurement = "标准大音量(自动切耳机)"
-    case speakerAEC = "外放防串音(AEC)"
+    case headphoneMeasurement = "耳机"
+    case speakerAEC = "防串音"
 
     public var id: String { rawValue }
 }
@@ -34,8 +34,8 @@ public final class AudioEngineManager {
     public var isPlayingLiveRecording: Bool = false
     public var livePlaybackTime: Double?
 
-    // KTV 调音台参数（满格清晰响度）
-    public var routingMode: AudioRoutingMode = .headphoneMeasurement
+    // KTV 调音台参数（默认开启外放防串音，插耳机自动切高保真耳机模式）
+    public var routingMode: AudioRoutingMode = .speakerAEC
     public var isAccompanimentEnabled: Bool = true {
         didSet { updateVolumes() }
     }
@@ -76,7 +76,8 @@ public final class AudioEngineManager {
     private var livePlaybackPlayer: AVAudioPlayer?
     private var livePlaybackTimer: Timer?
 
-    private let pitchTracker = RealtimePitchTracker(frameSize: 2048)
+    private var pitchTracker = RealtimePitchTracker(frameSize: 2048)
+    private var lastFrameTimestamp: Double = -1.0
     private var ringBuffer: [Float] = []
     private let hopSize: Int = 512
     private var totalCapturedSamples: Int64 = 0
@@ -121,11 +122,22 @@ public final class AudioEngineManager {
         vocalTimePitch.rate = playbackRate
     }
 
-    /// 配置 iOS AVAudioSession：始终带 .defaultToSpeaker，彻底杜绝未插耳机时路由到小声听筒
+    /// 自动检测当前是否连接了有线/蓝牙耳机（无耳机外放时自动建议启用硬件 AEC 防串音，避免录到手机伴奏误算分）
+    public func refreshAutoRoutingMode() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        let hasHeadphones = outputs.contains { out in
+            out.portType == .headphones || out.portType == .bluetoothA2DP ||
+            out.portType == .bluetoothHFP || out.portType == .bluetoothLE ||
+            out.portType == .usbAudio
+        }
+        routingMode = hasHeadphones ? .headphoneMeasurement : .speakerAEC
+    }
+
+    /// 配置 iOS AVAudioSession：始终带 .defaultToSpeaker，外放自动启用 VoiceProcessing 硬件回声消除防串音
     private func configureAudioSession(forPlayback: Bool) throws {
         let session = AVAudioSession.sharedInstance()
-        // 仅在开启外放 AEC 时用 .voiceChat，其余统一用 .default 以获得完整扬声器响度
-        let mode: AVAudioSession.Mode = (routingMode == .speakerAEC && forPlayback) ? .voiceChat : .default
+        let wantAEC = (routingMode == .speakerAEC && forPlayback)
+        let mode: AVAudioSession.Mode = wantAEC ? .voiceChat : .default
         let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
 
         try session.setCategory(.playAndRecord, mode: mode, options: options)
@@ -133,10 +145,13 @@ public final class AudioEngineManager {
         try session.setPreferredSampleRate(48_000)
         try session.setActive(true)
 
-        let wantAEC = (routingMode == .speakerAEC && forPlayback)
         if engine.inputNode.isVoiceProcessingEnabled != wantAEC {
             try? engine.inputNode.setVoiceProcessingEnabled(wantAEC)
         }
+        // 外放防串音时提高底噪门限 (-36dBFS) 防止残余外放伴奏被当成用户歌声算分
+        let micGate = wantAEC ? -36.0 : -44.0
+        let clarity = wantAEC ? 0.76 : 0.72
+        pitchTracker = RealtimePitchTracker(frameSize: 2048, clarityThreshold: clarity, rmsDbThreshold: micGate)
     }
 
     public func requestMicrophonePermission() async -> Bool {
@@ -159,6 +174,7 @@ public final class AudioEngineManager {
         do {
             try configureAudioSession(forPlayback: false)
             pitchTracker.resetState()
+            lastFrameTimestamp = -1.0
             ringBuffer.removeAll(keepingCapacity: true)
             livePitchHistory.removeAll(keepingCapacity: true)
             recordedFrames.removeAll(keepingCapacity: true)
@@ -262,6 +278,7 @@ public final class AudioEngineManager {
             }
 
             pitchTracker.resetState()
+            lastFrameTimestamp = -1.0
             ringBuffer.removeAll(keepingCapacity: true)
             livePitchHistory.removeAll(keepingCapacity: true)
             recordedFrames.removeAll(keepingCapacity: true)
@@ -420,18 +437,26 @@ public final class AudioEngineManager {
     private func consumeAudioChunk(_ chunk: [Float], sampleRate: Double, ioLatency: Double) {
         ringBuffer.append(contentsOf: chunk)
         let frameSize = pitchTracker.frameSize
+        guard ringBuffer.count >= frameSize else { return }
 
-        while ringBuffer.count >= frameSize {
+        // 计算本次回调需要切出的帧数，严格赋予单调递增子帧时间戳（彻底消除多帧叠在同一 X 坐标的彩色竖点！）
+        let numFrames = (ringBuffer.count - frameSize) / hopSize + 1
+        let hopDuration = Double(hopSize) / sampleRate
+        let anchorTime = isPlayingSong ? max(0.0, currentTime - ioLatency) : 0.0
+
+        for idx in 0..<numFrames {
             let window = Array(ringBuffer.prefix(frameSize))
             ringBuffer.removeFirst(hopSize)
             totalCapturedSamples += Int64(hopSize)
 
             let rawTime: Double
             if isPlayingSong {
-                rawTime = max(0.0, currentTime - ioLatency)
+                let candidate = max(0.0, anchorTime - Double(numFrames - 1 - idx) * hopDuration)
+                rawTime = max(lastFrameTimestamp + 0.004, candidate)
             } else {
                 rawTime = Double(totalCapturedSamples) / sampleRate
             }
+            lastFrameTimestamp = rawTime
 
             let frame = pitchTracker.processRealtimeFrame(
                 samples: window,

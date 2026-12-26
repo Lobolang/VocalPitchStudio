@@ -82,21 +82,24 @@ public final class CoreMLSeparationService: Sendable {
         if let f0Model = loadOptionalCoreMLModel(named: "PitchExtractor_SwiftF0") {
             frames = extractF0WithCoreML(mono: monoVocal, sampleRate: sampleRate, hopSamples: f0Hop, rmsDbThreshold: adaptiveRmsDb, model: f0Model)
         } else {
-            let tracker = RealtimePitchTracker(frameSize: 2048, clarityThreshold: 0.72, rmsDbThreshold: adaptiveRmsDb)
+            let tracker = RealtimePitchTracker(frameSize: 2048, clarityThreshold: 0.75, rmsDbThreshold: adaptiveRmsDb)
             frames = tracker.extractTrack(monoSamples: monoVocal, sampleRate: sampleRate, hopSize: f0Hop)
         }
 
-        // 过滤纯前奏/间奏/尾奏背景音乐（人声能量占比过低或明确落在非演唱间奏区时，置为不需跟唱）
+        // 过滤纯前奏/中间间奏/尾奏背景音乐（三段全部清理，绝不让背景音乐生成跟唱条或算分）
+        let songDuration = Double(vocalL.count) / sampleRate
         frames = Self.filterInstrumentalFrames(
             frames: frames,
             monoVocal: monoVocal,
             monoAcc: monoAcc,
             sampleRate: sampleRate,
+            duration: songDuration,
             lrc: lrc
         )
 
         onProgress?(SeparationProgress(stage: "正在切分乐句并生成 KTV 音高条...", fraction: 0.92))
-        let phrases = Self.segmentPhrases(frames: frames, hopSeconds: f0HopSec, lrc: lrc)
+        let rawPhrases = Self.segmentPhrases(frames: frames, hopSeconds: f0HopSec, lrc: lrc)
+        let phrases = Self.filterPhrasesWithLyrics(rawPhrases, lrc: lrc, duration: songDuration)
         let key = Self.estimateKey(frames: frames)
         let bpm = Self.estimateBPM(mono: monoVocal, sampleRate: sampleRate)
         let duration = Double(vocalL.count) / sampleRate
@@ -147,12 +150,46 @@ public final class CoreMLSeparationService: Sendable {
         return nil
     }
 
-    /// 音频解码（自动统一转为 44.1kHz Float32 立体声；优先 AVAudioFile，FLAC/特殊封装自动回退 AVAssetReader）
+    /// 音频解码（自动剥离国内 FLAC 头部附加 ID3v2 标签，再优先 AVAudioFile 并回退 AVAssetReader）
     private func decodeAudioToStereoFloat(url: URL) throws -> ([Float], [Float], Double) {
-        if let fast = try? decodeWithAVAudioFile(url: url) {
+        let (cleanURL, shouldDeleteClean) = prepareCleanFlacIfNeeded(url: url)
+        defer {
+            if shouldDeleteClean { try? FileManager.default.removeItem(at: cleanURL) }
+        }
+        if let fast = try? decodeWithAVAudioFile(url: cleanURL) {
             return fast
         }
-        return try decodeWithAVAssetReader(url: url)
+        if let readerRes = try? decodeWithAVAssetReader(url: cleanURL) {
+            return readerRes
+        }
+        throw NSError(
+            domain: "VocalPitchStudio",
+            code: -8,
+            userInfo: [NSLocalizedDescriptionKey: "无法解码该音频文件（如为 QQ/网易云加密格式请先转为标准 FLAC 或 MP3）"]
+        )
+    }
+
+    /// 检测并剥离国内部分 FLAC 文件头部附加的 ID3v2 标签，确保解码器直接从 "fLaC" 魔数起读
+    private func prepareCleanFlacIfNeeded(url: URL) -> (URL, Bool) {
+        guard url.pathExtension.lowercased() == "flac",
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return (url, false)
+        }
+        defer { try? handle.close() }
+        let head = (try? handle.read(upToCount: 512 * 1024)) ?? Data()
+        let magic = Data([0x66, 0x4C, 0x61, 0x43]) // "fLaC"
+        guard let range = head.range(of: magic), range.lowerBound > 0 else {
+            return (url, false)
+        }
+        // 找到位于偏移 > 0 的 fLaC，剥离前置 ID3 头写到临时文件
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("clean_\(UUID().uuidString).flac")
+        if let full = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            let sliced = full.subdata(in: range.lowerBound..<full.count)
+            if (try? sliced.write(to: tmp)) != nil {
+                return (tmp, true)
+            }
+        }
+        return (url, false)
     }
 
     private func decodeWithAVAudioFile(url: URL) throws -> ([Float], [Float], Double) {
@@ -385,13 +422,13 @@ public final class CoreMLSeparationService: Sendable {
                     let lrBalance = (2.0 * magL * magR) / (magL * magL + magR * magR + 1e-8)
                     let centerScore = centerRatio * (0.42 + 0.58 * lrBalance)
 
-                    // 强力伴奏去人声（最高消除 96% 居中主唱，避免伴奏仍残留明显原唱）
-                    let remNorm = max(0.0, min(1.0, (centerScore - 0.50) / 0.25))
-                    rawRemoveM[idx] = powf(remNorm, 1.25) * 0.96 * removeBandWeight[k]
+                    // v1.4 全中置人声强力直减：150Hz-5500Hz 对居中主唱直接施加 88%~98% 抑制（保留 <130Hz 贝斯与立体声伴奏）
+                    let remBoost = max(0.0, min(1.0, (centerScore - 0.38) / 0.30))
+                    rawRemoveM[idx] = (0.86 + 0.12 * remBoost) * removeBandWeight[k]
 
                     // 干净人声提取（供 F0 识别与“听原唱”复盘）
-                    let vocNorm = max(0.0, min(1.0, (centerScore - 0.60) / 0.26))
-                    rawVocalM[idx] = powf(vocNorm, 1.55) * vocalBandWeight[k]
+                    let vocNorm = max(0.0, min(1.0, (centerScore - 0.62) / 0.24))
+                    rawVocalM[idx] = powf(vocNorm, 1.65) * vocalBandWeight[k]
                 }
 
                 // 3 帧时间轴中值平滑，显著降低频域水声伪影
@@ -730,26 +767,32 @@ public final class CoreMLSeparationService: Sendable {
         return max(-42.0, min(-20.0, p95 - 22.0))
     }
 
-    /// 过滤纯前奏/间奏/尾奏：当分离人声能量占比远低于伴奏，或明确落在同步歌词的纯间奏区时，不再生成跟唱音高条
+    /// 过滤纯前奏 / 中间间奏 / 尾奏背景音乐（三段全过滤，绝不让背景音乐生成跟唱音高条）
     public static func filterInstrumentalFrames(
         frames: [PitchFrame],
         monoVocal: [Float],
         monoAcc: [Float],
         sampleRate: Double,
+        duration: Double,
         lrc: LRCLyrics?
     ) -> [PitchFrame] {
         let halfWin = max(1, Int(sampleRate * 0.03))
         let nSamples = min(monoVocal.count, monoAcc.count)
-        let syncedLines = lrc?.lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? []
-        let firstLyricTime = syncedLines.first?.time
+        let activeWindows = LRCParser.vocalActiveWindows(for: lrc, duration: duration)
 
         return frames.map { fr in
             guard fr.isVoiced && fr.midi > 0 else { return fr }
-            // 1. 歌词首句之前（纯前奏）直接静默不让跟唱
-            if let firstT = firstLyricTime, fr.time < max(0.0, firstT - 0.55) {
+            // 1. 有同步歌词时：严格按演唱窗口过滤「前奏 + 中间间奏 + 尾奏」
+            if !activeWindows.isEmpty {
+                let inWindow = activeWindows.contains { fr.time >= $0.start && fr.time <= $0.end }
+                if !inWindow {
+                    return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
+                }
+            }
+            // 2. 人声能量占比门限（过滤无歌词时的纯伴奏间奏与低频乐器）
+            if fr.frequency < 105.0 {
                 return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
             }
-            // 2. 人声相对伴奏能量比门限（纯间奏/乐器 solo 时人声能量占比低）
             let center = Int(fr.time * sampleRate)
             let s = max(0, center - halfWin)
             let e = min(nSamples, center + halfWin)
@@ -762,7 +805,7 @@ public final class CoreMLSeparationService: Sendable {
                     aSq += a * a
                 }
                 let ratio = vSq / (vSq + aSq + 1e-12)
-                if ratio < 0.24 {
+                if ratio < 0.26 {
                     return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
                 }
             }
@@ -770,38 +813,37 @@ public final class CoreMLSeparationService: Sendable {
         }
     }
 
-    /// 根据手动/自动导入的同步歌词，剔除前奏与纯间奏的误检乐句（不让用户跟唱背景音乐）
-    public static func filterPhrasesWithLyrics(_ phrases: [VocalPhrase], lrc: LRCLyrics?) -> [VocalPhrase] {
-        guard let lrc else { return phrases }
-        let nonEmpty = lrc.lines.filter {
-            let t = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !t.isEmpty && !t.contains("纯音乐") && !t.contains("间奏")
-        }
-        guard let firstT = nonEmpty.first?.time else { return phrases }
-        let filtered = phrases.filter { ph in
-            // 剔除完全位于首句歌词之前的纯前奏
-            if ph.endTime < firstT - 0.45 { return false }
-            // 只要该乐句附近 1.5s 内有歌词，或本身命中歌词则保留
-            let hasNearbyLyric = nonEmpty.contains { ln in
-                let lnEnd = ln.endTime ?? (ln.time + 6.0)
-                return ph.endTime >= ln.time - 0.6 && ph.startTime <= min(lnEnd + 0.8, ln.time + 9.0)
+    /// 根据同步歌词的「演唱窗口」剔除前奏、中间长间奏与尾奏的误检乐句，同时把纯间奏里的音符块也裁剪干净
+    public static func filterPhrasesWithLyrics(_ phrases: [VocalPhrase], lrc: LRCLyrics?, duration: Double = 600.0) -> [VocalPhrase] {
+        let windows = LRCParser.vocalActiveWindows(for: lrc, duration: duration)
+        guard !windows.isEmpty, let lrc else { return phrases }
+
+        var kept: [VocalPhrase] = []
+        for ph in phrases {
+            let validNotes = ph.notes.filter { nb in
+                let mid = 0.5 * (nb.startTime + nb.endTime)
+                return windows.contains { mid >= $0.start && mid <= $0.end }
             }
-            return hasNearbyLyric
+            guard !validNotes.isEmpty else { continue }
+            let sT = validNotes.first!.startTime
+            let eT = validNotes.last!.endTime
+            guard (eT - sT) >= 0.40 else { continue }
+            kept.append(VocalPhrase(
+                index: kept.count,
+                startTime: sT,
+                endTime: eT,
+                lyric: lrc.lyrics(inStart: sT, endTime: eT),
+                notes: validNotes
+            ))
         }
-        let result = filtered.isEmpty ? phrases : filtered
-        return result.enumerated().map { idx, ph in
-            var copy = ph
-            copy.index = idx
-            copy.lyric = lrc.lyrics(inStart: ph.startTime, endTime: ph.endTime)
-            return copy
-        }
+        return kept.isEmpty ? phrases : kept
     }
 
     // MARK: - 自动乐句切分、MIDI 音符块量化、调性与 BPM 估算
     public static func quantizeNotes(
         in phraseFrames: [PitchFrame],
         hopSeconds: Double,
-        minNoteDuration: Double = 0.09,
+        minNoteDuration: Double = 0.13,
         pitchMergeTolerance: Double = 0.65
     ) -> [NoteBlock] {
         var notes: [NoteBlock] = []
@@ -852,7 +894,7 @@ public final class CoreMLSeparationService: Sendable {
         hopSeconds: Double,
         lrc: LRCLyrics? = nil,
         minSilenceGap: Double = 0.35,
-        minPhraseDuration: Double = 0.45
+        minPhraseDuration: Double = 0.65
     ) -> [VocalPhrase] {
         var phrases: [VocalPhrase] = []
         var bucket: [PitchFrame] = []

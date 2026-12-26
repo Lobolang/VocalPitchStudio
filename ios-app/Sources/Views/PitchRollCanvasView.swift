@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// v1.3 60/120fps KTV 实时滚动音高卷帘视图：
-/// - 左侧 Y 轴完整显示 C / D / E / F / G / A / B 全音名刻度，支持上下手势微调音域视野
-/// - 前奏 / 间奏无原唱音符块时显示「♪ 背景音乐间奏 · 无需跟唱 ♪」柔和提示
-/// - 实时演唱曲线内置跳变过滤，消除毛刺竖线，命中绿光/微偏琥珀/跑调珊瑚红
+/// v1.4 60/120fps KTV 实时滚动音高卷帘视图：
+/// - 左侧 Y 轴完整显示 C / D / E / F / G / A / B 全音名刻度，支持上下拖动微调视野
+/// - 用户实时音高采用「一条丝滑发光亮金黄曲线 (#FACC15)」，内置 5 点平滑与毛刺剔除，彻底消除彩色竖点堆叠
+/// - 纯前奏/中间间奏/尾奏无目标音符块时显示「♪ 背景音乐间奏 · 无需跟唱 ♪」
 struct PitchRollCanvasView: View {
     let notes: [NoteBlock]
     let userFrames: [PitchFrame]
@@ -18,6 +18,7 @@ struct PitchRollCanvasView: View {
     private let futureWindow: Double = 4.5
     private let visibleSemitones: Double = 18.0
     private let naturalPitchClasses: Set<Int> = [0, 2, 4, 5, 7, 9, 11]
+    private let goldenYellow = Color(red: 0.98, green: 0.80, blue: 0.08) // #FACC15
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -29,7 +30,6 @@ struct PitchRollCanvasView: View {
                 let startTime = currentTime - pastWindow
                 let endTime = currentTime + futureWindow
 
-                // 1. 计算可见音域（默认 18 半音窗口 + 用户可上下手动偏移）
                 let visibleNotes = notes.filter { $0.endTime >= startTime && $0.startTime <= endTime }
                 let baseCenter: Double
                 if !visibleNotes.isEmpty {
@@ -38,7 +38,7 @@ struct PitchRollCanvasView: View {
                 } else if let lastVoiced = userFrames.last(where: { $0.isVoiced && $0.midi > 0 }) {
                     baseCenter = lastVoiced.midi
                 } else {
-                    baseCenter = 60.0 // C4
+                    baseCenter = 60.0
                 }
                 let centerMidi = max(33.0, min(75.0, baseCenter + manualVerticalShift))
                 let minMidi = centerMidi - visibleSemitones * 0.5
@@ -52,7 +52,7 @@ struct PitchRollCanvasView: View {
                     return size.height * (1.0 - CGFloat(norm))
                 }
 
-                // 2. 左侧 Y 轴与 C D E F G A B 水平网格线
+                // 1. 左侧 Y 轴与 C D E F G A B 水平网格
                 context.fill(
                     Path(CGRect(x: 0, y: 0, width: yAxisWidth, height: size.height)),
                     with: .color(.white.opacity(0.025))
@@ -84,10 +84,9 @@ struct PitchRollCanvasView: View {
                     context.draw(text, at: CGPoint(x: yAxisWidth * 0.5, y: y), anchor: .center)
                 }
 
-                // 裁切右侧绘图区
                 context.clip(to: Path(CGRect(x: yAxisWidth, y: 0, width: plotWidth, height: size.height)))
 
-                // 3. 若当前播放头前后 0.8s 内无任何目标音符块，渲染柔和间奏提示
+                // 2. 纯间奏/前奏/尾奏提示
                 let hasActiveNoteNearNow = visibleNotes.contains {
                     currentTime >= $0.startTime - 0.5 && currentTime <= $0.endTime + 0.5
                 }
@@ -98,7 +97,7 @@ struct PitchRollCanvasView: View {
                     context.draw(banner, at: CGPoint(x: yAxisWidth + plotWidth * 0.5, y: size.height * 0.5), anchor: .center)
                 }
 
-                // 4. 绘制原唱参考音符条块（冰蓝 KTV 音高条）
+                // 3. 原唱目标音符条块（冰蓝圆角条）
                 for note in visibleNotes {
                     let x1 = xForTime(note.startTime)
                     let x2 = xForTime(note.endTime)
@@ -110,70 +109,50 @@ struct PitchRollCanvasView: View {
                     let isActive = currentTime >= note.startTime && currentTime <= note.endTime
                     context.fill(
                         rounded,
-                        with: .color(isActive ? KTVTheme.neonCyan.opacity(0.85) : KTVTheme.neonCyan.opacity(0.36))
+                        with: .color(isActive ? KTVTheme.neonCyan.opacity(0.82) : KTVTheme.neonCyan.opacity(0.35))
                     )
                     context.stroke(
                         rounded,
-                        with: .color(isActive ? .white.opacity(0.95) : KTVTheme.neonCyan.opacity(0.6)),
+                        with: .color(isActive ? .white.opacity(0.95) : KTVTheme.neonCyan.opacity(0.62)),
                         lineWidth: isActive ? 1.3 : 0.8
                     )
                 }
 
-                // 5. 绘制用户实时演唱音高曲线（剔除突跳竖线，视觉清晰不杂乱）
-                let visibleUser = userFrames.filter { $0.time >= startTime && $0.time <= currentTime + 0.05 }
-                var prevPoint: CGPoint?
-                var prevTime: Double = -10
-                var prevMidi: Double = -100
-
-                for fr in visibleUser {
-                    guard fr.isVoiced && fr.midi > 0 else {
-                        prevPoint = nil
-                        continue
+                // 4. 用户实时演唱音高：单条丝滑亮金黄曲线（5 点中值 + 二次贝塞尔平滑，彻底告别彩色竖斑点）
+                let segments = buildSmoothUserSegments(
+                    visibleNotes: visibleNotes,
+                    startTime: startTime,
+                    endTime: currentTime + 0.05
+                )
+                for seg in segments where seg.count >= 2 {
+                    var path = Path()
+                    path.move(to: CGPoint(x: xForTime(seg[0].time), y: yForMidi(seg[0].midi)))
+                    for i in 1..<seg.count {
+                        let pPrev = CGPoint(x: xForTime(seg[i - 1].time), y: yForMidi(seg[i - 1].midi))
+                        let pCur = CGPoint(x: xForTime(seg[i].time), y: yForMidi(seg[i].midi))
+                        let mid = CGPoint(x: (pPrev.x + pCur.x) * 0.5, y: (pPrev.y + pCur.y) * 0.5)
+                        path.addQuadCurve(to: mid, control: pPrev)
                     }
-                    let targetNote = visibleNotes.first { fr.time >= $0.startTime && fr.time <= $0.endTime }
-                    var displayMidi = fr.midi
-                    var strokeColor = Color(red: 0.99, green: 0.57, blue: 0.24) // 自由段暖橙
-
-                    if let tn = targetNote {
-                        let targetM = tn.midiPitch + keyTransposeSemitones
-                        if allowOctaveShift {
-                            let d0 = abs(fr.midi - targetM)
-                            let dDown = abs(fr.midi - 12 - targetM)
-                            let dUp = abs(fr.midi + 12 - targetM)
-                            if dDown < d0 && dDown < dUp { displayMidi = fr.midi - 12 }
-                            else if dUp < d0 && dUp < dDown { displayMidi = fr.midi + 12 }
-                        }
-                        let absCents = abs(displayMidi - targetM) * 100.0
-                        strokeColor = KTVTheme.color(forCentError: absCents)
+                    if let last = seg.last {
+                        path.addLine(to: CGPoint(x: xForTime(last.time), y: yForMidi(last.midi)))
                     }
-
-                    let pt = CGPoint(x: xForTime(fr.time), y: yForMidi(displayMidi))
-                    if let p0 = prevPoint, (fr.time - prevTime) < 0.08, abs(displayMidi - prevMidi) < 2.5 {
-                        var seg = Path()
-                        seg.move(to: p0)
-                        seg.addLine(to: pt)
-                        context.stroke(seg, with: .color(.black.opacity(0.65)), style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
-                        context.stroke(seg, with: .color(strokeColor), style: StrokeStyle(lineWidth: 3.4, lineCap: .round))
-                    }
-                    prevPoint = pt
-                    prevTime = fr.time
-                    prevMidi = displayMidi
+                    // 柔和金黄光晕 + 清晰亮黄主线
+                    context.stroke(path, with: .color(goldenYellow.opacity(0.28)), style: StrokeStyle(lineWidth: 8.5, lineCap: .round, lineJoin: .round))
+                    context.stroke(path, with: .color(goldenYellow), style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
                 }
 
-                // 6. 当前实时音高发光游标点
-                if let last = visibleUser.last, last.isVoiced && last.midi > 0 {
-                    let cy = yForMidi(last.midi)
-                    let glowRect = CGRect(x: playheadX - 8, y: cy - 8, width: 16, height: 16)
-                    context.fill(Path(ellipseIn: glowRect), with: .color(Color(red: 0.99, green: 0.57, blue: 0.24).opacity(0.38)))
-                    let coreRect = CGRect(x: playheadX - 4, y: cy - 4, width: 8, height: 8)
-                    context.fill(Path(ellipseIn: coreRect), with: .color(.white))
+                // 5. 当前实时发声亮点
+                if let lastSeg = segments.last, let lastPt = lastSeg.last, abs(currentTime - lastPt.time) < 0.16 {
+                    let cy = yForMidi(lastPt.midi)
+                    context.fill(Path(ellipseIn: CGRect(x: playheadX - 8, y: cy - 8, width: 16, height: 16)), with: .color(goldenYellow.opacity(0.40)))
+                    context.fill(Path(ellipseIn: CGRect(x: playheadX - 4, y: cy - 4, width: 8, height: 8)), with: .color(.white))
                 }
 
-                // 7. 播放头竖线
+                // 6. 播放头竖线
                 var playhead = Path()
                 playhead.move(to: CGPoint(x: playheadX, y: 0))
                 playhead.addLine(to: CGPoint(x: playheadX, y: size.height))
-                context.stroke(playhead, with: .color(.white.opacity(0.70)), lineWidth: 1.5)
+                context.stroke(playhead, with: .color(.white.opacity(0.72)), lineWidth: 1.5)
             }
             .contentShape(Rectangle())
             .gesture(
@@ -186,7 +165,6 @@ struct PitchRollCanvasView: View {
                     .onEnded { _ in dragStartShift = nil }
             )
 
-            // 垂直音域偏移重置按钮
             if abs(manualVerticalShift) > 1.0 {
                 Button("音域归位") {
                     withAnimation(.easeOut(duration: 0.2)) { manualVerticalShift = 0 }
@@ -205,5 +183,57 @@ struct PitchRollCanvasView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(KTVTheme.cardBorder, lineWidth: 1)
         )
+    }
+
+    private func buildSmoothUserSegments(
+        visibleNotes: [NoteBlock],
+        startTime: Double,
+        endTime: Double
+    ) -> [[(time: Double, midi: Double)]] {
+        let visibleUser = userFrames.filter { $0.time >= startTime - 0.15 && $0.time <= endTime }
+        var rawSegs: [[(time: Double, midi: Double)]] = []
+        var cur: [(time: Double, midi: Double)] = []
+
+        for fr in visibleUser {
+            guard fr.isVoiced && fr.midi > 0 else {
+                if cur.count >= 3 { rawSegs.append(cur) }
+                cur.removeAll(keepingCapacity: true)
+                continue
+            }
+            var displayMidi = fr.midi
+            if allowOctaveShift, let tn = visibleNotes.first(where: { fr.time >= $0.startTime && fr.time <= $0.endTime }) {
+                let targetM = tn.midiPitch + keyTransposeSemitones
+                let d0 = abs(fr.midi - targetM)
+                let dDown = abs(fr.midi - 12 - targetM)
+                let dUp = abs(fr.midi + 12 - targetM)
+                if dDown < d0 && dDown < dUp { displayMidi = fr.midi - 12 }
+                else if dUp < d0 && dUp < dDown { displayMidi = fr.midi + 12 }
+            }
+            if let last = cur.last {
+                if (fr.time - last.time) > 0.085 || abs(displayMidi - last.midi) > 2.5 {
+                    if cur.count >= 3 { rawSegs.append(cur) }
+                    cur.removeAll(keepingCapacity: true)
+                }
+            }
+            cur.append((fr.time, displayMidi))
+        }
+        if cur.count >= 3 { rawSegs.append(cur) }
+
+        return rawSegs.map { seg in
+            let n = seg.count
+            var med = [Double](repeating: 0, count: n)
+            for i in 0..<n {
+                let lo = max(0, i - 2)
+                let hi = min(n - 1, i + 2)
+                let win = seg[lo...hi].map(\.midi).sorted()
+                med[i] = win[win.count / 2]
+            }
+            return (0..<n).map { i in
+                let p = med[max(0, i - 1)]
+                let c = med[i]
+                let nx = med[min(n - 1, i + 1)]
+                return (seg[i].time, 0.25 * p + 0.50 * c + 0.25 * nx)
+            }
+        }
     }
 }

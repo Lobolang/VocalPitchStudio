@@ -17,6 +17,8 @@ struct SingStudioView: View {
     @State private var lyrics: LRCLyrics?
     @State private var allowOctaveShift: Bool = true
     @State private var showLRCImporter: Bool = false
+    @State private var isSearchingLyrics: Bool = false
+    @State private var lyricsNotice: String?
 
     // 实时单句反馈与 Combo 状态
     @State private var lastScoredPhraseIndex: Int = -1
@@ -103,6 +105,7 @@ struct SingStudioView: View {
             .onAppear {
                 analysis = library.loadAnalysis(for: song.id)
                 lyrics = library.loadLyrics(for: song.id)
+                audio.refreshAutoRoutingMode()
                 audio.pitchShiftSemitones = 0
                 audio.playbackRate = 1.0
                 audio.isAccompanimentEnabled = true
@@ -150,8 +153,7 @@ struct SingStudioView: View {
     }
 
     private var topBar: some View {
-        @Bindable var audioBinding = audio
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             Button {
                 audio.stop()
                 library.deleteTemporaryReviewFile(at: tempReviewAudioURL)
@@ -165,37 +167,88 @@ struct SingStudioView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.title)
-                    .font(.headline)
+                    .font(.subheadline.bold())
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 HStack(spacing: 5) {
                     Text(song.estimatedKey)
                     Text("·")
                     Text(audio.currentPitchFrame.isVoiced ? "当前 \(PitchMath.midiToNoteName(audio.currentPitchFrame.midi))" : "等待发声")
-                        .foregroundStyle(KTVTheme.neonCyan)
+                        .foregroundStyle(Color(red: 0.98, green: 0.80, blue: 0.08))
                 }
-                .font(.caption)
+                .font(.caption2)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
-            Spacer()
+            .layoutPriority(1)
 
-            Button {
-                showLRCImporter = true
-            } label: {
-                Label(lyrics == nil ? "导入LRC" : "换LRC", systemImage: "text.quote")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(KTVTheme.neonCyan.opacity(0.20), in: Capsule())
-                    .foregroundStyle(KTVTheme.neonCyan)
-            }
+            Spacer(minLength: 4)
 
-            Picker("收音", selection: $audioBinding.routingMode) {
-                ForEach(AudioRoutingMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
+            // 紧凑单行「歌词」菜单：一键联网搜精准 LRC 或导入本地 .lrc，绝不换行
+            Menu {
+                Button {
+                    Task {
+                        isSearchingLyrics = true
+                        lyricsNotice = nil
+                        let ok = await library.searchOnlineLyrics(for: song)
+                        if ok {
+                            lyrics = library.loadLyrics(for: song.id)
+                            analysis = library.loadAnalysis(for: song.id)
+                            lyricsNotice = "✓ 已自动匹配精准同步歌词并过滤间奏"
+                        } else {
+                            lyricsNotice = "暂未搜到该歌曲歌词，可手动导入 .lrc"
+                        }
+                        isSearchingLyrics = false
+                    }
+                } label: {
+                    Label("自动联网搜歌词", systemImage: "magnifyingglass")
                 }
+
+                Button {
+                    showLRCImporter = true
+                } label: {
+                    Label("导入本地 .lrc 文件", systemImage: "doc.text")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isSearchingLyrics ? "hourglass" : "music.note.list")
+                    Text(isSearchingLyrics ? "搜索中" : "歌词")
+                }
+                .font(.caption2.bold())
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(KTVTheme.neonCyan.opacity(0.20), in: Capsule())
+                .overlay(Capsule().stroke(KTVTheme.neonCyan.opacity(0.35), lineWidth: 1))
+                .foregroundStyle(KTVTheme.neonCyan)
             }
-            .pickerStyle(.menu)
-            .tint(KTVTheme.neonCyan)
+
+            // 紧凑单行收音模式切换胶囊（自动检测耳机/外放防串音，绝不换行）
+            Button {
+                audio.routingMode = (audio.routingMode == .speakerAEC) ? .headphoneMeasurement : .speakerAEC
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: audio.routingMode == .speakerAEC ? "speaker.wave.2.fill" : "headphones")
+                    Text(audio.routingMode.rawValue)
+                }
+                .font(.caption2.bold())
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    (audio.routingMode == .speakerAEC ? KTVTheme.neonGreen : KTVTheme.neonPink).opacity(0.20),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        (audio.routingMode == .speakerAEC ? KTVTheme.neonGreen : KTVTheme.neonPink).opacity(0.38),
+                        lineWidth: 1
+                    )
+                )
+                .foregroundStyle(audio.routingMode == .speakerAEC ? KTVTheme.neonGreen : KTVTheme.neonPink)
+            }
             .disabled(audio.isRunning)
         }
     }
@@ -248,9 +301,9 @@ struct SingStudioView: View {
                             .font(.headline)
                             .foregroundStyle(KTVTheme.neonCyan)
                     }
-                    Text("未检测到文件内嵌歌词 · 可点右上角「导入LRC」加载同步歌词")
+                    Text(lyricsNotice ?? "点右上角「歌词」可自动联网搜同步歌词或导入 .lrc")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(lyricsNotice != nil ? KTVTheme.neonGreen : .secondary)
                 } else {
                     Text("准备开始 K 歌跟唱")
                         .font(.headline)

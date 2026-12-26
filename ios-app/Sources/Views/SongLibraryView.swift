@@ -190,6 +190,16 @@ struct SongLibraryView: View {
                         color: song.hasLyrics ? KTVTheme.neonCyan : .gray
                     )
                     Spacer()
+                    if !song.hasLyrics {
+                        Button {
+                            Task { _ = await library.searchOnlineLyrics(for: song) }
+                        } label: {
+                            Label("搜歌词", systemImage: "magnifyingglass")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(KTVTheme.neonGreen)
+                        }
+                        .buttonStyle(.plain)
+                    }
                     Button {
                         lrcTargetSong = song
                     } label: {

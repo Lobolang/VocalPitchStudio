@@ -390,4 +390,112 @@ public enum LRCParser {
         }
         return out.joined(separator: "\n")
     }
+
+    // MARK: - 在线免费精准同步歌词匹配（LRCLIB，无需 Key，自动清洗歌名并按歌曲时长优选）
+    private struct LRCLibItem: Decodable {
+        let trackName: String?
+        let artistName: String?
+        let duration: Double?
+        let syncedLyrics: String?
+        let plainLyrics: String?
+    }
+
+    public static func cleanQueryFromFilename(_ rawTitle: String) -> (fullQuery: String, trackOnly: String) {
+        var s = rawTitle
+        // 去掉常见括号后缀，如 (无损) / [FLAC] / (Live)
+        if let regex = try? NSRegularExpression(pattern: #"[\(\[（【][^)\]）】]*[\)\]）】]"#) {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
+        }
+        // 将 +-+ / _ / — 等分隔符替换为标准分隔
+        let normalized = s
+            .replacingOccurrences(of: "+-+", with: " - ")
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "—", with: " - ")
+            .replacingOccurrences(of: "–", with: " - ")
+        let parts = normalized.components(separatedBy: " - ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let full = parts.joined(separator: " ")
+        let track = parts.count >= 2 ? parts.last! : full
+        return (full, track)
+    }
+
+    public static func fetchOnlineLyrics(rawTitle: String, duration: Double) async -> LRCLyrics? {
+        let (fullQuery, trackOnly) = cleanQueryFromFilename(rawTitle)
+        guard !fullQuery.isEmpty else { return nil }
+
+        let queries = (trackOnly != fullQuery && !trackOnly.isEmpty) ? [fullQuery, trackOnly] : [fullQuery]
+        for q in queries {
+            guard let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let url = URL(string: "https://lrclib.net/api/search?q=\(encoded)") else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 8.0
+            req.setValue("VocalAssistant/1.4", forHTTPHeaderField: "User-Agent")
+
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let items = try? JSONDecoder().decode([LRCLibItem].self, from: data),
+                  !items.isEmpty else { continue }
+
+            // 优先选择带精准时间戳 syncedLyrics 且时长最接近的条目
+            let syncedCandidates = items.filter { !($0.syncedLyrics ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if let best = syncedCandidates.min(by: { a, b in
+                let da = abs((a.duration ?? duration) - duration)
+                let db = abs((b.duration ?? duration) - duration)
+                return da < db
+            }), let synced = best.syncedLyrics {
+                var parsed = parse(synced)
+                if !parsed.lines.isEmpty {
+                    if parsed.artist == nil || parsed.artist!.isEmpty { parsed.artist = best.artistName }
+                    if parsed.title == nil || parsed.title!.isEmpty { parsed.title = best.trackName }
+                    return parsed
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 根据同步歌词计算「实际有人声演唱的时段窗口」（自动剔除前奏、中间长间奏、尾奏纯背景音乐！）
+    public static func vocalActiveWindows(for lrc: LRCLyrics?, duration: Double) -> [(start: Double, end: Double)] {
+        guard let lrc else { return [] }
+        let nonEmpty = lrc.lines.filter { ln in
+            let t = ln.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return false }
+            let lower = t.lowercased()
+            // 过滤常见的作词/作曲/编曲/间奏元信息行
+            if lower.hasPrefix("作词") || lower.hasPrefix("作曲") || lower.hasPrefix("编曲")
+                || lower.hasPrefix("制作") || lower.hasPrefix("词：") || lower.hasPrefix("曲：")
+                || lower.hasPrefix("词:") || lower.hasPrefix("曲:") || lower.contains("纯音乐")
+                || lower.contains("间奏") || lower == "music" {
+                return false
+            }
+            return true
+        }
+        guard !nonEmpty.isEmpty else { return [] }
+
+        var rawWindows: [(start: Double, end: Double)] = []
+        for i in 0..<nonEmpty.count {
+            let cur = nonEmpty[i]
+            let charCount = cur.text.filter { !$0.isWhitespace }.count
+            // 按字数合理估算单句最长演唱时长（中文约 0.48s/字 + 2.0s 长音余量，上限 9.5s）
+            let estMaxSingDur = max(2.4, min(9.5, Double(charCount) * 0.48 + 2.0))
+            let nextTime = (i + 1 < nonEmpty.count) ? nonEmpty[i + 1].time : duration
+            let wStart = max(0.0, cur.time - 0.35)
+            let wEnd = min(duration, min(nextTime + 0.15, cur.time + estMaxSingDur))
+            if wEnd > wStart {
+                rawWindows.append((wStart, wEnd))
+            }
+        }
+
+        // 合并相邻或重叠的演唱窗口
+        var merged: [(start: Double, end: Double)] = []
+        for w in rawWindows {
+            if let last = merged.last, w.start <= last.end + 0.4 {
+                merged[merged.count - 1].end = max(last.end, w.end)
+            } else {
+                merged.append(w)
+            }
+        }
+        return merged
+    }
 }

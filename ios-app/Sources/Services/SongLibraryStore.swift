@@ -116,7 +116,7 @@ public final class SongLibraryStore {
             let localCopy = destDir.appendingPathComponent("original.\(securityScopedURL.pathExtension.isEmpty ? "m4a" : securityScopedURL.pathExtension)")
             try fm.copyItem(at: securityScopedURL, to: localCopy)
 
-            // 先预解析 MP3 / FLAC / M4A 内嵌同步歌词，用于在制谱阶段直接过滤纯前奏/间奏背景音乐
+            // 1. 优先读文件内嵌歌词，若无则自动联网匹配免费精准同步歌词 (LRCLIB)
             let preEmbedded = await LRCParser.extractEmbeddedLyrics(from: localCopy)
 
             // 后台线程执行高耗时 STFT/CoreML 人声分离与参考 F0 提取
@@ -136,18 +136,20 @@ public final class SongLibraryStore {
                 }
             }.value
 
-            // 若内嵌歌词为纯文本，按切分出的乐句二次对齐；若自带时间戳则直接过滤纯前奏/间奏
             var hasEmbeddedLyrics = false
             var artistName = "本地导入"
-            let finalEmbedded: LRCLyrics?
+            var finalEmbedded: LRCLyrics?
             if let pre = preEmbedded, !pre.lines.isEmpty {
                 finalEmbedded = pre
+            } else if let plainEmbedded = await LRCParser.extractEmbeddedLyrics(
+                from: localCopy,
+                phrases: analysis.phrases,
+                duration: analysis.duration
+            ), !plainEmbedded.lines.isEmpty {
+                finalEmbedded = plainEmbedded
             } else {
-                finalEmbedded = await LRCParser.extractEmbeddedLyrics(
-                    from: localCopy,
-                    phrases: analysis.phrases,
-                    duration: analysis.duration
-                )
+                importProgress = SeparationProgress(stage: "正在联网自动匹配精准同步歌词...", fraction: 0.96)
+                finalEmbedded = await LRCParser.fetchOnlineLyrics(rawTitle: title, duration: analysis.duration)
             }
 
             if let embedded = finalEmbedded, !embedded.lines.isEmpty {
@@ -155,7 +157,11 @@ public final class SongLibraryStore {
                 if let ar = embedded.artist, !ar.isEmpty { artistName = ar }
                 let serialized = LRCParser.serialize(embedded)
                 try? serialized.write(to: lyricsURL(for: songId), atomically: true, encoding: .utf8)
-                analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc: embedded)
+                analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
+                    analysis.phrases,
+                    lrc: embedded,
+                    duration: analysis.duration
+                )
                 let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
                 try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
             }
@@ -193,9 +199,13 @@ public final class SongLibraryStore {
             try? fm.removeItem(at: dest)
             try fm.copyItem(at: securityScopedURL, to: dest)
 
-            // 更新 reference_analysis.json 中的乐句歌词字段并顺手剔除纯前奏/间奏
+            // 更新 reference_analysis.json 中的乐句歌词字段并顺手剔除纯前奏/间奏/尾奏
             if var analysis = loadAnalysis(for: song.id) {
-                analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc: lrc)
+                analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
+                    analysis.phrases,
+                    lrc: lrc,
+                    duration: analysis.duration
+                )
                 let jsonURL = songDirectory(for: song.id).appendingPathComponent("reference_analysis.json")
                 try JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
             }
@@ -249,5 +259,32 @@ public final class SongLibraryStore {
             }
         }
         loadReports()
+    }
+
+    /// 为已有歌曲一键联网匹配精准同步 LRC 歌词，并自动过滤前奏/间奏/尾奏
+    @discardableResult
+    public func searchOnlineLyrics(for song: SongPackage) async -> Bool {
+        guard let lrc = await LRCParser.fetchOnlineLyrics(rawTitle: song.title, duration: song.duration),
+              !lrc.lines.isEmpty else {
+            return false
+        }
+        let serialized = LRCParser.serialize(lrc)
+        try? serialized.write(to: lyricsURL(for: song.id), atomically: true, encoding: .utf8)
+        if var analysis = loadAnalysis(for: song.id) {
+            analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
+                analysis.phrases,
+                lrc: lrc,
+                duration: analysis.duration
+            )
+            let jsonURL = songDirectory(for: song.id).appendingPathComponent("reference_analysis.json")
+            try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
+        }
+        var updated = song
+        updated.hasLyrics = true
+        if let ar = lrc.artist, !ar.isEmpty { updated.artist = ar }
+        let metaURL = songDirectory(for: song.id).appendingPathComponent("meta.json")
+        try? JSONEncoder().encode(updated).write(to: metaURL, options: .atomic)
+        loadSongs()
+        return true
     }
 }
