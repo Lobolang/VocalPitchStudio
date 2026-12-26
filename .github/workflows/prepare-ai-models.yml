@@ -1,0 +1,146 @@
+name: Prepare Offline AI Vocal Separator Models (v1.5)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '.github/workflows/prepare-ai-models.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-models:
+    name: Quantize ONNX (FP16) & Convert CoreML (ANE FP16)
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ONNX, ONNXRuntime, PyTorch & CoreMLTools
+        run: |
+          python -m pip install --upgrade pip
+          pip install onnx onnxruntime onnxconverter-common numpy torch onnx2torch coremltools
+
+      - name: Download Kim_Vocal_2.onnx, quantize FP16 & convert to CoreML
+        run: |
+          python - <<'PY'
+          import os, json, zipfile, subprocess, urllib.request
+          import numpy as np
+          import onnx
+          import onnxruntime as ort
+          from onnxconverter_common import float16
+
+          os.makedirs("models_out", exist_ok=True)
+          raw_path = "Kim_Vocal_2.onnx"
+          url = "https://huggingface.co/seanghay/uvr_models/resolve/main/Kim_Vocal_2.onnx"
+          print("Downloading", url)
+          urllib.request.urlretrieve(url, raw_path)
+          print("Downloaded:", os.path.getsize(raw_path), "bytes")
+
+          m = onnx.load(raw_path)
+          in_info = m.graph.input[0]
+          out_info = m.graph.output[0]
+          in_shape = [d.dim_value if d.dim_value > 0 else 1 for d in in_info.type.tensor_type.shape.dim]
+          out_shape = [d.dim_value if d.dim_value > 0 else 1 for d in out_info.type.tensor_type.shape.dim]
+          print("ONNX input:", in_info.name, in_shape)
+          print("ONNX output:", out_info.name, out_shape)
+
+          # 1. Quantize to FP16 ONNX (keep I/O float32 for seamless Android ORT integration)
+          fp16_path = "models_out/Kim_Vocal_2_fp16.onnx"
+          m_fp16 = float16.convert_float_to_float16(m, keep_io_types=True)
+          onnx.save(m_fp16, fp16_path)
+          print("Saved FP16 ONNX:", os.path.getsize(fp16_path), "bytes")
+
+          # Verify numerical equivalence between FP32 and FP16
+          rng = np.random.default_rng(42)
+          x = rng.standard_normal(in_shape).astype(np.float32) * 0.1
+          sess32 = ort.InferenceSession(raw_path, providers=["CPUExecutionProvider"])
+          y32 = sess32.run(None, {in_info.name: x})[0]
+          sess16 = ort.InferenceSession(fp16_path, providers=["CPUExecutionProvider"])
+          y16 = sess16.run(None, {in_info.name: x})[0]
+          snr = 10 * np.log10((np.mean(y32**2) + 1e-12) / (np.mean((y32 - y16)**2) + 1e-12))
+          print(f"FP16 vs FP32 SNR: {snr:.2f} dB, max_diff: {np.max(np.abs(y32 - y16)):.5f}")
+          assert snr > 35.0, f"FP16 SNR too low: {snr}"
+
+          # 2. Convert ONNX -> PyTorch -> CoreML mlpackage (FP16) -> compiled .mlmodelc.zip for iOS ANE
+          coreml_ok = False
+          try:
+              import torch
+              import coremltools as ct
+              from onnx2torch import convert
+
+              print("Converting ONNX -> PyTorch via onnx2torch...")
+              pt_model = convert(raw_path).eval()
+              tx = torch.from_numpy(x)
+              with torch.no_grad():
+                  ty = pt_model(tx).numpy()
+              pt_snr = 10 * np.log10((np.mean(y32**2) + 1e-12) / (np.mean((y32 - ty)**2) + 1e-12))
+              print(f"PyTorch vs ONNX SNR: {pt_snr:.2f} dB")
+              assert pt_snr > 40.0
+
+              traced = torch.jit.trace(pt_model, tx)
+              mlmodel = ct.convert(
+                  traced,
+                  inputs=[ct.TensorType(name="input", shape=tuple(in_shape), dtype=np.float32)],
+                  outputs=[ct.TensorType(name="output", dtype=np.float32)],
+                  compute_precision=ct.precision.FLOAT16,
+                  minimum_deployment_target=ct.target.iOS17,
+              )
+              pkg_path = "Kim_Vocal_2.mlpackage"
+              mlmodel.save(pkg_path)
+
+              # Compile to .mlmodelc so iOS loads instantly with zero on-device compile lag
+              compiled_dir = "compiled_ml"
+              os.makedirs(compiled_dir, exist_ok=True)
+              subprocess.check_call(["xcrun", "coremlcompiler", "compile", pkg_path, compiled_dir])
+
+              zip_path = "models_out/Kim_Vocal_2.mlmodelc.zip"
+              with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                  mlc_root = os.path.join(compiled_dir, "Kim_Vocal_2.mlmodelc")
+                  for root, _, files in os.walk(mlc_root):
+                      for fn in files:
+                          full = os.path.join(root, fn)
+                          rel = os.path.relpath(full, compiled_dir)
+                          zf.write(full, rel)
+              print("Saved CoreML compiled zip:", os.path.getsize(zip_path), "bytes")
+              coreml_ok = True
+          except Exception as e:
+              print("CoreML conversion warning:", repr(e))
+
+          manifest = {
+              "model_name": "Kim_Vocal_2",
+              "primary_stem": "Vocals",
+              "n_fft": 7680,
+              "hop_length": 1024,
+              "dim_f": int(in_shape[2]),
+              "dim_t": int(in_shape[3]),
+              "compensate": 1.009,
+              "onnx_input": in_info.name,
+              "onnx_output": out_info.name,
+              "coreml_ready": coreml_ok,
+              "coreml_input": "input",
+              "coreml_output": "output",
+          }
+          with open("models_out/model_manifest.json", "w") as f:
+              json.dump(manifest, f, indent=2)
+          print("MANIFEST:", json.dumps(manifest))
+          PY
+
+      - name: Publish AI Models to GitHub Release (ai-models-v1)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view ai-models-v1 -R "$REPO" >/dev/null 2>&1; then
+            gh release create ai-models-v1 -R "$REPO" --title "声乐小助手 离线 AI 人声分离模型 (Kim_Vocal_2 FP16)" --notes "开源免费 MIT 端侧 AI 人声分离模型（Android ONNX FP16 + iOS CoreML ANE FP16）。"
+          fi
+          for f in models_out/*; do
+            [ -f "$f" ] && gh release upload ai-models-v1 "$f" -R "$REPO" --clobber
+          done
+          ls -lh models_out/
