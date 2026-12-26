@@ -43,12 +43,12 @@ jobs:
             grep -E "e: |FAILURE:|FAILED" android_build.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
             exit $STATUS
           fi
-          cp app/build/outputs/apk/debug/app-debug.apk ShengYueXiaoZhuShou-v1.2.apk
-          ls -lh ShengYueXiaoZhuShou-v1.2.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ShengYueXiaoZhuShou-v1.3.apk
+          ls -lh ShengYueXiaoZhuShou-v1.3.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ShengYueXiaoZhuShou-Android-APK
-          path: android-app/ShengYueXiaoZhuShou-v1.2.apk
+          path: android-app/ShengYueXiaoZhuShou-v1.3.apk
           retention-days: 30

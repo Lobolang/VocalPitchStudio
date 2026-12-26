@@ -194,35 +194,56 @@ fun SingStudioScreen(
             )
         }
 
-        // 2. 同步滚动歌词卡
+        // 2. 同步滚动歌词卡（自动标注背景音乐间奏倒计时，无需跟唱）
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                val phrases = analysis?.phrases.orEmpty()
+                val inVocalPhrase = phrases.any { currentTime in (it.startTime - 0.5)..(it.endTime + 0.4) }
+                val nextPhrase = phrases.firstOrNull { it.startTime > currentTime + 0.5 }
                 val lrc = lyrics
+
                 if (lrc != null && lrc.lines.isNotEmpty()) {
                     val activeIdx = lrc.activeLineIndex(currentTime)
-                    val cur = activeIdx?.let { lrc.lines[it].text } ?: "准备进唱..."
+                    val cur = activeIdx?.let { lrc.lines[it].text } ?: ""
                     val nxt = activeIdx?.let { lrc.lines.getOrNull(it + 1)?.text } ?: (lrc.lines.firstOrNull()?.text ?: "")
-                    Text(
-                        if (cur.isBlank()) "♪ 间奏 ♪" else cur,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Black,
-                        color = KTVColors.NeonPink,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2
-                    )
+
+                    if (!inVocalPhrase && isRunning) {
+                        val waitSec = nextPhrase?.let { kotlin.math.ceil(it.startTime - currentTime).toInt().coerceAtLeast(1) }
+                        Text(
+                            if (waitSec != null) "♪ 背景音乐间奏 · 无需跟唱 (${waitSec}s 后进唱) ♪" else "♪ 间奏 / 尾奏 · 无需跟唱 ♪",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KTVColors.NeonCyan,
+                            textAlign = TextAlign.Center
+                        )
+                    } else {
+                        Text(
+                            if (cur.isBlank()) "♪ 准备进唱 ♪" else cur,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Black,
+                            color = KTVColors.NeonPink,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2
+                        )
+                    }
                     if (nxt.isNotBlank()) {
-                        Text(nxt, fontSize = 12.sp, color = Color.White.copy(alpha = 0.5f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("下一句：$nxt", fontSize = 11.5.sp, color = Color.White.copy(alpha = 0.55f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 } else {
-                    val phrases = analysis?.phrases.orEmpty()
                     val activePh = phrases.firstOrNull { currentTime in it.startTime..it.endTime }
+                    val waitSec = nextPhrase?.let { kotlin.math.ceil(it.startTime - currentTime).toInt().coerceAtLeast(1) }
                     Text(
-                        activePh?.let { "第 ${it.index + 1} / ${phrases.size} 乐句" } ?: "♪ 跟随下方蓝色音高条演唱 ♪",
-                        fontSize = 15.sp,
+                        when {
+                            activePh != null -> "第 ${activePh.index + 1} / ${phrases.size} 乐句 · 跟随蓝条演唱"
+                            isRunning && waitSec != null -> "♪ 背景音乐间奏 · 无需跟唱 (${waitSec}s 后进唱) ♪"
+                            else -> "♪ 跟随下方蓝色音高条演唱 ♪"
+                        },
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
-                        color = KTVColors.NeonCyan
+                        color = KTVColors.NeonCyan,
+                        textAlign = TextAlign.Center
                     )
-                    Text("未检测到 MP3 内嵌歌词 · 可点右上角导入 .lrc", fontSize = 10.sp, color = KTVColors.TextSecondary)
+                    Text("未检测到文件内嵌歌词 · 可点右上角导入 .lrc", fontSize = 10.sp, color = KTVColors.TextSecondary)
                 }
             }
         }

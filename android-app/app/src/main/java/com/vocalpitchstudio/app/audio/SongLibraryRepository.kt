@@ -90,11 +90,13 @@ class SongLibraryRepository(private val context: Context) {
                 localCopy.outputStream().use { output -> input.copyTo(output) }
             } ?: error("无法读取所选音频文件")
 
+            val preEmbedded = LRCParser.extractEmbeddedLyrics(localCopy)
             val (analysis, embeddedLrc) = SongSeparationService.processImportedSong(
                 sourceFile = localCopy,
                 songId = songId,
                 title = title,
-                outputDir = dir
+                outputDir = dir,
+                preEmbeddedLrc = preEmbedded
             ) { prog ->
                 _importProgress.value = prog
             }
@@ -120,9 +122,9 @@ class SongLibraryRepository(private val context: Context) {
             )
             File(dir, "meta.json").writeText(gson.toJson(pkg))
             reloadAll()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             dir.deleteRecursively()
-            _errorMessage.value = "歌曲导入失败：${e.message}"
+            _errorMessage.value = "歌曲导入失败：${e.message ?: e::class.java.simpleName}"
         } finally {
             _isImporting.value = false
         }
@@ -130,15 +132,14 @@ class SongLibraryRepository(private val context: Context) {
 
     suspend fun attachLrc(uri: Uri, song: SongPackage) = withContext(Dispatchers.IO) {
         try {
-            val content = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: error("无法读取 LRC 歌词文件")
+            val content = LRCParser.decodeSmartBytes(rawBytes)
             val lrc = LRCParser.parse(content)
-            lyricsFile(song.id).writeText(content)
+            lyricsFile(song.id).writeText(LRCParser.serialize(lrc))
 
             loadAnalysis(song.id)?.let { analysis ->
-                val updatedPhrases = analysis.phrases.map { ph ->
-                    ph.copy(lyric = lrc.lyricsInSpan(ph.startTime, ph.endTime))
-                }
+                val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc)
                 val updated = analysis.copy(phrases = updatedPhrases)
                 File(songDir(song.id), "reference_analysis.json").writeText(gson.toJson(updated))
             }
@@ -173,6 +174,16 @@ class SongLibraryRepository(private val context: Context) {
 
     fun deleteSong(song: SongPackage) {
         songDir(song.id).deleteRecursively()
+        reloadAll()
+    }
+
+    fun deleteReport(report: VocalReport) {
+        File(reportsRoot, "${report.id}.json").delete()
+        reloadAll()
+    }
+
+    fun deleteAllReports() {
+        reportsRoot.listFiles()?.filter { it.extension == "json" }?.forEach { it.delete() }
         reloadAll()
     }
 

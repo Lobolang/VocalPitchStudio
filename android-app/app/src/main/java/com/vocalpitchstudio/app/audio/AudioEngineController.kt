@@ -1,6 +1,7 @@
 package com.vocalpitchstudio.app.audio
 
 import android.annotation.SuppressLint
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaPlayer
@@ -23,22 +24,22 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
 enum class AndroidRoutingMode(val label: String) {
-    HEADPHONE("耳机高保真"),
+    HEADPHONE("标准大音量"),
     SPEAKER_AEC("外放防串音")
 }
 
 /**
- * Android 统一低延迟音频引擎：
- * - 练声仪模式：仅实时内存分析音高，绝不写入任何录音文件
- * - KTV 跟唱模式：MediaPlayer 双轨同步播放纯伴奏 + 可选原唱（支持背景音乐开关、原唱引导开关、升降调、语速、⏸暂停/▶继续），
- *   干声仅写入系统 cacheDir 临时文件供当场复盘对比，退出报告页立即物理删除！
+ * Android v1.3 统一低延迟音频引擎：
+ * - 练声仪模式：写入 cacheDir 临时文件供「当次即时回放」，同步驱动黄色播放头；清空/新录/退出即自动物理删除，绝不永久保存
+ * - KTV 跟唱模式：IO 线程安全起播防止卡顿、USAGE_MEDIA 大音量通道、仅变速/变调时应用 PlaybackParams 防止进度条卡死
  */
-class AudioEngineController {
+class AudioEngineController(private val cacheDir: File? = null) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val _isRunning = MutableStateFlow(false)
@@ -62,6 +63,16 @@ class AudioEngineController {
     private val _pitchHistory = MutableStateFlow<List<PitchFrame>>(emptyList())
     val pitchHistory: StateFlow<List<PitchFrame>> = _pitchHistory.asStateFlow()
 
+    // 练声仪当次临时回放状态
+    private val _hasLiveRecording = MutableStateFlow(false)
+    val hasLiveRecording: StateFlow<Boolean> = _hasLiveRecording.asStateFlow()
+
+    private val _isPlayingLiveRecording = MutableStateFlow(false)
+    val isPlayingLiveRecording: StateFlow<Boolean> = _isPlayingLiveRecording.asStateFlow()
+
+    private val _livePlaybackTime = MutableStateFlow<Double?>(null)
+    val livePlaybackTime: StateFlow<Double?> = _livePlaybackTime.asStateFlow()
+
     private val _routingMode = MutableStateFlow(AndroidRoutingMode.HEADPHONE)
     val routingMode: StateFlow<AndroidRoutingMode> = _routingMode.asStateFlow()
 
@@ -71,7 +82,7 @@ class AudioEngineController {
     private val _isGuideVocalEnabled = MutableStateFlow(false)
     val isGuideVocalEnabled: StateFlow<Boolean> = _isGuideVocalEnabled.asStateFlow()
 
-    private val _accompanimentVolume = MutableStateFlow(0.85f)
+    private val _accompanimentVolume = MutableStateFlow(1.0f)
     val accompanimentVolume: StateFlow<Float> = _accompanimentVolume.asStateFlow()
 
     private val _pitchShiftSemitones = MutableStateFlow(0f)
@@ -89,10 +100,22 @@ class AudioEngineController {
 
     private var recordJob: Job? = null
     private var timerJob: Job? = null
+    private var startJob: Job? = null
+    private var livePlayJob: Job? = null
     private var accPlayer: MediaPlayer? = null
     private var vocalPlayer: MediaPlayer? = null
+    private var livePlayer: MediaPlayer? = null
     private val pausedFlag = AtomicBoolean(false)
     private val capturedFrames = ArrayList<PitchFrame>()
+
+    private val liveTempWavFile: File?
+        get() = cacheDir?.let { File(it, "vps_live_tuner_session.wav") }
+
+    private fun mediaAttributes(): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
 
     fun setRoutingMode(mode: AndroidRoutingMode) {
         _routingMode.value = mode
@@ -124,41 +147,100 @@ class AudioEngineController {
     }
 
     fun clearHistory() {
+        deleteLiveTempRecording()
         synchronized(capturedFrames) { capturedFrames.clear() }
         _pitchHistory.value = emptyList()
     }
 
     private fun applyVolumes() {
         val accVol = if (_isAccompanimentEnabled.value) _accompanimentVolume.value else 0f
-        val vocVol = if (_isGuideVocalEnabled.value) 0.65f else 0f
-        accPlayer?.setVolume(accVol, accVol)
-        vocalPlayer?.setVolume(vocVol, vocVol)
+        val vocVol = if (_isGuideVocalEnabled.value) 0.95f else 0f
+        runCatching { accPlayer?.setVolume(accVol, accVol) }
+        runCatching { vocalPlayer?.setVolume(vocVol, vocVol) }
     }
 
     private fun applyPlaybackParams() {
+        val needParams = abs(_pitchShiftSemitones.value) > 0.01f || abs(_playbackRate.value - 1.0f) > 0.01f
+        if (!needParams) return
         val pitchFactor = 2.0.pow(_pitchShiftSemitones.value / 12.0).toFloat().coerceIn(0.5f, 2.0f)
         val speedFactor = _playbackRate.value.coerceIn(0.5f, 2.0f)
         listOfNotNull(accPlayer, vocalPlayer).forEach { mp ->
-            try {
+            runCatching {
                 if (mp.isPlaying) {
-                    val params = PlaybackParams().setPitch(pitchFactor).setSpeed(speedFactor)
-                    mp.playbackParams = params
+                    mp.playbackParams = PlaybackParams().setPitch(pitchFactor).setSpeed(speedFactor)
                 }
-            } catch (_: Exception) {
             }
         }
     }
 
     @SuppressLint("MissingPermission")
     fun startLiveTuner() {
+        stopLiveRecordingPlayback()
         stop()
         clearHistory()
         _errorMessage.value = null
         pausedFlag.set(false)
         _isPaused.value = false
+        _hasLiveRecording.value = false
         _isRunning.value = true
         _isPlayingSong.value = false
-        startMicCapture(tempWavFile = null)
+        startMicCapture(tempWavFile = liveTempWavFile)
+    }
+
+    fun toggleLiveRecordingPlayback() {
+        if (_isPlayingLiveRecording.value) {
+            stopLiveRecordingPlayback()
+            return
+        }
+        val wav = liveTempWavFile ?: return
+        if (_isRunning.value || !wav.exists() || wav.length() <= 44) {
+            _hasLiveRecording.value = false
+            return
+        }
+
+        try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(mediaAttributes())
+                setDataSource(wav.absolutePath)
+                setVolume(1.0f, 1.0f)
+                prepare()
+                start()
+            }
+            livePlayer = mp
+            _isPlayingLiveRecording.value = true
+            _livePlaybackTime.value = 0.0
+
+            livePlayJob?.cancel()
+            livePlayJob = scope.launch {
+                while (isActive && _isPlayingLiveRecording.value) {
+                    val p = livePlayer
+                    if (p == null || !p.isPlaying) {
+                        stopLiveRecordingPlayback()
+                        break
+                    }
+                    _livePlaybackTime.value = p.currentPosition / 1000.0
+                    delay(33L)
+                }
+            }
+        } catch (e: Exception) {
+            _errorMessage.value = "回放失败：${e.message}"
+            stopLiveRecordingPlayback()
+        }
+    }
+
+    fun stopLiveRecordingPlayback() {
+        livePlayJob?.cancel()
+        livePlayJob = null
+        runCatching { livePlayer?.stop(); livePlayer?.release() }
+        livePlayer = null
+        _isPlayingLiveRecording.value = false
+        _livePlaybackTime.value = null
+    }
+
+    fun deleteLiveTempRecording() {
+        stopLiveRecordingPlayback()
+        runCatching { liveTempWavFile?.delete() }
+        _hasLiveRecording.value = false
     }
 
     @SuppressLint("MissingPermission")
@@ -167,52 +249,60 @@ class AudioEngineController {
         vocalGuideFile: File?,
         tempReviewWavFile: File?
     ) {
+        stopLiveRecordingPlayback()
         stop()
         clearHistory()
         _errorMessage.value = null
         pausedFlag.set(false)
         _isPaused.value = false
 
-        try {
-            val acc = MediaPlayer().apply {
-                setDataSource(accompanimentFile.absolutePath)
-                prepare()
-            }
-            val voc = if (vocalGuideFile != null && vocalGuideFile.exists()) {
-                MediaPlayer().apply {
-                    setDataSource(vocalGuideFile.absolutePath)
+        startJob = scope.launch(Dispatchers.IO) {
+            try {
+                val acc = MediaPlayer().apply {
+                    setAudioAttributes(mediaAttributes())
+                    setDataSource(accompanimentFile.absolutePath)
                     prepare()
                 }
-            } else {
-                null
-            }
-
-            accPlayer = acc
-            vocalPlayer = voc
-            _songDuration.value = acc.duration / 1000.0
-            _currentTime.value = 0.0
-
-            applyVolumes()
-            acc.start()
-            voc?.start()
-            applyPlaybackParams()
-
-            _isRunning.value = true
-            _isPlayingSong.value = true
-
-            startMicCapture(tempWavFile = tempReviewWavFile)
-            timerJob = scope.launch {
-                while (isActive && _isPlayingSong.value) {
-                    if (!pausedFlag.get()) {
-                        val posMs = try { accPlayer?.currentPosition ?: 0 } catch (_: Exception) { 0 }
-                        _currentTime.value = min(_songDuration.value, posMs / 1000.0)
+                val voc = if (vocalGuideFile != null && vocalGuideFile.exists()) {
+                    MediaPlayer().apply {
+                        setAudioAttributes(mediaAttributes())
+                        setDataSource(vocalGuideFile.absolutePath)
+                        prepare()
                     }
-                    delay(16L)
+                } else {
+                    null
                 }
+
+                accPlayer = acc
+                vocalPlayer = voc
+                _songDuration.value = acc.duration / 1000.0
+                _currentTime.value = 0.0
+
+                applyVolumes()
+                acc.start()
+                voc?.start()
+                applyPlaybackParams()
+
+                _isRunning.value = true
+                _isPlayingSong.value = true
+
+                startMicCapture(tempWavFile = tempReviewWavFile)
+                val wallStart = System.currentTimeMillis()
+                timerJob = scope.launch {
+                    while (isActive && _isPlayingSong.value) {
+                        if (!pausedFlag.get()) {
+                            val posMs = runCatching { accPlayer?.currentPosition ?: 0 }.getOrDefault(0)
+                            val fallback = (System.currentTimeMillis() - wallStart) / 1000.0
+                            val t = if (posMs > 0) posMs / 1000.0 else min(fallback, 0.25)
+                            _currentTime.value = min(_songDuration.value, t)
+                        }
+                        delay(16L)
+                    }
+                }
+            } catch (e: Throwable) {
+                _errorMessage.value = "启动跟唱失败：${e.message}"
+                stop()
             }
-        } catch (e: Exception) {
-            _errorMessage.value = "启动跟唱失败：${e.message}"
-            stop()
         }
     }
 
@@ -220,41 +310,43 @@ class AudioEngineController {
         if (!_isPlayingSong.value || _isPaused.value) return
         pausedFlag.set(true)
         _isPaused.value = true
-        try {
-            accPlayer?.pause()
-            vocalPlayer?.pause()
-        } catch (_: Exception) {
-        }
+        runCatching { accPlayer?.pause() }
+        runCatching { vocalPlayer?.pause() }
     }
 
     fun resumeSingAlong() {
         if (!_isPlayingSong.value || !_isPaused.value) return
         pausedFlag.set(false)
         _isPaused.value = false
-        try {
-            accPlayer?.start()
-            vocalPlayer?.start()
-            applyVolumes()
-            applyPlaybackParams()
-        } catch (_: Exception) {
-        }
+        runCatching { accPlayer?.start() }
+        runCatching { vocalPlayer?.start() }
+        applyVolumes()
+        applyPlaybackParams()
     }
 
     fun stop(): List<PitchFrame> {
+        val wasLive = _isRunning.value && !_isPlayingSong.value
         _isRunning.value = false
         _isPlayingSong.value = false
         _isPaused.value = false
         pausedFlag.set(false)
 
+        startJob?.cancel()
+        startJob = null
         recordJob?.cancel()
         recordJob = null
         timerJob?.cancel()
         timerJob = null
 
-        try { accPlayer?.stop(); accPlayer?.release() } catch (_: Exception) {}
-        try { vocalPlayer?.stop(); vocalPlayer?.release() } catch (_: Exception) {}
+        runCatching { accPlayer?.stop(); accPlayer?.release() }
+        runCatching { vocalPlayer?.stop(); vocalPlayer?.release() }
         accPlayer = null
         vocalPlayer = null
+
+        if (wasLive) {
+            val wav = liveTempWavFile
+            _hasLiveRecording.value = wav != null && wav.exists() && wav.length() > 44
+        }
 
         return synchronized(capturedFrames) { capturedFrames.toList() }
     }
@@ -268,7 +360,7 @@ class AudioEngineController {
                 AudioFormat.ENCODING_PCM_16BIT
             )
             val bufSize = max(minBuf * 2, frameSize * 4)
-            val audioSource = if (_routingMode.value == AndroidRoutingMode.SPEAKER_AEC) {
+            val audioSource = if (_routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value) {
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION
             } else {
                 MediaRecorder.AudioSource.MIC
@@ -289,24 +381,21 @@ class AudioEngineController {
             }
 
             var aec: AcousticEchoCanceler? = null
-            if (_routingMode.value == AndroidRoutingMode.SPEAKER_AEC && AcousticEchoCanceler.isAvailable()) {
-                try {
+            if (_routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value && AcousticEchoCanceler.isAvailable()) {
+                runCatching {
                     aec = AcousticEchoCanceler.create(recorder.audioSessionId)
                     aec?.enabled = true
-                } catch (_: Exception) {
                 }
             }
 
             var wavRaf: RandomAccessFile? = null
             var writtenDataBytes = 0
             if (tempWavFile != null) {
-                try {
+                runCatching {
                     tempWavFile.delete()
                     wavRaf = RandomAccessFile(tempWavFile, "rw")
-                    wavRaf.write(SongSeparationService.buildWavHeader(0, sampleRate, channels = 1))
-                } catch (_: Exception) {
-                    wavRaf = null
-                }
+                    wavRaf?.write(SongSeparationService.buildWavHeader(0, sampleRate, channels = 1))
+                }.onFailure { wavRaf = null }
             }
 
             val tracker = RealtimePitchTracker(frameSize = frameSize)
@@ -327,17 +416,12 @@ class AudioEngineController {
                     if (wavRaf != null) {
                         val bb = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)
                         for (i in 0 until read) bb.putShort(readShortBuf[i])
-                        wavRaf.write(bb.array())
+                        wavRaf?.write(bb.array())
                         writtenDataBytes += read * 2
                     }
 
-                    // 写入环形缓冲
-                    if (ringCount + read > ring.size) {
-                        ringCount = 0
-                    }
-                    for (i in 0 until read) {
-                        ring[ringCount++] = readShortBuf[i] / 32768.0f
-                    }
+                    if (ringCount + read > ring.size) ringCount = 0
+                    for (i in 0 until read) ring[ringCount++] = readShortBuf[i] / 32768.0f
 
                     while (ringCount >= frameSize) {
                         System.arraycopy(ring, 0, window, 0, frameSize)
@@ -354,9 +438,7 @@ class AudioEngineController {
 
                         val frame = tracker.processRealtimeFrame(window, sampleRate.toDouble(), ts)
                         _currentFrame.value = frame
-                        synchronized(capturedFrames) {
-                            capturedFrames.add(frame)
-                        }
+                        synchronized(capturedFrames) { capturedFrames.add(frame) }
 
                         val now = System.currentTimeMillis()
                         if (now - lastUiEmitMs >= 33L) {
@@ -368,16 +450,18 @@ class AudioEngineController {
             } catch (e: Exception) {
                 _errorMessage.value = "音频采集异常：${e.message}"
             } finally {
-                try { recorder.stop() } catch (_: Exception) {}
-                try { recorder.release() } catch (_: Exception) {}
-                try { aec?.release() } catch (_: Exception) {}
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                runCatching { aec?.release() }
                 if (wavRaf != null) {
-                    try {
-                        wavRaf.seek(0)
-                        wavRaf.write(SongSeparationService.buildWavHeader(writtenDataBytes, sampleRate, channels = 1))
-                        wavRaf.close()
-                    } catch (_: Exception) {
+                    runCatching {
+                        wavRaf?.seek(0)
+                        wavRaf?.write(SongSeparationService.buildWavHeader(writtenDataBytes, sampleRate, channels = 1))
+                        wavRaf?.close()
                     }
+                }
+                if (tempWavFile != null && tempWavFile == liveTempWavFile && writtenDataBytes > 0) {
+                    _hasLiveRecording.value = true
                 }
                 _pitchHistory.value = synchronized(capturedFrames) { capturedFrames.toList() }
             }

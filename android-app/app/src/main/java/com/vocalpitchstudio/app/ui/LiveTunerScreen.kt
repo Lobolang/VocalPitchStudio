@@ -1,6 +1,7 @@
 package com.vocalpitchstudio.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +48,9 @@ fun LiveTunerScreen(
 ) {
     val isRunning by audio.isRunning.collectAsState()
     val isPlayingSong by audio.isPlayingSong.collectAsState()
+    val hasLiveRec by audio.hasLiveRecording.collectAsState()
+    val isPlayingLive by audio.isPlayingLiveRecording.collectAsState()
+    val livePlayTime by audio.livePlaybackTime.collectAsState()
     val frame by audio.currentFrame.collectAsState()
     val history by audio.pitchHistory.collectAsState()
     val errorMsg by audio.errorMessage.collectAsState()
@@ -66,6 +70,7 @@ fun LiveTunerScreen(
             if (audio.isRunning.value && !audio.isPlayingSong.value) {
                 audio.stop()
             }
+            audio.stopLiveRecordingPlayback()
         }
     }
 
@@ -84,8 +89,8 @@ fun LiveTunerScreen(
         ) {
             Text("声乐小助手", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Color.White)
             Text(
-                "不保存录音",
-                fontSize = 11.sp,
+                "退出即删 · 不留存录音",
+                fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = KTVColors.NeonGreen,
                 modifier = Modifier
@@ -103,9 +108,17 @@ fun LiveTunerScreen(
             ) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
-                        if (isRunning) "● 实时监听中 · 10ms 低延迟" else "点击下方按钮开始识音",
+                        when {
+                            isRunning -> "● 实时监听中 · 10ms 低延迟"
+                            isPlayingLive -> "▶ 正在回放本次录音 · 曲线同步追踪"
+                            else -> "点击下方按钮开始识音"
+                        },
                         fontSize = 12.sp,
-                        color = if (isRunning) KTVColors.NeonGreen else KTVColors.TextSecondary
+                        color = when {
+                            isRunning -> KTVColors.NeonGreen
+                            isPlayingLive -> KTVColors.NeonAmber
+                            else -> KTVColors.TextSecondary
+                        }
                     )
                     if (frame.isVoiced) {
                         Text(
@@ -116,12 +129,12 @@ fun LiveTunerScreen(
                         )
                     }
                 }
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 val noteName = if (frame.isVoiced) PitchMath.midiToNoteName(frame.midi) else "--"
                 val cents = if (frame.isVoiced) PitchMath.centsFromNearestSemitone(frame.midi) else 0.0
                 Text(
                     noteName,
-                    fontSize = 66.sp,
+                    fontSize = 62.sp,
                     fontWeight = FontWeight.Black,
                     color = if (frame.isVoiced) KTVColors.NeonCyan else Color.White.copy(alpha = 0.25f)
                 )
@@ -183,7 +196,7 @@ fun LiveTunerScreen(
             }
         }
 
-        // 2. X/Y 轴可左右拖动音高时间轴 (C1~C6)
+        // 2. 全音名 C D E F G A B 双向自由拖动音高时间轴 + 回放播放头联动
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -191,15 +204,15 @@ fun LiveTunerScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text("音高时间轴 (C1–C6)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                    Text("仅内存分析 · 不保存录音 · 可左右拖动查看本次任意音高", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                    Text("音高时间轴 (C–D–E–F–G–A–B)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("上下拖动看全音域 · 左右拖动看时间 · 支持本次临时回放", fontSize = 11.sp, color = KTVColors.TextSecondary)
                 }
                 if (!isRunning && history.isNotEmpty()) {
                     Text(
                         "清空",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        color = KTVColors.NeonCyan,
+                        color = KTVColors.NeonRed,
                         modifier = Modifier.clickable {
                             audio.clearHistory()
                             minMidi = null
@@ -212,9 +225,10 @@ fun LiveTunerScreen(
             InteractivePitchTimeline(
                 frames = history,
                 isLive = isRunning,
+                playbackTime = livePlayTime,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(235.dp)
+                    .height(250.dp)
             )
         }
 
@@ -244,36 +258,59 @@ fun LiveTunerScreen(
             Text(it, fontSize = 12.sp, color = KTVColors.NeonRed)
         }
 
-        // 4. 启动 / 停止按钮
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(
-                    if (isRunning && !isPlayingSong) {
-                        androidx.compose.ui.graphics.SolidColor(KTVColors.NeonRed)
-                    } else {
-                        KTVColors.AccentBrush
-                    }
-                )
-                .clickable {
-                    if (isRunning && !isPlayingSong) {
-                        audio.stop()
-                    } else {
-                        minMidi = null
-                        maxMidi = null
-                        onRequestMicAndStart()
-                    }
+        // 4. 底部操作按钮：当次临时回放 + 启动/停止收音
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (!isRunning && hasLiveRec) {
+                val playColor = if (isPlayingLive) KTVColors.NeonAmber else KTVColors.NeonCyan
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(playColor.copy(alpha = 0.22f))
+                        .border(1.2.dp, playColor, RoundedCornerShape(16.dp))
+                        .clickable { audio.toggleLiveRecordingPlayback() }
+                        .padding(vertical = 15.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (isPlayingLive) "■ 停止回放" else "▶ 回放本次",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = playColor
+                    )
                 }
-                .padding(vertical = 15.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                if (isRunning && !isPlayingSong) "■ 停止收音" else "🎤 开始实时识音",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
-            )
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1.2f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(
+                        if (isRunning && !isPlayingSong) {
+                            androidx.compose.ui.graphics.SolidColor(KTVColors.NeonRed)
+                        } else {
+                            KTVColors.AccentBrush
+                        }
+                    )
+                    .clickable {
+                        if (isRunning && !isPlayingSong) {
+                            audio.stop()
+                        } else {
+                            minMidi = null
+                            maxMidi = null
+                            onRequestMicAndStart()
+                        }
+                    }
+                    .padding(vertical = 15.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (isRunning && !isPlayingSong) "■ 停止收音" else "🎤 开始实时识音",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            }
         }
     }
 }

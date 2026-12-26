@@ -87,7 +87,7 @@ fun SongLibraryScreen(
                     .clip(CircleShape)
                     .background(KTVColors.AccentBrush)
                     .clickable(enabled = !isImporting) {
-                        audioPicker.launch(arrayOf("audio/*"))
+                        audioPicker.launch(arrayOf("audio/*", "audio/flac", "audio/x-flac", "application/octet-stream"))
                     }
                     .padding(horizontal = 14.dp, vertical = 7.dp)
             )
@@ -134,7 +134,7 @@ fun SongLibraryScreen(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(KTVColors.AccentBrush)
-                            .clickable { audioPicker.launch(arrayOf("audio/*")) }
+                            .clickable { audioPicker.launch(arrayOf("audio/*", "audio/flac", "audio/x-flac", "application/octet-stream")) }
                             .padding(horizontal = 24.dp, vertical = 12.dp)
                     )
                 }
@@ -185,10 +185,10 @@ fun SongLibraryScreen(
                             ) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     SmallTag(
-                                        if (song.hasLyrics) "已有同步歌词" else "无歌词",
+                                        if (song.hasLyrics) "✓ 同步歌词就绪" else "无内嵌歌词",
                                         if (song.hasLyrics) KTVColors.NeonCyan else KTVColors.TextSecondary
                                     )
-                                    SmallTag("离线伴奏就绪", KTVColors.NeonGreen)
+                                    SmallTag("强力纯伴奏 v2", KTVColors.NeonGreen)
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     Text(
