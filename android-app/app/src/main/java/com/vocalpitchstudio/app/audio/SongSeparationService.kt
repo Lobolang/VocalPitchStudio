@@ -915,7 +915,7 @@ object SongSeparationService {
     ): List<VocalPhrase> {
         val windows = LRCParser.vocalActiveWindows(lrc, duration)
         if (windows.isEmpty() || lrc == null) return phrases
-        val firstWindowStart = windows.firstOrNull()?.start ?: 0.0
+        val firstWindowStart = windows.firstOrNull()?.first ?: 0.0
         val kept = ArrayList<VocalPhrase>()
         for (ph in phrases) {
             val validNotes = ph.notes.filter { nb ->
