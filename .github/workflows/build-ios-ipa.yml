@@ -1,0 +1,74 @@
+name: Build iOS IPA (Unsigned for Sideloadly / AltStore)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: Build & Test iOS App on macOS
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Run iOS Unit Tests on Simulator
+        working-directory: ios-app
+        run: |
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; sims=[x['udid'] for k,v in sorted(d.items(), reverse=True) if 'iOS' in k for x in v if x.get('isAvailable') and 'iPhone' in x.get('name','')]; print(sims[0] if sims else '')")
+          echo "Using Simulator UDID: $SIM_ID"
+          if [ -n "$SIM_ID" ]; then
+            xcodebuild test \
+              -project VocalPitchStudio.xcodeproj \
+              -scheme VocalPitchStudio \
+              -destination "id=$SIM_ID" \
+              CODE_SIGNING_ALLOWED=NO
+          else
+            echo "No iPhone simulator found, skipping unit test step"
+          fi
+
+      - name: Build Unsigned Release App for iPhone (arm64)
+        working-directory: ios-app
+        run: |
+          xcodebuild build \
+            -project VocalPitchStudio.xcodeproj \
+            -scheme VocalPitchStudio \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package VocalPitchStudio-unsigned.ipa
+        working-directory: ios-app
+        run: |
+          rm -rf dist VocalPitchStudio-unsigned.ipa
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/VocalPitchStudio.app dist/Payload/
+          cd dist
+          zip -r -y ../VocalPitchStudio-unsigned.ipa Payload
+          ls -lh ../VocalPitchStudio-unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VocalPitchStudio-iOS-IPA
+          path: ios-app/VocalPitchStudio-unsigned.ipa
+          retention-days: 30

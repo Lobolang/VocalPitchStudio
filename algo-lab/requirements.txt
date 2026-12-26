@@ -1,0 +1,17 @@
+# Core DSP, Pitch Tracking, and Multi-Dimensional Scoring
+numpy>=1.26.0
+scipy>=1.11.0
+soundfile>=0.12.1
+
+# Optional: High-Quality Song Loading & AI Vocal Separation
+# Uncomment or install via `pip install -r requirements.txt`
+librosa>=0.10.1
+demucs>=4.0.1
+torch>=2.1.0
+torchaudio>=2.1.0
+
+# Optional: CoreML Model Export (.mlpackage FP16 for iOS)
+# Note: coremltools works best on macOS or Python 3.10-3.11
+# coremltools>=7.2
+# onnx>=1.15.0
+# onnxruntime>=1.17.0

@@ -1,0 +1,212 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// 曲库与歌曲导入页：
+/// - 支持从「文件 / iCloud / 隔空投送」导入任意 mp3 / m4a / wav / flac 歌曲，离线去伴奏并提取参考音高轨
+/// - 支持为每首歌一键导入绑定 `.lrc` 歌词文件
+/// - 点击已解析歌曲直接进入 KTV 跟唱工作台
+struct SongLibraryView: View {
+    @Environment(SongLibraryStore.self) private var library
+    @State private var showAudioImporter = false
+    @State private var lrcTargetSong: SongPackage?
+    @State private var activeSingSong: SongPackage?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                KTVTheme.backgroundGradient.ignoresSafeArea()
+
+                VStack(spacing: 14) {
+                    if library.isImporting {
+                        GlassCard {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    ProgressView()
+                                        .tint(KTVTheme.neonCyan)
+                                    Text(library.importProgress.stage)
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Text("\(Int(library.importProgress.fraction * 100))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(KTVTheme.neonCyan)
+                                }
+                                ProgressView(value: library.importProgress.fraction)
+                                    .tint(KTVTheme.neonPink)
+                                Text("离线去伴奏与音高提取均在 iPhone 本地完成，无需联网，解析一次即可永久秒开。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+
+                    if let err = library.errorMessage {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(KTVTheme.neonRed)
+                            .padding(.horizontal)
+                    }
+
+                    if library.songs.isEmpty && !library.isImporting {
+                        Spacer()
+                        VStack(spacing: 16) {
+                            Image(systemName: "waveform.badge.plus")
+                                .font(.system(size: 56))
+                                .foregroundStyle(KTVTheme.accentGradient)
+                            Text("导入一首你喜欢的歌曲")
+                                .font(.title3.bold())
+                            Text("支持 MP3 / M4A / WAV / FLAC\n自动在手机本地过滤背景音乐、提取原唱音高线，并支持导入 .lrc 歌词同步跟唱。")
+                                .font(.footnote)
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 32)
+                            Button {
+                                showAudioImporter = true
+                            } label: {
+                                Label("从「文件」导入歌曲", systemImage: "square.and.arrow.down")
+                                    .fontWeight(.bold)
+                                    .padding(.horizontal, 24)
+                                    .padding(.vertical, 14)
+                                    .background(KTVTheme.accentGradient)
+                                    .foregroundStyle(.white)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        Spacer()
+                    } else {
+                        List {
+                            ForEach(library.songs) { song in
+                                songRow(song)
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                    .swipeActions(edge: .trailing) {
+                                        Button(role: .destructive) {
+                                            library.deleteSong(song)
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+                                    }
+                            }
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                    }
+                }
+            }
+            .navigationTitle("离线曲库")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showAudioImporter = true
+                    } label: {
+                        Label("导入歌曲", systemImage: "plus.circle.fill")
+                            .foregroundStyle(KTVTheme.neonCyan)
+                    }
+                    .disabled(library.isImporting)
+                }
+            }
+            .fileImporter(
+                isPresented: $showAudioImporter,
+                allowedContentTypes: [.audio, .mp3, .wav, .mpeg4Audio, .aiff],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    Task { await library.importSong(from: url) }
+                }
+            }
+            .fileImporter(
+                isPresented: Binding(
+                    get: { lrcTargetSong != nil },
+                    set: { if !$0 { lrcTargetSong = nil } }
+                ),
+                allowedContentTypes: [.plainText, UTType(filenameExtension: "lrc") ?? .text],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first, let song = lrcTargetSong {
+                    library.attachLRC(from: url, to: song)
+                }
+                lrcTargetSong = nil
+            }
+            .fullScreenCover(item: $activeSingSong) { song in
+                SingStudioView(song: song)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func songRow(_ song: SongPackage) -> some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(song.title)
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        HStack(spacing: 8) {
+                            Text(formatDuration(song.duration))
+                            Text("·")
+                            Text(song.estimatedKey)
+                            Text("·")
+                            Text("\(Int(song.estimatedBpm)) BPM")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+
+                    Button {
+                        activeSingSong = song
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mic.fill")
+                            Text("去唱")
+                                .fontWeight(.bold)
+                        }
+                        .font(.subheadline)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(KTVTheme.accentGradient)
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    badge(
+                        text: song.separationMode == "coreml_mdx" ? "CoreML AI 分离" : "DSP 预览分离",
+                        color: song.separationMode == "coreml_mdx" ? KTVTheme.neonGreen : KTVTheme.neonAmber
+                    )
+                    badge(
+                        text: song.hasLyrics ? "已绑 LRC 歌词" : "未导入 LRC",
+                        color: song.hasLyrics ? KTVTheme.neonCyan : .gray
+                    )
+                    Spacer()
+                    Button {
+                        lrcTargetSong = song
+                    } label: {
+                        Label(song.hasLyrics ? "更换 LRC" : "导入 LRC", systemImage: "text.quote")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(KTVTheme.neonCyan)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func badge(text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.18))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
+    }
+
+    private func formatDuration(_ sec: Double) -> String {
+        let total = max(0, Int(sec))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
