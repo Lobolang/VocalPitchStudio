@@ -60,6 +60,22 @@ public struct DimensionScores: Codable, Sendable, Hashable {
             ("技巧", techniques),
         ]
     }
+
+    /// 魅K 1000分制六维实得分与满分明细（300 + 200 + 150 + 150 + 100 + 100 = 1000）
+    public var meiKBreakdown: [(label: String, points: Int, maxPoints: Int, score100: Double)] {
+        [
+            ("音准", Int((pitch * 3.0).rounded()), 300, pitch),
+            ("节奏", Int((rhythm * 2.0).rounded()), 200, rhythm),
+            ("感情", Int((expression * 1.5).rounded()), 150, expression),
+            ("气息", Int((breathStability * 1.5).rounded()), 150, breathStability),
+            ("吐字", Int(articulation.rounded()), 100, articulation),
+            ("技巧", Int(techniques.rounded()), 100, techniques),
+        ]
+    }
+
+    public var totalPoints1000Raw: Int {
+        meiKBreakdown.reduce(0) { $0 + $1.points }
+    }
 }
 
 /// 声乐技巧检出事件（颤音、滑音、音域最高音）
@@ -350,5 +366,10 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
         self.userFrames = userFrames
         self.userRecordingFilename = userRecordingFilename
         self.diagnostics = diagnostics
+    }
+
+    /// 魅K 1000分制总分（0–1000，与六维加权实得分完全对齐）
+    public var totalScore1000: Int {
+        Int((totalScore * 10.0).rounded())
     }
 }

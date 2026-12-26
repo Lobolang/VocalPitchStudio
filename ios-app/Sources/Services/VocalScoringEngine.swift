@@ -319,19 +319,12 @@ public enum VocalScoringEngine {
             completeness: completenessScore
         )
 
-        // 魅K同款六维加权：音准30% + 节奏20% + 气息15% + 感情15% + 吐字10% + 技巧10%（完整度用于顶部显示及防漏唱封顶）
-        var weightedTotal =
-            0.30 * dims.pitch +
-            0.20 * dims.rhythm +
-            0.15 * dims.breathStability +
-            0.15 * dims.expression +
-            0.10 * dims.articulation +
-            0.10 * dims.techniques
-
+        // 魅K同款 1000 分制总分：严格等于六维实得分相加（音准/300 + 节奏/200 + 感情/150 + 气息/150 + 吐字/100 + 技巧/100）
+        var totalPts1000 = Double(dims.totalPoints1000Raw)
         if completenessRatio < 0.30 {
-            weightedTotal = min(weightedTotal, completenessRatio * 180.0)
+            totalPts1000 = min(totalPts1000, completenessRatio * 1800.0)
         }
-        let totalScore = round1(max(0.0, min(100.0, weightedTotal)))
+        let totalScore = round1(max(0.0, min(1000.0, totalPts1000)) / 10.0)
         let grade = scoreToGrade(totalScore)
 
         // 5. 声音画像标签与逐曲实测数据驱动诊断

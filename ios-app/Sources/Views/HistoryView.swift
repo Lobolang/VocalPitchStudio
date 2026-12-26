@@ -84,13 +84,7 @@ struct HistoryView: View {
                         .font(.headline)
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    Text(String(
-                        format: "总分 %.1f · 音准 %.0f · 节奏 %.0f · 气息 %.0f",
-                        report.totalScore,
-                        report.dimensions.pitch,
-                        report.dimensions.rhythm,
-                        report.dimensions.breathStability
-                    ))
+                    Text("总分 \(report.totalScore1000) / 1000 · 音准 \(Int(report.dimensions.pitch)) · 节奏 \(Int(report.dimensions.rhythm)) · 吐字 \(Int(report.dimensions.articulation))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     Text(report.recordedAt.formatted(date: .abbreviated, time: .shortened))

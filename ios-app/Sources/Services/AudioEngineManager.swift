@@ -80,6 +80,7 @@ public final class AudioEngineManager {
     private var pitchTracker = RealtimePitchTracker(frameSize: 2048)
     private var lastFrameTimestamp: Double = -1.0
     private var ringBuffer: [Float] = []
+    private var ringHead: Int = 0
     private let hopSize: Int = 512
     private var totalCapturedSamples: Int64 = 0
     private var recordedFrames: [PitchFrame] = []
@@ -114,6 +115,30 @@ public final class AudioEngineManager {
         accompanimentPlayer.volume = isAccompanimentEnabled ? accompanimentVolume : 0.0
         vocalGuidePlayer.volume = isGuideVocalEnabled ? guideVocalVolume : 0.0
         playbackMixer.outputVolume = 1.0
+        refreshDynamicMicGate()
+    }
+
+    /// 按当前外放输出音量动态调整收音底噪门限（绝不启用会抹掉长音/准音的通话降噪！）
+    private func refreshDynamicMicGate() {
+        guard isPlayingSong else { return }
+        let outVol: Float = max(
+            isAccompanimentEnabled ? accompanimentVolume : 0.0,
+            isGuideVocalEnabled ? guideVocalVolume : 0.0
+        )
+        let micGate: Double
+        if routingMode == .headphoneMeasurement {
+            micGate = -55.0
+        } else {
+            // 外放音量越低（如 25%）门限越灵敏（-52 dB），外放满格时温和抬至 -44 dB 兼顾防串音与灵敏度
+            micGate = -54.0 + Double(outVol) * 10.0
+        }
+        pitchTracker = RealtimePitchTracker(
+            frameSize: 2048,
+            minFrequency: 60.0,
+            maxFrequency: 1350.0,
+            clarityThreshold: routingMode == .headphoneMeasurement ? 0.44 : 0.46,
+            rmsDbThreshold: micGate
+        )
     }
 
     private func updateTimePitchNodes() {
@@ -135,24 +160,29 @@ public final class AudioEngineManager {
         routingMode = hasHeadphones ? .headphoneMeasurement : .speakerAEC
     }
 
-    /// 配置 iOS AVAudioSession：始终带 .defaultToSpeaker，外放自动启用 VoiceProcessing 硬件回声消除防串音
+    /// 配置 iOS AVAudioSession（v1.9 彻底关闭会误删持续歌唱长音/准音的通话级 VoiceProcessing，保证全频段 90fps 顺滑收音！）
     private func configureAudioSession(forPlayback: Bool) throws {
         let session = AVAudioSession.sharedInstance()
-        let wantAEC = (routingMode == .speakerAEC && forPlayback)
-        let mode: AVAudioSession.Mode = wantAEC ? .voiceChat : .default
         let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
 
-        try session.setCategory(.playAndRecord, mode: mode, options: options)
+        // 绝不使用 .voiceChat + setVoiceProcessingEnabled(true)：苹果通话降噪会把唱稳的长音/准音当成稳态噪音直接静音！
+        try session.setCategory(.playAndRecord, mode: .default, options: options)
         try session.setPreferredIOBufferDuration(0.0058)
         try session.setPreferredSampleRate(48_000)
         try session.setActive(true)
 
-        if engine.inputNode.isVoiceProcessingEnabled != wantAEC {
-            try? engine.inputNode.setVoiceProcessingEnabled(wantAEC)
+        if engine.inputNode.isVoiceProcessingEnabled {
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
         }
-        // v1.7 抗重叠吞音灵敏收音参数：搭配 65Hz 高通 + 强续音滞回 (-6.5dB)，外放叠唱原唱时曲线绝不消失
-        let micGate = wantAEC ? -48.5 : -54.0
-        let clarity = wantAEC ? 0.52 : 0.50
+
+        let outVol: Float = forPlayback
+            ? max(isAccompanimentEnabled ? accompanimentVolume : 0.0, isGuideVocalEnabled ? guideVocalVolume : 0.0)
+            : 0.0
+        let micGate: Double = (!forPlayback || routingMode == .headphoneMeasurement)
+            ? -55.0
+            : (-54.0 + Double(outVol) * 10.0)
+        let clarity: Double = (!forPlayback || routingMode == .headphoneMeasurement) ? 0.44 : 0.46
+
         pitchTracker = RealtimePitchTracker(
             frameSize: 2048,
             minFrequency: 60.0,
@@ -184,6 +214,7 @@ public final class AudioEngineManager {
             pitchTracker.resetState()
             lastFrameTimestamp = -1.0
             ringBuffer.removeAll(keepingCapacity: true)
+            ringHead = 0
             livePitchHistory.removeAll(keepingCapacity: true)
             recordedFrames.removeAll(keepingCapacity: true)
             totalCapturedSamples = 0
@@ -327,6 +358,7 @@ public final class AudioEngineManager {
             pitchTracker.resetState()
             lastFrameTimestamp = -1.0
             ringBuffer.removeAll(keepingCapacity: true)
+            ringHead = 0
             livePitchHistory.removeAll(keepingCapacity: true)
             recordedFrames.removeAll(keepingCapacity: true)
             totalCapturedSamples = 0
@@ -454,6 +486,7 @@ public final class AudioEngineManager {
 
         pitchTracker.resetState()
         ringBuffer.removeAll(keepingCapacity: true)
+        ringHead = 0
         lastFrameTimestamp = clamped - 0.01
 
         if clamped < prevTime {
@@ -540,7 +573,8 @@ public final class AudioEngineManager {
             + AVAudioSession.sharedInstance().outputLatency
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+        // 使用 512 样本 (~10.6ms) 超小缓冲回调，彻底告别 100ms 批量跳动，让实时曲线 60/90fps 丝滑流动！
+        inputNode.installTap(onBus: 0, bufferSize: 512, format: nil) { [weak self] buffer, _ in
             if pauseState.get() { return }
             if let file = writerFile {
                 try? file.write(from: buffer)
@@ -562,16 +596,20 @@ public final class AudioEngineManager {
     private func consumeAudioChunk(_ chunk: [Float], sampleRate: Double, ioLatency: Double) {
         ringBuffer.append(contentsOf: chunk)
         let frameSize = pitchTracker.frameSize
-        guard ringBuffer.count >= frameSize else { return }
+        let available = ringBuffer.count - ringHead
+        guard available >= frameSize else { return }
 
-        // 计算本次回调需要切出的帧数，严格赋予单调递增子帧时间戳（彻底消除多帧叠在同一 X 坐标的彩色竖点！）
-        let numFrames = (ringBuffer.count - frameSize) / hopSize + 1
+        // 计算本次回调需要切出的帧数，批量处理后一次性更新 @Observable，避免单次回调触发多次 SwiftUI 重绘造成卡顿！
+        let numFrames = (available - frameSize) / hopSize + 1
         let hopDuration = Double(hopSize) / sampleRate
         let anchorTime = isPlayingSong ? max(0.0, currentTime - ioLatency) : 0.0
 
+        var batch: [PitchFrame] = []
+        batch.reserveCapacity(numFrames)
+
         for idx in 0..<numFrames {
-            let window = Array(ringBuffer.prefix(frameSize))
-            ringBuffer.removeFirst(hopSize)
+            let window = Array(ringBuffer[ringHead..<(ringHead + frameSize)])
+            ringHead += hopSize
             totalCapturedSamples += Int64(hopSize)
 
             let rawTime: Double
@@ -588,11 +626,22 @@ public final class AudioEngineManager {
                 sampleRate: sampleRate,
                 timestamp: rawTime
             )
+            batch.append(frame)
+        }
 
-            currentPitchFrame = frame
-            recordedFrames.append(frame)
-            livePitchHistory.append(frame)
-            onPitchFrameCallback?(frame)
+        // 定期压缩头部已消费样本，避免 O(N) 每帧搬移
+        if ringHead > 16_384 {
+            ringBuffer.removeFirst(ringHead)
+            ringHead = 0
+        }
+
+        if let last = batch.last {
+            currentPitchFrame = last
+        }
+        recordedFrames.append(contentsOf: batch)
+        livePitchHistory.append(contentsOf: batch)
+        if let cb = onPitchFrameCallback {
+            for fr in batch { cb(fr) }
         }
     }
 

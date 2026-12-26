@@ -121,7 +121,7 @@ fun HistoryScreen(
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text(rep.title, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    "总分 ${rep.totalScore} · 音准 ${rep.dimensions.pitch.toInt()} · 节奏 ${rep.dimensions.rhythm.toInt()} · 气息 ${rep.dimensions.breathStability.toInt()}",
+                                    "总分 ${rep.totalScore1000} / 1000 · 音准 ${rep.dimensions.pitch.toInt()} · 节奏 ${rep.dimensions.rhythm.toInt()} · 吐字 ${rep.dimensions.effectiveArticulation.toInt()}",
                                     fontSize = 11.5.sp,
                                     color = KTVColors.TextSecondary
                                 )

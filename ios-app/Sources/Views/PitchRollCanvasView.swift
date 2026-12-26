@@ -62,13 +62,27 @@ struct PitchRollCanvasView: View {
         scrubPreviewTime ?? currentTime
     }
 
-    /// 计算当前应该自动聚焦的目标中心音高（优先紧跟用户实时所唱 Key，其次跟随当前乐句原唱音域）
+    /// 计算当前应该自动聚焦的目标中心音高（O(1) 尾部探测，零全量遍历卡顿）
     private func computeTargetCenterMidi(at time: Double) -> Double {
         let startTime = time - pastWindow
         let endTime = time + futureWindow
         let visibleNotes = notes.filter { $0.endTime >= startTime && $0.startTime <= endTime }
 
-        if let lastVoiced = userFrames.last(where: { $0.isVoiced && $0.midi > 0 && abs(time - $0.time) < 0.6 }) {
+        var lastVoiced: PitchFrame?
+        var idx = userFrames.count - 1
+        var checked = 0
+        while idx >= 0 && checked < 80 {
+            let fr = userFrames[idx]
+            if fr.time < time - 0.65 { break }
+            if fr.isVoiced && fr.midi > 0 && abs(time - fr.time) < 0.6 {
+                lastVoiced = fr
+                break
+            }
+            idx -= 1
+            checked += 1
+        }
+
+        if let lastVoiced {
             var m = lastVoiced.midi
             if allowOctaveShift, let tn = visibleNotes.first(where: { time >= $0.startTime - 0.3 && time <= $0.endTime + 0.3 }) {
                 let targetM = tn.midiPitch + keyTransposeSemitones
@@ -245,13 +259,13 @@ struct PitchRollCanvasView: View {
                         }
                     }
 
-                    // 7. 用户实时演唱音高：深暗色外描边 + 亮金黄粗实线 (#FACC15)，与原唱蓝条重合时依旧锐利醒目！
-                    let darkOutline = Color(red: 0.04, green: 0.05, blue: 0.12).opacity(0.92)
+                    // 7. 用户实时演唱音高：精致纤细亮金黄线 (2.0pt) + 锐利细暗边 (3.6pt)，既醒目压在蓝条上又不遮挡音名！
+                    let darkOutline = Color(red: 0.04, green: 0.05, blue: 0.12).opacity(0.88)
                     for seg in segments {
                         if seg.count == 1 {
                             let pt = CGPoint(x: xForTime(seg[0].time), y: yForMidi(seg[0].midi))
-                            context.fill(Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9)), with: .color(darkOutline))
-                            context.fill(Path(ellipseIn: CGRect(x: pt.x - 2.8, y: pt.y - 2.8, width: 5.6, height: 5.6)), with: .color(goldenYellow))
+                            context.fill(Path(ellipseIn: CGRect(x: pt.x - 3.2, y: pt.y - 3.2, width: 6.4, height: 6.4)), with: .color(darkOutline))
+                            context.fill(Path(ellipseIn: CGRect(x: pt.x - 2.0, y: pt.y - 2.0, width: 4.0, height: 4.0)), with: .color(goldenYellow))
                             continue
                         }
                         guard seg.count >= 2 else { continue }
@@ -266,9 +280,8 @@ struct PitchRollCanvasView: View {
                         if let last = seg.last {
                             path.addLine(to: CGPoint(x: xForTime(last.time), y: yForMidi(last.midi)))
                         }
-                        context.stroke(path, with: .color(goldenYellow.opacity(0.24)), style: StrokeStyle(lineWidth: 9.5, lineCap: .round, lineJoin: .round))
-                        context.stroke(path, with: .color(darkOutline), style: StrokeStyle(lineWidth: 6.4, lineCap: .round, lineJoin: .round))
-                        context.stroke(path, with: .color(goldenYellow), style: StrokeStyle(lineWidth: 3.4, lineCap: .round, lineJoin: .round))
+                        context.stroke(path, with: .color(darkOutline), style: StrokeStyle(lineWidth: 3.6, lineCap: .round, lineJoin: .round))
+                        context.stroke(path, with: .color(goldenYellow), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
                     }
 
                     // 8. 播放头竖线 + 顶部可拖动圆点手柄
@@ -419,12 +432,29 @@ struct PitchRollCanvasView: View {
         startTime: Double,
         endTime: Double
     ) -> [[(time: Double, midi: Double)]] {
-        let visibleUser = userFrames.filter { $0.time >= startTime - 0.15 && $0.time <= endTime }
+        guard !userFrames.isEmpty else { return [] }
+        // O(log N) 二分切片，彻底消除长歌 60fps 全量遍历导致的绘线卡顿！
+        let loTime = startTime - 0.18
+        var lo = 0, hi = userFrames.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if userFrames[mid].time < loTime { lo = mid + 1 } else { hi = mid }
+        }
+        let sIdx = lo
+        lo = sIdx; hi = userFrames.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if userFrames[mid].time <= endTime { lo = mid + 1 } else { hi = mid }
+        }
+        let eIdx = lo
+        guard sIdx < eIdx else { return [] }
+
         var rawSegs: [[(time: Double, midi: Double)]] = []
         var cur: [(time: Double, midi: Double)] = []
 
-        for fr in visibleUser {
-            // v1.7 抗重叠微断点桥接：不再因单帧 AEC 跌落立即切断或丢弃短音段，仅在间隔 > 160ms 或大跳音时分段
+        for idx in sIdx..<eIdx {
+            let fr = userFrames[idx]
+            // v1.9 抗微断点桥接：仅在间隔 > 180ms 或大跳音时分段，保证连贯不断裂
             guard fr.isVoiced && fr.midi > 0 else {
                 continue
             }
@@ -438,7 +468,7 @@ struct PitchRollCanvasView: View {
                 else if dUp < d0 && dUp < dDown { displayMidi = fr.midi + 12 }
             }
             if let last = cur.last {
-                if (fr.time - last.time) > 0.16 || abs(displayMidi - last.midi) > 3.8 {
+                if (fr.time - last.time) > 0.18 || abs(displayMidi - last.midi) > 3.8 {
                     if !cur.isEmpty { rawSegs.append(cur) }
                     cur.removeAll(keepingCapacity: true)
                 }

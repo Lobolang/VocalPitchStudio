@@ -92,7 +92,19 @@ fun PitchRollCanvas(
         val startTime = currentTime - pastWindow
         val endTime = currentTime + futureWindow
         val visibleNotes = notes.filter { it.endTime >= startTime && it.startTime <= endTime }
-        val lastVoiced = userFrames.lastOrNull { it.isVoiced && it.midi > 0 && abs(currentTime - it.time) < 0.6 }
+        var lastVoiced: PitchFrame? = null
+        var idx = userFrames.lastIndex
+        var checked = 0
+        while (idx >= 0 && checked < 80) {
+            val fr = userFrames[idx]
+            if (fr.time < currentTime - 0.65) break
+            if (fr.isVoiced && fr.midi > 0 && abs(currentTime - fr.time) < 0.6) {
+                lastVoiced = fr
+                break
+            }
+            idx--
+            checked++
+        }
         val target = when {
             lastVoiced != null -> {
                 var m = lastVoiced.midi
@@ -373,13 +385,13 @@ fun PitchRollCanvas(
                     }
                 }
 
-                // 6. 深暗色外描边 + 单条丝滑亮金黄演唱曲线 (#FACC15)，与原唱蓝条重合依旧锐利醒目！
-                val darkOutline = Color(0xEB0A0D1F)
+                // 6. 精致纤细亮金黄演唱曲线 (2.0dp) + 锐利细暗边 (3.6dp)，不遮挡音名且高对比！
+                val darkOutline = Color(0xE00A0D1F)
                 for (seg in segments) {
                     if (seg.size == 1) {
                         val pt = Offset(xForTime(seg[0].first), yForMidi(seg[0].second))
-                        drawCircle(darkOutline, 4.5f * density, pt)
-                        drawCircle(GOLDEN_YELLOW, 2.8f * density, pt)
+                        drawCircle(darkOutline, 3.2f * density, pt)
+                        drawCircle(GOLDEN_YELLOW, 2.0f * density, pt)
                         continue
                     }
                     if (seg.size < 2) continue
@@ -394,9 +406,8 @@ fun PitchRollCanvas(
                     }
                     val lastPt = seg.last()
                     path.lineTo(xForTime(lastPt.first), yForMidi(lastPt.second))
-                    drawPath(path, GOLDEN_YELLOW.copy(alpha = 0.24f), style = Stroke(width = 9.5f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                    drawPath(path, darkOutline, style = Stroke(width = 6.4f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                    drawPath(path, GOLDEN_YELLOW, style = Stroke(width = 3.4f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(path, darkOutline, style = Stroke(width = 3.6f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(path, GOLDEN_YELLOW, style = Stroke(width = 2.0f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
                 }
 
                 // 7. 播放头竖线 + 顶部可拖动圆点手柄
@@ -514,11 +525,28 @@ private fun buildSmoothRollSegments(
     keyTransposeSemitones: Double,
     allowOctaveShift: Boolean
 ): List<List<Pair<Double, Double>>> {
+    if (userFrames.isEmpty()) return emptyList()
+    // O(log N) 二分切片，60fps 丝滑不卡顿
+    var lo = 0
+    var hi = userFrames.size
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (userFrames[mid].time < startTime) lo = mid + 1 else hi = mid
+    }
+    val sIdx = lo
+    lo = sIdx
+    hi = userFrames.size
+    while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (userFrames[mid].time <= endTime) lo = mid + 1 else hi = mid
+    }
+    val eIdx = lo
+    if (sIdx >= eIdx) return emptyList()
+
     val rawSegs = ArrayList<List<Pair<Double, Double>>>()
     var cur = ArrayList<Pair<Double, Double>>()
-    for (fr in userFrames) {
-        if (fr.time < startTime || fr.time > endTime) continue
-        // v1.7 抗重叠微断点桥接：仅在间隔 > 160ms 或大跳音时分段，绝不因单帧 AEC 跌落消失
+    for (idx in sIdx until eIdx) {
+        val fr = userFrames[idx]
         if (!fr.isVoiced || fr.midi <= 0.0) {
             continue
         }
@@ -535,7 +563,7 @@ private fun buildSmoothRollSegments(
             }
         }
         val last = cur.lastOrNull()
-        if (last != null && ((fr.time - last.first) > 0.16 || abs(displayMidi - last.second) > 3.8)) {
+        if (last != null && ((fr.time - last.first) > 0.18 || abs(displayMidi - last.second) > 3.8)) {
             if (cur.isNotEmpty()) rawSegs.add(cur)
             cur = ArrayList()
         }

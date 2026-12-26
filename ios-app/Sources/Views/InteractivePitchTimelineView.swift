@@ -607,9 +607,9 @@ struct InteractivePitchTimelineView: View {
                 in: &context,
                 segments: mySegs,
                 haloColor: Color(red: 0.05, green: 0.06, blue: 0.13).opacity(0.85),
-                haloWidth: 5.5,
+                haloWidth: 3.8,
                 strokeColor: mineGold,
-                lineWidth: 3.2,
+                lineWidth: 2.2,
                 dash: [],
                 xForTime: xForTime,
                 yForMidi: yForMidi

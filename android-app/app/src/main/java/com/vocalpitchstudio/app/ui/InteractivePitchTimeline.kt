@@ -524,9 +524,9 @@ fun InteractivePitchTimeline(
                     drawSmoothSegments(
                         segments = segs,
                         haloColor = DARK_HALO,
-                        haloWidth = 5.5f * density,
+                        haloWidth = 3.8f * density,
                         strokeColor = MINE_GOLD,
-                        strokeWidth = 3.2f * density,
+                        strokeWidth = 2.2f * density,
                         dashed = false,
                         xForTime = ::xForTime,
                         yForMidi = ::yForMidi

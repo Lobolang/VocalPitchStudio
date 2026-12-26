@@ -138,7 +138,27 @@ data class DimensionScores(
         "吐字" to effectiveArticulation,
         "技巧" to techniques
     )
+
+    /** 魅K 1000分制六维实得分与满分明细（300 + 200 + 150 + 150 + 100 + 100 = 1000） */
+    fun meiKBreakdown(): List<MeiKDimItem> = listOf(
+        MeiKDimItem("音准", (pitch * 3.0).roundToInt(), 300, pitch),
+        MeiKDimItem("节奏", (rhythm * 2.0).roundToInt(), 200, rhythm),
+        MeiKDimItem("感情", (expression * 1.5).roundToInt(), 150, expression),
+        MeiKDimItem("气息", (breathStability * 1.5).roundToInt(), 150, breathStability),
+        MeiKDimItem("吐字", effectiveArticulation.roundToInt(), 100, effectiveArticulation),
+        MeiKDimItem("技巧", techniques.roundToInt(), 100, techniques)
+    )
+
+    val totalPoints1000Raw: Int
+        get() = meiKBreakdown().sumOf { it.points }
 }
+
+data class MeiKDimItem(
+    val label: String,
+    val points: Int,
+    val maxPoints: Int,
+    val score100: Double
+)
 
 data class TechniqueEvent(
     val kind: String,
@@ -220,7 +240,11 @@ data class VocalReport(
     val phrases: List<PhraseEvaluation>,
     val userFrames: List<PitchFrame> = emptyList(),
     val diagnostics: PerformanceDiagnostics? = null
-)
+) {
+    /** 魅K 1000分制总分（0–1000，与六维实得分相加完全一致） */
+    val totalScore1000: Int
+        get() = (totalScore * 10.0).roundToInt()
+}
 
 data class SeparationProgress(
     val stage: String,

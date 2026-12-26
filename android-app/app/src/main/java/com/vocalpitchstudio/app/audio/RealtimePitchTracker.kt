@@ -15,8 +15,8 @@ class RealtimePitchTracker(
     val frameSize: Int = 2048,
     private val minFrequency: Double = 60.0,
     private val maxFrequency: Double = 1350.0,
-    private val clarityThreshold: Double = 0.56,
-    private val rmsDbThreshold: Double = -52.0
+    private val clarityThreshold: Double = 0.45,
+    private val rmsDbThreshold: Double = -54.0
 ) {
     private val fftLength: Int = run {
         var n = 1
@@ -35,18 +35,18 @@ class RealtimePitchTracker(
     }
 
     fun processRealtimeFrame(samples: FloatArray, sampleRate: Double, timestamp: Double): PitchFrame {
-        val isContinuing = prevMidi != null && unvoicedGap <= 7
+        val isContinuing = prevMidi != null && unvoicedGap <= 10
         var frame = detectSingleFrame(
             samples = samples,
             sampleRate = sampleRate,
             timestamp = timestamp,
             hintMidi = if (isContinuing) prevMidi else null,
             clarityBonus = if (isContinuing) -0.11 else 0.0,
-            rmsBonusDb = if (isContinuing) -6.5 else 0.0
+            rmsBonusDb = if (isContinuing) -7.0 else 0.0
         )
         if (!frame.isVoiced || frame.midi <= 0.0) {
             unvoicedGap += 1
-            if (unvoicedGap > 10) {
+            if (unvoicedGap > 12) {
                 prevMidi = null
                 recentMidis.clear()
             }
@@ -54,7 +54,7 @@ class RealtimePitchTracker(
         }
 
         val prev = prevMidi
-        if (prev != null && unvoicedGap <= 6) {
+        if (prev != null && unvoicedGap <= 8) {
             val diff = frame.midi - prev
             if (abs(diff - 12.0) < 1.3 && frame.confidence < 0.94) {
                 val fixed = frame.midi - 12.0
@@ -177,16 +177,16 @@ class RealtimePitchTracker(
         }
         if (inPos && curIdx >= minTau) keyMaxima.add(curIdx to curVal)
 
-        val effectiveClarity = max(0.38, clarityThreshold + clarityBonus)
+        val effectiveClarity = max(0.32, clarityThreshold + clarityBonus)
         val maxPeakVal = keyMaxima.maxOfOrNull { it.second } ?: 0.0
         if (keyMaxima.isEmpty() || maxPeakVal < effectiveClarity) {
             return PitchFrame(timestamp, 0.0, 0.0, max(0.0, maxPeakVal), rmsDb, false)
         }
 
-        val cutoff = 0.82 * maxPeakVal
+        val cutoff = 0.80 * maxPeakVal
         val chosen = if (hintMidi != null) {
             keyMaxima.firstOrNull { peak ->
-                if (peak.second < 0.76 * maxPeakVal) return@firstOrNull false
+                if (peak.second < 0.72 * maxPeakVal) return@firstOrNull false
                 val f = sampleRate / peak.first.toDouble()
                 f in minFrequency..maxFrequency && abs(PitchMath.freqToMidi(f) - hintMidi) <= 3.0
             } ?: keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()

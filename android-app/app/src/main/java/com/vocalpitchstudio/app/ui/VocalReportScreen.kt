@@ -252,16 +252,16 @@ fun VocalReportScreen(
     if (showRulesDialog) {
         AlertDialog(
             onDismissRequest = { showRulesDialog = false },
-            title = { Text("魅K同款六维评分规则", fontWeight = FontWeight.Bold) },
+            title = { Text("魅K同款 1000 分制评分规则", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("• 音准 (30%)：自动延迟对齐 + 跨八度适配 + 自然颤音容差，剔除起音毛刺帧后按句长加权。", fontSize = 12.sp)
-                    Text("• 节奏 (20%)：逐句实测进唱毫秒偏移（±60ms 满分，区分抢拍与拖拍）。", fontSize = 12.sp)
-                    Text("• 感情 (15%)：60% 强弱起伏与原唱相关性 + 40% 整曲动态跨度 (dB)。", fontSize = 12.sp)
-                    Text("• 气息 (15%)：针对 ≥0.30s 长音测算中段稳音度与尾段掉高泄气幅度。", fontSize = 12.sp)
-                    Text("• 吐字 (10%)：40% 字头起音分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。", fontSize = 12.sp)
-                    Text("• 技巧 (10%)：基础分 + 自然颤音 + 滑音/转音 + 有效音域跨度加分。", fontSize = 12.sp)
-                    Text("注：完整度展示在报告顶部，开口率低于 30% 时按比例封顶总分防虚高。", fontSize = 11.sp, color = Color.Gray)
+                    Text("• 音准 (满分 300 分)：自动延迟对齐 + 跨八度适配 + 自然颤音容差，剔除起音毛刺帧后按句长加权。", fontSize = 12.sp)
+                    Text("• 节奏 (满分 200 分)：逐句实测进唱毫秒偏移（±60ms 满分，区分抢拍与拖拍）。", fontSize = 12.sp)
+                    Text("• 感情 (满分 150 分)：60% 强弱起伏与原唱相关性 + 40% 整曲动态跨度 (dB)。", fontSize = 12.sp)
+                    Text("• 气息 (满分 150 分)：针对 ≥0.30s 长音测算中段稳音度与尾段掉高泄气幅度。", fontSize = 12.sp)
+                    Text("• 吐字 (满分 100 分)：40% 字头起音分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。", fontSize = 12.sp)
+                    Text("• 技巧 (满分 100 分)：基础分 + 自然颤音 + 滑音/转音 + 有效音域跨度加分。", fontSize = 12.sp)
+                    Text("总分 = 六维实得分直加（SSS ≥950 / SS ≥900 / S ≥850 / A ≥750 / B ≥650）；开口率低于 30% 时按比例封顶防虚高。", fontSize = 11.sp, color = Color.Gray)
                 }
             },
             confirmButton = {
@@ -290,17 +290,29 @@ fun VocalReportScreen(
                 color = KTVColors.NeonCyan,
                 modifier = Modifier.clickable { onBack() }
             )
-            Text(
-                report.grade,
-                fontSize = 26.sp,
-                fontWeight = FontWeight.Black,
-                color = KTVColors.colorForGrade(report.grade)
-            )
             Column(modifier = Modifier.weight(1f)) {
-                Text(report.title, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        "${report.totalScore1000}",
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Black,
+                        color = KTVColors.NeonPink
+                    )
+                    Text("/1000", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.TextSecondary)
+                    Text(
+                        report.grade,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Black,
+                        color = KTVColors.colorForGrade(report.grade),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(KTVColors.colorForGrade(report.grade).copy(alpha = 0.2f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                }
                 Text(
-                    "总分 ${report.totalScore} · 完整度 ${report.dimensions.completeness.toInt()}% · 音准 ${report.dimensions.pitch.toInt()} · 吐字 ${report.dimensions.effectiveArticulation.toInt()}",
-                    fontSize = 10.sp,
+                    "${report.title} · 完整度 ${report.dimensions.completeness.toInt()}%",
+                    fontSize = 10.5.sp,
                     color = KTVColors.TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -577,9 +589,9 @@ fun VocalReportScreen(
                 }
             }
         } else {
-            // === Tab 1：魅K同款六维雷达 + 分音区实测热力 + 逐曲数据诊断 ===
+            // === Tab 1：魅K同款 1000分制总分 + 六维雷达 + 分音区实测热力 + 逐曲数据诊断 ===
             val diag = report.diagnostics
-            val weightsMap = mapOf("音准" to "30%", "节奏" to "20%", "感情" to "15%", "气息" to "15%", "吐字" to "10%", "技巧" to "10%")
+            val breakdown = report.dimensions.meiKBreakdown()
 
             Column(
                 modifier = Modifier
@@ -589,7 +601,25 @@ fun VocalReportScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("魅K 综合唱功总分", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.TextSecondary)
+                                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Text("${report.totalScore1000}", fontSize = 40.sp, fontWeight = FontWeight.Black, color = KTVColors.NeonPink)
+                                    Text("/ 1000 分", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.72f))
+                                }
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(report.grade, fontSize = 30.sp, fontWeight = FontWeight.Black, color = KTVColors.colorForGrade(report.grade))
+                                Text("六维实得分直加", fontSize = 10.sp, color = KTVColors.TextSecondary)
+                            }
+                        }
+
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             report.personaTags.take(4).forEach { tag ->
                                 Text(
@@ -612,18 +642,18 @@ fun VocalReportScreen(
                     }
                 }
 
-                // 六维雷达图 + 权重进度条
+                // 六维雷达图 + 1000分制分项实得分条
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("六维唱功能力雷达", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                            Text("ⓘ 查看规则", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan, modifier = Modifier.clickable { showRulesDialog = true })
+                            Text("六维唱功能力雷达（满分 1000 分）", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            Text("ⓘ 规则", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan, modifier = Modifier.clickable { showRulesDialog = true })
                         }
                         RadarChart(dimensions = report.dimensions, modifier = Modifier.fillMaxWidth().height(225.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                            report.dimensions.radarItems().forEach { (label, score) ->
+                            breakdown.forEach { item ->
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("$label ${weightsMap[label] ?: ""}", fontSize = 11.sp, color = Color.White.copy(alpha = 0.85f), modifier = Modifier.width(62.dp))
+                                    Text(item.label, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.9f), modifier = Modifier.width(34.dp))
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
@@ -633,13 +663,13 @@ fun VocalReportScreen(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .fillMaxWidth((score / 100.0).toFloat().coerceIn(0f, 1f))
+                                                .fillMaxWidth((item.score100 / 100.0).toFloat().coerceIn(0f, 1f))
                                                 .height(7.dp)
                                                 .clip(CircleShape)
                                                 .background(KTVColors.AccentBrush)
                                         )
                                     }
-                                    Text("${score.roundToInt()}", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.width(26.dp))
+                                    Text("${item.points}/${item.maxPoints}", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan, modifier = Modifier.width(56.dp))
                                 }
                             }
                         }

@@ -24,8 +24,8 @@ public final class RealtimePitchTracker {
         frameSize: Int = 2048,
         minFrequency: Double = 60.0,
         maxFrequency: Double = 1350.0,
-        clarityThreshold: Double = 0.56,
-        rmsDbThreshold: Double = -52.0
+        clarityThreshold: Double = 0.45,
+        rmsDbThreshold: Double = -54.0
     ) {
         self.frameSize = frameSize
         self.minFrequency = minFrequency
@@ -54,25 +54,25 @@ public final class RealtimePitchTracker {
         recentMidis.removeAll(keepingCapacity: true)
     }
 
-    /// 分析单帧 PCM 样本并应用实时平滑状态（v1.7 加强抗 AEC 续音滞回保护，防止与原唱重合时曲线消失）
+    /// 分析单帧 PCM 样本并应用实时平滑状态（v1.9 灵敏续音保护：稳音/弱音/假声绝不中途断录）
     public func processRealtimeFrame(
         samples: [Float],
         sampleRate: Double,
         timestamp: Double
     ) -> PitchFrame {
-        let isContinuing = (prevMidi != nil && unvoicedGap <= 7)
+        let isContinuing = (prevMidi != nil && unvoicedGap <= 10)
         var frame = detectSingleFrame(
             samples: samples,
             sampleRate: sampleRate,
             timestamp: timestamp,
             hintMidi: isContinuing ? prevMidi : nil,
             clarityBonus: isContinuing ? -0.11 : 0.0,
-            rmsBonusDb: isContinuing ? -6.5 : 0.0
+            rmsBonusDb: isContinuing ? -7.0 : 0.0
         )
 
         if !frame.isVoiced || frame.midi <= 0 {
             unvoicedGap += 1
-            if unvoicedGap > 10 {
+            if unvoicedGap > 12 {
                 prevMidi = nil
                 recentMidis.removeAll(keepingCapacity: true)
             }
@@ -80,7 +80,7 @@ public final class RealtimePitchTracker {
         }
 
         // 八度跳变纠偏
-        if let prev = prevMidi, unvoicedGap <= 6 {
+        if let prev = prevMidi, unvoicedGap <= 8 {
             let diff = frame.midi - prev
             if abs(diff - 12.0) < 1.3 && frame.confidence < 0.94 {
                 frame.midi -= 12.0
@@ -216,18 +216,18 @@ public final class RealtimePitchTracker {
             keyMaxima.append((curMaxIdx, curMaxVal))
         }
 
-        let effectiveClarity = max(0.38, clarityThreshold + clarityBonus)
+        let effectiveClarity = max(0.32, clarityThreshold + clarityBonus)
         guard let maxPeakVal = keyMaxima.map(\.val).max(), maxPeakVal >= effectiveClarity else {
             let conf = max(0.0, keyMaxima.map(\.val).max() ?? 0.0)
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: conf, rmsDb: rmsDb, isVoiced: false)
         }
 
         // 结合音高连续性优选峰值（防止假声/气声在谐波峰之间跳变或丢失）
-        let cutoff = 0.82 * maxPeakVal
+        let cutoff = 0.80 * maxPeakVal
         let chosen: (tau: Int, val: Double)
         if let hint = hintMidi,
            let continuousPeak = keyMaxima.first(where: { peak in
-               guard peak.val >= 0.76 * maxPeakVal else { return false }
+               guard peak.val >= 0.72 * maxPeakVal else { return false }
                let f = sampleRate / Double(peak.tau)
                guard f >= minFrequency && f <= maxFrequency else { return false }
                return abs(PitchMath.freqToMidi(f) - hint) <= 3.0

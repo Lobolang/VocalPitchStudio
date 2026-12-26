@@ -124,22 +124,26 @@ struct VocalReportView: View {
 
     private var compactHeaderBar: some View {
         HStack(spacing: 10) {
-            Text(report.grade)
-                .font(.system(size: 30, weight: .black, design: .rounded))
-                .foregroundStyle(KTVTheme.accentGradient)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(report.title)
-                    .font(.subheadline.bold())
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text("\(report.totalScore1000)")
+                        .font(.system(size: 30, weight: .black, design: .rounded))
+                        .foregroundStyle(KTVTheme.accentGradient)
+                        .monospacedDigit()
+                    Text("/1000")
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text(report.grade)
+                        .font(.caption.weight(.black))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(KTVTheme.neonPink.opacity(0.24), in: Capsule())
+                        .foregroundStyle(KTVTheme.neonPink)
+                }
+                Text("\(report.title) · 完整度 \(Int(report.dimensions.completeness))%")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Text(String(
-                    format: "总分 %.1f · 完整度 %.0f%% · 音准 %.0f · 吐字 %.0f",
-                    report.totalScore,
-                    report.dimensions.completeness,
-                    report.dimensions.pitch,
-                    report.dimensions.articulation
-                ))
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
             }
             Spacer()
             Button {
@@ -415,18 +419,42 @@ struct VocalReportView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Tab 2: 魅K同款六维雷达 + 逐曲实测数据驱动诊断（每条支持一键跳回合听！）
+    // MARK: - Tab 2: 魅K同款 1000分制总分 + 六维雷达 + 逐曲实测数据驱动诊断（每条支持一键跳回合听！）
     private var overviewScrollView: some View {
         let diag = report.diagnostics
-        let weightsLabel: [String: String] = [
-            "音准": "30%", "节奏": "20%", "感情": "15%", "气息": "15%", "吐字": "10%", "技巧": "10%"
-        ]
+        let breakdown = report.dimensions.meiKBreakdown
 
         return ScrollView {
             VStack(spacing: 14) {
-                // 1. 声音画像 + 核心指标
+                // 1. 魅K 1000分制大总分卡 + 声音画像 + 核心指标
                 GlassCard {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("魅K 综合唱功总分")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.secondary)
+                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                    Text("\(report.totalScore1000)")
+                                        .font(.system(size: 46, weight: .black, design: .rounded))
+                                        .foregroundStyle(KTVTheme.accentGradient)
+                                        .monospacedDigit()
+                                    Text("/ 1000 分")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.white.opacity(0.72))
+                                }
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 4) {
+                                Text(report.grade)
+                                    .font(.system(size: 32, weight: .black, design: .rounded))
+                                    .foregroundStyle(KTVTheme.color(forGrade: report.grade))
+                                Text("六维实得分直加")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(report.personaTags, id: \.self) { tag in
@@ -449,14 +477,14 @@ struct VocalReportView: View {
                     }
                 }
 
-                // 2. 魅K同款六维雷达图（音准/节奏/感情/气息/吐字/技巧）
+                // 2. 魅K同款六维雷达图 + 1000分制分项实得分条（各项相加直接等于总分）
                 GlassCard {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("六维唱功能力雷达")
+                            Text("六维唱功能力雷达（满分 1000 分）")
                                 .font(.headline)
                             Spacer()
-                            Button("ⓘ 查看规则") { showRulesSheet = true }
+                            Button("ⓘ 评分规则") { showRulesSheet = true }
                                 .font(.caption2.bold())
                                 .foregroundStyle(KTVTheme.neonCyan)
                         }
@@ -465,23 +493,24 @@ struct VocalReportView: View {
                             .frame(height: 235)
 
                         VStack(spacing: 8) {
-                            ForEach(report.dimensions.radarItems, id: \.label) { item in
+                            ForEach(breakdown, id: \.label) { item in
                                 HStack(spacing: 8) {
-                                    Text("\(item.label) \(weightsLabel[item.label] ?? "")")
-                                        .font(.caption.monospacedDigit())
-                                        .frame(width: 68, alignment: .leading)
+                                    Text(item.label)
+                                        .font(.caption.bold())
+                                        .frame(width: 38, alignment: .leading)
                                     GeometryReader { geo in
                                         ZStack(alignment: .leading) {
                                             Capsule().fill(Color.white.opacity(0.08))
                                             Capsule()
                                                 .fill(KTVTheme.accentGradient)
-                                                .frame(width: geo.size.width * CGFloat(max(0, min(1, item.score / 100.0))))
+                                                .frame(width: geo.size.width * CGFloat(max(0, min(1, item.score100 / 100.0))))
                                         }
                                     }
                                     .frame(height: 8)
-                                    Text(String(format: "%.0f", item.score))
+                                    Text("\(item.points)/\(item.maxPoints)")
                                         .font(.caption.bold().monospacedDigit())
-                                        .frame(width: 28, alignment: .trailing)
+                                        .foregroundStyle(KTVTheme.neonCyan)
+                                        .frame(width: 62, alignment: .trailing)
                                 }
                             }
                         }
@@ -680,16 +709,16 @@ struct VocalReportView: View {
     private var scoringFormulaSheet: some View {
         NavigationStack {
             List {
-                Section("魅K同款六维评分权重（纯端侧离线实测）") {
-                    formulaRow("音准", "30%", "全局延迟自动对齐 + 男女跨八度适配 + 自然颤音容差，剔除起音瞬态毛刺后按句长加权。")
-                    formulaRow("节奏", "20%", "逐句测算实际进唱时刻与原唱的毫秒差（±60ms 满分，同步区分抢拍与拖拍）。")
-                    formulaRow("感情", "15%", "60% 衡量你音量强弱起伏与原唱情感包络的相关度 + 40% 衡量整曲动态跨度 (dB)。")
-                    formulaRow("气息", "15%", "针对 ≥0.30s 长音测算中段音高漂移与尾段下落幅度，捕捉气短晃动与尾音泄气。")
-                    formulaRow("吐字", "10%", "40% 字头起音与音节分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。")
-                    formulaRow("技巧", "10%", "基础分 + 自然颤音 (4.4–7.6Hz) + 丝滑滑音/转音 + 有效音域跨度加分。")
+                Section("魅K同款 1000 分制六维评分构成（六项实得分直加 = 总分）") {
+                    formulaRow("音准", "满分 300 分", "全局延迟自动对齐 + 男女跨八度适配 + 自然颤音容差，剔除起音瞬态毛刺后按句长加权。")
+                    formulaRow("节奏", "满分 200 分", "逐句测算实际进唱时刻与原唱的毫秒差（±60ms 满分，同步区分抢拍与拖拍）。")
+                    formulaRow("感情", "满分 150 分", "60% 衡量你音量强弱起伏与原唱情感包络的相关度 + 40% 衡量整曲动态跨度 (dB)。")
+                    formulaRow("气息", "满分 150 分", "针对 ≥0.30s 长音测算中段音高漂移与尾段下落幅度，捕捉气短晃动与尾音泄气。")
+                    formulaRow("吐字", "满分 100 分", "40% 字头起音与音节分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。")
+                    formulaRow("技巧", "满分 100 分", "基础分 + 自然颤音 (4.4–7.6Hz) + 丝滑滑音/转音 + 有效音域跨度加分。")
                 }
-                Section("总分与完整度兜底说明") {
-                    Text("跟唱完整度展示在报告顶部，不占六维名额；若有效开口率低于 30%，总分会自动按完成比例封顶，防止只唱一两句刷出虚高 S 级。")
+                Section("评级标准与完整度说明") {
+                    Text("SSS ≥ 950分 · SS ≥ 900分 · S ≥ 850分 · A ≥ 750分 · B ≥ 650分 · C < 650分。若有效开口率低于 30%，总分会自动按完成比例封顶防虚高。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -710,7 +739,7 @@ struct VocalReportView: View {
             HStack {
                 Text(name).font(.subheadline.bold())
                 Spacer()
-                Text("权重 \(weight)").font(.caption.bold()).foregroundStyle(KTVTheme.neonCyan)
+                Text(weight).font(.caption.bold()).foregroundStyle(KTVTheme.neonCyan)
             }
             Text(desc).font(.caption).foregroundStyle(.secondary)
         }

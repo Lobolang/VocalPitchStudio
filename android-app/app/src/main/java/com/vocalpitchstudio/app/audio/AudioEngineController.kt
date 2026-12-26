@@ -462,11 +462,8 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 AudioFormat.ENCODING_PCM_16BIT
             )
             val bufSize = max(minBuf * 2, frameSize * 4)
-            val audioSource = if (_routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value) {
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION
-            } else {
-                MediaRecorder.AudioSource.MIC
-            }
+            // v1.9 彻底避开通话级 VOICE_COMMUNICATION / 硬件降噪（通话降噪会把唱稳的长音与准音误判为噪音直接静音！）
+            val audioSource = MediaRecorder.AudioSource.MIC
 
             val recorder = try {
                 AudioRecord(
@@ -482,13 +479,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 return@launch
             }
 
-            var aec: AcousticEchoCanceler? = null
-            if (_routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value && AcousticEchoCanceler.isAvailable()) {
-                runCatching {
-                    aec = AcousticEchoCanceler.create(recorder.audioSessionId)
-                    aec?.enabled = true
-                }
-            }
+            val aec: AcousticEchoCanceler? = null
 
             var wavRaf: RandomAccessFile? = null
             var writtenDataBytes = 0
@@ -500,15 +491,28 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 }.onFailure { wavRaf = null }
             }
 
-            val wantAec = _routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value
-            val tracker = RealtimePitchTracker(
-                frameSize = frameSize,
-                minFrequency = 60.0,
-                maxFrequency = 1350.0,
-                clarityThreshold = if (wantAec) 0.52 else 0.50,
-                rmsDbThreshold = if (wantAec) -48.5 else -54.0
-            )
-            val readShortBuf = ShortArray(1024)
+            fun buildAdaptiveTracker(): RealtimePitchTracker {
+                val outVol = if (_isPlayingSong.value) {
+                    max(
+                        if (_isAccompanimentEnabled.value) _accompanimentVolume.value else 0f,
+                        if (_isGuideVocalEnabled.value) _guideVocalVolume.value else 0f
+                    )
+                } else 0f
+                val isSpeaker = _routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value
+                val gate = if (isSpeaker) (-54.0 + outVol * 10.0) else -55.0
+                val clarity = if (isSpeaker) 0.46 else 0.44
+                return RealtimePitchTracker(
+                    frameSize = frameSize,
+                    minFrequency = 60.0,
+                    maxFrequency = 1350.0,
+                    clarityThreshold = clarity,
+                    rmsDbThreshold = gate
+                )
+            }
+
+            var tracker = buildAdaptiveTracker()
+            var lastVolSig = -1
+            val readShortBuf = ShortArray(512)
             val ring = FloatArray(frameSize * 4)
             var ringCount = 0
             var totalSamples = 0L
@@ -532,6 +536,12 @@ class AudioEngineController(private val cacheDir: File? = null) {
                         ringCount = 0
                         lastTs = _currentTime.value - 0.01
                     }
+                    val volSig = ((if (_isAccompanimentEnabled.value) _accompanimentVolume.value else 0f) * 20).toInt() * 100 +
+                        ((if (_isGuideVocalEnabled.value) _guideVocalVolume.value else 0f) * 20).toInt()
+                    if (lastVolSig >= 0 && volSig != lastVolSig) {
+                        tracker = buildAdaptiveTracker()
+                    }
+                    lastVolSig = volSig
 
                     if (wavRaf != null) {
                         val bb = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -567,7 +577,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
                         }
 
                         val now = System.currentTimeMillis()
-                        if (now - lastUiEmitMs >= 33L) {
+                        if (now - lastUiEmitMs >= 16L) {
                             lastUiEmitMs = now
                             _pitchHistory.value = synchronized(capturedFrames) { capturedFrames.toList() }
                         }

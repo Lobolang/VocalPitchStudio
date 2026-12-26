@@ -86,6 +86,7 @@ class VocalScoringEngineTest {
 
         val good = VocalScoringEngine.evaluatePerformance(ref, userFrames)
         assertTrue("Expected >= 80, got ${good.totalScore}", good.totalScore >= 80.0)
+        assertEquals(good.dimensions.totalPoints1000Raw, good.totalScore1000)
         assertTrue("Expected vibrato >= 1", good.vibratoCount >= 1)
         assertTrue("Expected articulation >= 60, got ${good.dimensions.articulation}", good.dimensions.articulation >= 60.0)
         assertEquals(listOf("音准", "节奏", "感情", "气息", "吐字", "技巧"), good.dimensions.radarItems().map { it.first })

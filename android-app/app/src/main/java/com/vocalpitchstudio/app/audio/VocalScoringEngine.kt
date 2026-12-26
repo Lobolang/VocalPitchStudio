@@ -280,11 +280,10 @@ object VocalScoringEngine {
             articulation = round1(artResult.score)
         )
 
-        // 魅K同款六维加权：音准30% + 节奏20% + 气息15% + 感情15% + 吐字10% + 技巧10%
-        var weighted = 0.30 * dims.pitch + 0.20 * dims.rhythm + 0.15 * dims.breathStability +
-            0.15 * dims.expression + 0.10 * dims.articulation + 0.10 * dims.techniques
-        if (completenessRatio < 0.30) weighted = min(weighted, completenessRatio * 180.0)
-        val total = round1(weighted.coerceIn(0.0, 100.0))
+        // 魅K同款 1000 分制总分：严格等于六维实得分直加（音准/300 + 节奏/200 + 感情/150 + 气息/150 + 吐字/100 + 技巧/100）
+        var totalPts1000 = dims.totalPoints1000Raw.toDouble()
+        if (completenessRatio < 0.30) totalPts1000 = min(totalPts1000, completenessRatio * 1800.0)
+        val total = round1(totalPts1000.coerceIn(0.0, 1000.0) / 10.0)
 
         val tags = ArrayList<String>()
         if (dims.pitch >= 92) tags.add("行走的CD") else if (dims.pitch >= 82) tags.add("音准稳健派")
