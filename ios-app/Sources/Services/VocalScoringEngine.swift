@@ -26,13 +26,15 @@ public struct ScoringConfig: Sendable {
 /// - 支持全曲结束后的延迟自动对齐、男女跨八度自适应、6 维雷达图评分、颤音/滑音检出与逐句问题定位
 public enum VocalScoringEngine {
 
-    // MARK: - 基础评分映射
+    // MARK: - 全民K歌式人性化音准评分映射（带自然颤音容差，跑调给 OK/Good，仅真正漏唱/完全偏离才判 Miss）
     public static func centErrorToScore(_ absCents: Double) -> Double {
-        if absCents <= 25.0 { return 100.0 }
-        if absCents <= 50.0 { return 100.0 - (absCents - 25.0) * (20.0 / 25.0) }
-        if absCents <= 100.0 { return 80.0 - (absCents - 50.0) * (45.0 / 50.0) }
-        if absCents <= 150.0 { return 35.0 - (absCents - 100.0) * (35.0 / 50.0) }
-        return 0.0
+        if absCents <= 20.0 { return 100.0 }
+        if absCents <= 45.0 { return 100.0 - (absCents - 20.0) * (4.0 / 25.0) }     // 96..100
+        if absCents <= 90.0 { return 96.0 - (absCents - 45.0) * (16.0 / 45.0) }     // 80..96
+        if absCents <= 150.0 { return 80.0 - (absCents - 90.0) * (25.0 / 60.0) }    // 55..80
+        if absCents <= 220.0 { return 55.0 - (absCents - 150.0) * (35.0 / 70.0) }   // 20..55
+        if absCents <= 270.0 { return 20.0 - (absCents - 220.0) * (15.0 / 50.0) }   // 5..20
+        return max(0.0, 5.0 - (absCents - 270.0) * 0.05)
     }
 
     public static func scoreToGrade(_ total: Double) -> String {
@@ -44,26 +46,59 @@ public enum VocalScoringEngine {
         return "C"
     }
 
-    public static func phraseScoreToRating(_ score: Double) -> String {
-        if score >= 88.0 { return "Perfect" }
-        if score >= 75.0 { return "Great" }
-        if score >= 60.0 { return "Good" }
+    public static func phraseScoreToRating(_ score: Double, coverage: Double = 1.0) -> String {
+        if coverage < 0.16 { return "Miss" }
+        if score >= 85.0 { return "Perfect" }
+        if score >= 70.0 { return "Great" }
+        if score >= 52.0 { return "Good" }
+        if score >= 28.0 { return "OK" }
         return "Miss"
     }
 
-    /// 实时跟唱中的轻量级单句即时结算（每唱完一句立刻弹出 Perfect / Great / Good / Miss）
+    /// 全民K歌式实时单句结算：
+    /// - 自动在 ±250ms 范围内搜索最佳节奏对齐（彻底消除蓝牙/外放延迟和轻微抢拖拍导致的误判 Miss）
+    /// - 剔除起音/辅音最差 15% 瞬态帧 + 自动八度适配 + 音准/节奏/参与度综合判定
+    /// - 只要确实跟着唱了，即使有跑调也给 Good / OK，仅真正没唱或极度偏离才判 Miss
     public static func evaluateRealtimePhrase(
         phrase: VocalPhrase,
         userFrames: [PitchFrame],
         keyTranspose: Double = 0.0,
         allowOctaveShift: Bool = true
     ) -> (score: Double, rating: String) {
-        let inRange = userFrames.filter { $0.isVoiced && $0.midi > 0 && $0.time >= phrase.startTime && $0.time <= phrase.endTime }
-        guard !inRange.isEmpty, !phrase.notes.isEmpty else { return (0, "Miss") }
+        let searchStart = phrase.startTime - 0.30
+        let searchEnd = phrase.endTime + 0.30
+        let inRange = userFrames.filter { $0.isVoiced && $0.midi > 0 && $0.time >= searchStart && $0.time <= searchEnd }
+        guard inRange.count >= 3, !phrase.notes.isEmpty else { return (0, "Miss") }
 
-        var frameScores: [Double] = []
-        for fr in inRange {
-            if let note = phrase.notes.first(where: { fr.time >= $0.startTime && fr.time <= $0.endTime }) {
+        let totalNoteDur = max(0.20, phrase.notes.reduce(0.0) { $0 + max(0.05, $1.endTime - $1.startTime) })
+        let shifts: [Double] = [-0.25, -0.20, -0.15, -0.10, -0.05, 0.0, 0.05, 0.10, 0.15, 0.20, 0.25]
+
+        var bestScore = 0.0
+        var bestCoverage = 0.0
+
+        for dt in shifts {
+            var frameScores: [Double] = []
+            var hitNoteIndices = Set<Int>()
+
+            for fr in inRange {
+                let adjTime = fr.time - dt
+                // 优先匹配直接命中的音符块，其次容忍 ±0.11s 音符边缘过渡（气口/微抢拍）
+                var matchedIdx: Int?
+                var bestDist = 0.11
+                for (nIdx, note) in phrase.notes.enumerated() {
+                    if adjTime >= note.startTime && adjTime <= note.endTime {
+                        matchedIdx = nIdx
+                        break
+                    }
+                    let edgeDist = adjTime < note.startTime ? (note.startTime - adjTime) : (adjTime - note.endTime)
+                    if edgeDist < bestDist {
+                        bestDist = edgeDist
+                        matchedIdx = nIdx
+                    }
+                }
+                guard let mIdx = matchedIdx else { continue }
+                hitNoteIndices.insert(mIdx)
+                let note = phrase.notes[mIdx]
                 let target = note.midiPitch + keyTranspose
                 var diffSemitones = abs(fr.midi - target)
                 if allowOctaveShift {
@@ -71,11 +106,33 @@ public enum VocalScoringEngine {
                 }
                 frameScores.append(centErrorToScore(diffSemitones * 100.0))
             }
+
+            guard !frameScores.isEmpty else { continue }
+
+            // 剔除最差 15% 瞬态帧（起音滑音/辅音咬字）
+            let sortedScores = frameScores.sorted(by: >)
+            let keepCount = max(1, Int(ceil(Double(sortedScores.count) * 0.85)))
+            let trimmedPitch = sortedScores.prefix(keepCount).reduce(0, +) / Double(keepCount)
+
+            let expectedFrames = max(4.0, totalNoteDur / 0.012)
+            let frameCov = min(1.0, Double(frameScores.count) / expectedFrames)
+            let noteCov = Double(hitNoteIndices.count) / Double(phrase.notes.count)
+            let coverage = max(frameCov, noteCov * 0.85)
+
+            let rhythmScore = max(58.0, 100.0 - abs(dt) * 145.0)
+            let participationScore = min(100.0, 55.0 + coverage * 45.0)
+            let blended = 0.62 * trimmedPitch + 0.23 * rhythmScore + 0.15 * participationScore
+            let covFactor = coverage < 0.35 ? pow(coverage / 0.35, 0.65) : 1.0
+            let candScore = blended * covFactor
+
+            if candScore > bestScore {
+                bestScore = candScore
+                bestCoverage = coverage
+            }
         }
-        guard !frameScores.isEmpty else { return (0, "Miss") }
-        let avg = frameScores.reduce(0, +) / Double(frameScores.count)
-        let rounded = (avg * 10).rounded() / 10
-        return (rounded, phraseScoreToRating(rounded))
+
+        let rounded = (bestScore * 10).rounded() / 10
+        return (rounded, phraseScoreToRating(rounded, coverage: bestCoverage))
     }
 
     // MARK: - 终局 6 维完整评估
@@ -454,7 +511,11 @@ public enum VocalScoringEngine {
         }
 
         let bothIndices = indices.filter { refVoiced[$0] && userVoiced[$0] }
-        let coverage = Double(bothIndices.count) / Double(refCount)
+        let userAnyCount = indices.filter { userVoiced[$0] }.count
+        // 结合重叠率与句内发声占比，避免轻微抢拖拍或辅音气口导致误判为漏唱
+        let rawOverlapCov = Double(bothIndices.count) / Double(refCount)
+        let softVoicedCov = min(1.0, Double(userAnyCount) / Double(refCount))
+        let coverage = max(rawOverlapCov, softVoicedCov * 0.78)
 
         let nonTransient = bothIndices.filter { times[$0] >= phrase.startTime + transientIgnoreSec }
         let evalIndices = nonTransient.count >= 3 ? nonTransient : bothIndices
@@ -465,7 +526,10 @@ public enum VocalScoringEngine {
         if !evalIndices.isEmpty {
             let signedCents = evalIndices.map { (userMidi[$0] - refMidi[$0]) * 100.0 }
             let absCents = signedCents.map(abs)
-            pitchScore = absCents.map(centErrorToScore).reduce(0, +) / Double(absCents.count)
+            // 剔除最差 12% 瞬态起音/滑音毛刺帧（全民K歌式平滑容错）
+            let sortedScores = absCents.map(centErrorToScore).sorted(by: >)
+            let keepN = max(1, Int(ceil(Double(sortedScores.count) * 0.88)))
+            pitchScore = sortedScores.prefix(keepN).reduce(0, +) / Double(keepN)
             meanCentError = absCents.reduce(0, +) / Double(absCents.count)
             signedCentBias = signedCents.reduce(0, +) / Double(signedCents.count)
         } else {
@@ -531,20 +595,20 @@ public enum VocalScoringEngine {
         }
 
         let rawScore = 0.55 * pitchScore + 0.25 * rhythmScore + 0.20 * stabilityScore
-        let covFactor = coverage < 0.72 ? min(1.0, coverage / 0.72) : 1.0
+        let covFactor = coverage < 0.48 ? min(1.0, pow(coverage / 0.48, 0.72)) : 1.0
         let finalScore = round1(rawScore * covFactor)
 
         var tips: [String] = []
-        if coverage < 0.45 {
+        if coverage < 0.25 {
             tips.append("漏唱较多")
         } else {
-            if meanCentError <= 25 { tips.append("音准精准") }
-            else if signedCentBias > 28 { tips.append("音高偏高约 \(Int(abs(signedCentBias))) 音分") }
-            else if signedCentBias < -28 { tips.append("音高偏低约 \(Int(abs(signedCentBias))) 音分") }
+            if meanCentError <= 42 { tips.append("音准精准") }
+            else if signedCentBias > 35 { tips.append("音高偏高约 \(Int(abs(signedCentBias))) 音分") }
+            else if signedCentBias < -35 { tips.append("音高偏低约 \(Int(abs(signedCentBias))) 音分") }
             else { tips.append("音高波动略大") }
 
-            if onsetOffsetMs < -85 { tips.append("进唱抢拍 \(Int(abs(onsetOffsetMs)))ms") }
-            else if onsetOffsetMs > 85 { tips.append("进唱拖拍 \(Int(abs(onsetOffsetMs)))ms") }
+            if onsetOffsetMs < -95 { tips.append("进唱抢拍 \(Int(abs(onsetOffsetMs)))ms") }
+            else if onsetOffsetMs > 95 { tips.append("进唱拖拍 \(Int(abs(onsetOffsetMs)))ms") }
 
             if stabilityScore < 68 { tips.append("长音气息略晃") }
         }
@@ -555,7 +619,7 @@ public enum VocalScoringEngine {
             endTime: phrase.endTime,
             lyric: phrase.lyric,
             score: finalScore,
-            rating: phraseScoreToRating(finalScore),
+            rating: phraseScoreToRating(finalScore, coverage: coverage),
             pitchScore: round1(pitchScore),
             rhythmScore: round1(rhythmScore),
             stabilityScore: round1(stabilityScore),

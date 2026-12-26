@@ -1,11 +1,9 @@
 import SwiftUI
 
-/// v1.3 双向自由拖动全音名音高时间轴视图：
-/// - Y 轴：完整显示 C / D / E / F / G / A / B 自然音名（支持上下拖动浏览 C1 ~ C6 全部音域，默认窗口 18 半音）
-/// - X 轴：时间线（0s, 2s, 4s...，支持左右拖动回看任意历史时刻）
-/// - 内置视觉去毛刺平滑滤波（剔除 <50ms 噪点与跳变竖线），曲线顺滑清晰
-/// - 原唱与我的双轨高对比区分：原唱 = 半透明青蓝轨道 + 虚线；我的 = 暗描边 + 高亮暖橙实线
-/// - 支持同步播放头（黄色竖线）+ 不重叠的原唱/我的双悬浮音名标牌
+/// v1.6 双向自由拖动全音名音高时间轴视图：
+/// - 钢琴卷帘黑白键底纹 + 当前所唱 Key 高亮光带 + 横向虚线直指左侧 Y 轴高亮 Key 胶囊（含 # 升降号）
+/// - 自动平滑追踪当前所唱 Key（唱高唱低自动平滑跳到对应 Key 位置，手指上下拖也可自由看 C1~C6）
+/// - 内置「⛶ 全屏」按钮与双击全屏模式，在练声仪和唱功复盘页均可一键放大全屏细看每一个音！
 struct InteractivePitchTimelineView: View {
     let frames: [PitchFrame]
     let referenceFrames: [PitchFrame]
@@ -16,19 +14,22 @@ struct InteractivePitchTimelineView: View {
     let playbackTime: Double?
     let showOriginal: Bool
     let showMine: Bool
+    let isFullscreenInstance: Bool
 
     @State private var viewportEndTime: Double = 10.0
-    @State private var viewportCenterMidi: Double = 60.0 // 默认围绕 C4 居中（显示约 E3 ~ A#4）
+    @State private var viewportCenterMidi: Double = 60.0
+    @State private var smoothedAutoMidi: Double = 60.0
     @State private var isFollowingLive: Bool = true
     @State private var isAutoPitchCenter: Bool = true
     @State private var dragStartEndTime: Double?
     @State private var dragStartCenterMidi: Double?
+    @State private var showFullscreenModal: Bool = false
 
     private let visibleWindowSec: Double = 10.0
-    private let visibleSemitones: Double = 18.0 // 约 1.5 个八度，确保 C D E F G A B 清晰不拥挤
     private let minAllowedMidi: Double = 24.0   // C1
-    private let maxAllowedMidi: Double = 84.0   // C6
-    private let naturalPitchClasses: Set<Int> = [0, 2, 4, 5, 7, 9, 11] // C D E F G A B
+    private let maxAllowedMidi: Double = 88.0   // E6
+    private let naturalPitchClasses: Set<Int> = [0, 2, 4, 5, 7, 9, 11]
+    private let mineGold = Color(red: 0.99, green: 0.65, blue: 0.16) // 高亮金橙色
 
     init(
         frames: [PitchFrame],
@@ -39,7 +40,8 @@ struct InteractivePitchTimelineView: View {
         focusTime: Double? = nil,
         playbackTime: Double? = nil,
         showOriginal: Bool = true,
-        showMine: Bool = true
+        showMine: Bool = true,
+        isFullscreenInstance: Bool = false
     ) {
         self.frames = frames
         self.referenceFrames = referenceFrames
@@ -50,6 +52,11 @@ struct InteractivePitchTimelineView: View {
         self.playbackTime = playbackTime
         self.showOriginal = showOriginal
         self.showMine = showMine
+        self.isFullscreenInstance = isFullscreenInstance
+    }
+
+    private var visibleSemitones: Double {
+        isFullscreenInstance ? 24.0 : 18.0
     }
 
     private var totalDuration: Double {
@@ -68,19 +75,26 @@ struct InteractivePitchTimelineView: View {
         return max(minEnd, min(maxEnd, viewportEndTime))
     }
 
-    private func computeEffectiveCenterMidi(startT: Double, endT: Double) -> Double {
+    /// 计算当前需要自动跟随的目标 Key 中心
+    private func computeTargetAutoMidi(startT: Double, endT: Double) -> Double {
         let halfSpan = visibleSemitones * 0.5
         let loClamp = minAllowedMidi + halfSpan
         let hiClamp = maxAllowedMidi - halfSpan
-        guard isAutoPitchCenter else {
-            return max(loClamp, min(hiClamp, viewportCenterMidi))
+
+        if let pt = playbackTime {
+            if showMine, let u = nearestVoicedFrame(in: frames, around: pt) {
+                return max(loClamp, min(hiClamp, u.midi - Double(octaveShiftSemitones)))
+            }
+            if showOriginal, let r = nearestVoicedFrame(in: referenceFrames, around: pt) {
+                return max(loClamp, min(hiClamp, r.midi))
+            }
         }
 
-        // 根据当前实时/回放或可视窗口内有效音高自动居中
         if isLive, let last = frames.last(where: { $0.isVoiced && $0.midi > 0 }) {
             let m = last.midi - Double(octaveShiftSemitones)
             return max(loClamp, min(hiClamp, m))
         }
+
         var sampleMidis: [Double] = []
         if showOriginal && !referenceFrames.isEmpty {
             let s = lowerBound(in: referenceFrames, time: startT)
@@ -105,23 +119,27 @@ struct InteractivePitchTimelineView: View {
             }
         }
         guard !sampleMidis.isEmpty else {
-            return max(loClamp, min(hiClamp, viewportCenterMidi))
+            return max(loClamp, min(hiClamp, smoothedAutoMidi))
         }
         sampleMidis.sort()
-        let med = sampleMidis[sampleMidis.count / 2]
-        return max(loClamp, min(hiClamp, med))
+        return max(loClamp, min(hiClamp, sampleMidis[sampleMidis.count / 2]))
     }
 
     var body: some View {
         let endT = effectiveEndTime
         let startT = max(0.0, endT - visibleWindowSec)
-        let centerMidi = computeEffectiveCenterMidi(startT: startT, endT: endT)
-        let minMidi = centerMidi - visibleSemitones * 0.5
-        let maxMidi = centerMidi + visibleSemitones * 0.5
+        let halfSpan = visibleSemitones * 0.5
+        let loClamp = minAllowedMidi + halfSpan
+        let hiClamp = maxAllowedMidi - halfSpan
+        let centerMidi = isAutoPitchCenter
+            ? max(loClamp, min(hiClamp, smoothedAutoMidi))
+            : max(loClamp, min(hiClamp, viewportCenterMidi))
+        let minMidi = centerMidi - halfSpan
+        let maxMidi = centerMidi + halfSpan
 
         ZStack(alignment: .topTrailing) {
             GeometryReader { geo in
-                let yAxisWidth: CGFloat = 38
+                let yAxisWidth: CGFloat = 44
                 let xAxisHeight: CGFloat = 22
                 let topPad: CGFloat = 12
                 let plotWidth = max(1, geo.size.width - yAxisWidth - 10)
@@ -136,38 +154,93 @@ struct InteractivePitchTimelineView: View {
                         return topPad + plotHeight * (1.0 - CGFloat(norm))
                     }
 
-                    // 1. 左侧 Y 轴背景条 + C D E F G A B 全音名水平网格与刻度
-                    context.fill(
-                        Path(CGRect(x: 0, y: topPad, width: yAxisWidth, height: plotHeight)),
-                        with: .color(.white.opacity(0.025))
-                    )
+                    // 找出当前焦点音高（实时收音最新点 OR 同步回放当前点）
+                    let activeFocusFrame: PitchFrame? = {
+                        if let pt = playbackTime {
+                            if showMine, let u = nearestVoicedFrame(in: frames, around: pt) { return u }
+                            if showOriginal, let r = nearestVoicedFrame(in: referenceFrames, around: pt) { return r }
+                            return nil
+                        }
+                        if isLive, let last = frames.last, last.isVoiced && last.midi > 0 {
+                            return last
+                        }
+                        return nil
+                    }()
+                    let activeDisplayMidi: Double? = activeFocusFrame.map { fr in
+                        let isRef = (playbackTime != nil && (!showMine || nearestVoicedFrame(in: frames, around: playbackTime!) == nil))
+                        return isRef ? fr.midi : (fr.midi - Double(octaveShiftSemitones))
+                    }
 
+                    let rowHeight = plotHeight / CGFloat(visibleSemitones)
                     let firstMidi = Int(floor(minMidi))
                     let lastMidi = Int(ceil(maxMidi))
+
+                    // 1. 钢琴卷帘黑白键底纹
                     for m in firstMidi...lastMidi {
                         let pc = ((m % 12) + 12) % 12
-                        guard naturalPitchClasses.contains(pc) else { continue }
+                        let y = yForMidi(Double(m))
+                        let laneRect = CGRect(x: yAxisWidth, y: max(topPad, y - rowHeight * 0.5), width: plotWidth, height: rowHeight)
+                        if !naturalPitchClasses.contains(pc) {
+                            context.fill(Path(laneRect), with: .color(.black.opacity(0.24)))
+                        } else if pc == 0 {
+                            context.fill(Path(laneRect), with: .color(KTVTheme.neonCyan.opacity(0.06)))
+                        }
+                    }
+
+                    // 2. 当前活跃 Key 高亮光带
+                    if let am = activeDisplayMidi {
+                        let laneY = yForMidi(am.rounded())
+                        let activeLane = CGRect(x: yAxisWidth, y: laneY - rowHeight * 0.52, width: plotWidth, height: rowHeight * 1.04)
+                        context.fill(Path(activeLane), with: .color(mineGold.opacity(0.15)))
+                    }
+
+                    // 3. 左侧 Y 轴与 C D E F G A B 全音名刻度
+                    context.fill(
+                        Path(CGRect(x: 0, y: topPad, width: yAxisWidth, height: plotHeight)),
+                        with: .color(Color(red: 0.04, green: 0.05, blue: 0.11).opacity(0.88))
+                    )
+
+                    let activeSnappedInt: Int? = activeDisplayMidi.map { Int($0.rounded()) }
+                    for m in firstMidi...lastMidi {
+                        let pc = ((m % 12) + 12) % 12
+                        let isNatural = naturalPitchClasses.contains(pc)
+                        let isActiveRow = (activeSnappedInt == m)
+                        guard isNatural || isActiveRow else { continue }
                         let y = yForMidi(Double(m))
                         guard y >= topPad - 2 && y <= topPad + plotHeight + 2 else { continue }
 
                         let isC = (pc == 0)
-                        var hLine = Path()
-                        hLine.move(to: CGPoint(x: yAxisWidth, y: y))
-                        hLine.addLine(to: CGPoint(x: yAxisWidth + plotWidth, y: y))
-                        context.stroke(
-                            hLine,
-                            with: .color(isC ? KTVTheme.neonCyan.opacity(0.32) : .white.opacity(0.09)),
-                            style: StrokeStyle(lineWidth: isC ? 1.0 : 0.65, dash: isC ? [] : [3, 4])
-                        )
+                        if isNatural {
+                            var hLine = Path()
+                            hLine.move(to: CGPoint(x: yAxisWidth, y: y))
+                            hLine.addLine(to: CGPoint(x: yAxisWidth + plotWidth, y: y))
+                            context.stroke(
+                                hLine,
+                                with: .color(isC ? KTVTheme.neonCyan.opacity(0.35) : .white.opacity(0.10)),
+                                style: StrokeStyle(lineWidth: isC ? 1.1 : 0.65, dash: isC ? [] : [3, 4])
+                            )
+                        }
 
-                        let noteLabel = PitchMath.midiToNoteName(Double(m))
-                        let label = Text(noteLabel)
-                            .font(.system(size: isC ? 10.5 : 9.5, weight: isC ? .bold : .medium, design: .monospaced))
-                            .foregroundColor(isC ? KTVTheme.neonCyan : Color.white.opacity(0.68))
-                        context.draw(label, at: CGPoint(x: yAxisWidth * 0.5, y: y), anchor: .center)
+                        if !isActiveRow {
+                            let label = Text(PitchMath.midiToNoteName(Double(m)))
+                                .font(.system(size: isC ? 10.5 : 9.5, weight: isC ? .bold : .medium, design: .monospaced))
+                                .foregroundColor(isC ? KTVTheme.neonCyan : Color.white.opacity(0.72))
+                            context.draw(label, at: CGPoint(x: yAxisWidth * 0.5, y: y), anchor: .center)
+                        }
                     }
 
-                    // 2. X 轴时间刻度（每 2 秒）
+                    // 4. 在 Y 轴上直接用高亮金橙胶囊标出当前对应的精确 Key（含 # 升降号）
+                    if let am = activeDisplayMidi {
+                        let cy = max(topPad + 10, min(topPad + plotHeight - 10, yForMidi(am)))
+                        let pillRect = CGRect(x: 3, y: cy - 9, width: yAxisWidth - 6, height: 18)
+                        context.fill(Path(roundedRect: pillRect, cornerRadius: 5), with: .color(mineGold))
+                        let keyTxt = Text(PitchMath.midiToNoteName(am))
+                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                            .foregroundColor(.black)
+                        context.draw(keyTxt, at: CGPoint(x: yAxisWidth * 0.5, y: cy), anchor: .center)
+                    }
+
+                    // 5. X 轴时间刻度（每 2 秒）
                     let firstTick = Int(floor(startT / 2.0)) * 2
                     let lastTick = Int(ceil(endT / 2.0)) * 2
                     for sec in stride(from: max(0, firstTick), through: lastTick, by: 2) {
@@ -196,7 +269,7 @@ struct InteractivePitchTimelineView: View {
                     axes.addLine(to: CGPoint(x: yAxisWidth + plotWidth, y: topPad + plotHeight))
                     context.stroke(axes, with: .color(.white.opacity(0.28)), lineWidth: 1)
 
-                    // 右侧纵向音域滚动条指示器 (C1 ~ C6)
+                    // 右侧纵向音域滚动条指示器 (C1 ~ E6)
                     let totalSpan = maxAllowedMidi - minAllowedMidi
                     let barH = max(24, plotHeight * CGFloat(visibleSemitones / totalSpan))
                     let progressFromTop = CGFloat((maxAllowedMidi - maxMidi) / max(1, totalSpan - visibleSemitones))
@@ -210,7 +283,7 @@ struct InteractivePitchTimelineView: View {
                     let clipRect = CGRect(x: yAxisWidth, y: topPad, width: plotWidth, height: plotHeight)
                     context.clip(to: Path(clipRect))
 
-                    // 3. 原唱轨（半透明冰蓝光带 + 蓝色虚线，与我的轨一眼区分）
+                    // 6. 原唱轨（半透明冰蓝光带 + 蓝色虚线）
                     if showOriginal {
                         if !referenceNotes.isEmpty {
                             for nb in referenceNotes where nb.endTime >= startT && nb.startTime <= endT {
@@ -234,7 +307,7 @@ struct InteractivePitchTimelineView: View {
                                 haloColor: KTVTheme.neonCyan.opacity(0.26),
                                 haloWidth: 10.0,
                                 strokeColor: KTVTheme.neonCyan,
-                                lineWidth: 1.8,
+                                lineWidth: 1.9,
                                 dash: [5, 3],
                                 xForTime: xForTime,
                                 yForMidi: yForMidi
@@ -242,8 +315,7 @@ struct InteractivePitchTimelineView: View {
                         }
                     }
 
-                    // 4. 我的音高轨（深色外描边 + 高对比暖橙粗实线，清晰绝不混淆）
-                    let mineColor = Color(red: 0.99, green: 0.57, blue: 0.24) // Vibrant Warm Coral-Orange #FB923C
+                    // 7. 我的音高轨（深色外描边 + 高亮金橙粗实线）
                     if showMine && !frames.isEmpty {
                         let mySegs = cleanSmoothSegments(
                             source: frames,
@@ -256,29 +328,37 @@ struct InteractivePitchTimelineView: View {
                             segments: mySegs,
                             haloColor: Color(red: 0.05, green: 0.06, blue: 0.13).opacity(0.85),
                             haloWidth: 5.5,
-                            strokeColor: mineColor,
-                            lineWidth: 3.1,
+                            strokeColor: mineGold,
+                            lineWidth: 3.2,
                             dash: [],
                             xForTime: xForTime,
                             yForMidi: yForMidi
                         )
 
+                        // 实时亮点 + 水平虚线直指左侧 Y 轴 Key + 悬浮音名标牌
                         if isLive, let last = frames.last, last.isVoiced && last.midi > 0,
                            last.time >= startT && last.time <= endT {
+                            let dispM = last.midi - Double(octaveShiftSemitones)
                             let lx = xForTime(last.time)
-                            let ly = yForMidi(last.midi - Double(octaveShiftSemitones))
-                            context.fill(
-                                Path(ellipseIn: CGRect(x: lx - 7.5, y: ly - 7.5, width: 15, height: 15)),
-                                with: .color(mineColor.opacity(0.35))
-                            )
-                            context.fill(
-                                Path(ellipseIn: CGRect(x: lx - 3.5, y: ly - 3.5, width: 7, height: 7)),
-                                with: .color(.white)
-                            )
+                            let ly = yForMidi(dispM)
+
+                            var guide = Path()
+                            guide.move(to: CGPoint(x: yAxisWidth, y: ly))
+                            guide.addLine(to: CGPoint(x: lx, y: ly))
+                            context.stroke(guide, with: .color(mineGold.opacity(0.75)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+
+                            context.fill(Path(ellipseIn: CGRect(x: lx - 8, y: ly - 8, width: 16, height: 16)), with: .color(mineGold.opacity(0.38)))
+                            context.fill(Path(ellipseIn: CGRect(x: lx - 4, y: ly - 4, width: 8, height: 8)), with: .color(.white))
+
+                            let cents = PitchMath.centsFromNearestSemitone(dispM)
+                            let tag = "\(PitchMath.midiToNoteName(dispM)) \(String(format: "%+.0f¢", cents))"
+                            let bx = (lx + 42 < yAxisWidth + plotWidth) ? (lx + 36) : (lx - 36)
+                            let by = max(topPad + 12, min(topPad + plotHeight - 12, ly - 15))
+                            drawPillBadge(in: &context, text: tag, center: CGPoint(x: bx, y: by), fill: Color.black.opacity(0.84), border: mineGold, textColor: mineGold, width: 64)
                         }
                     }
 
-                    // 5. 同步播放头竖线（琥珀黄）+ 防重叠双音名悬浮标牌
+                    // 8. 同步播放头竖线（琥珀黄）+ 横向瞄准线 + 防重叠双音名悬浮标牌
                     if let pt = playbackTime, pt >= startT && pt <= endT {
                         let px = xForTime(pt)
                         var pLine = Path()
@@ -300,11 +380,15 @@ struct InteractivePitchTimelineView: View {
                         }
                         if let u = usrFr {
                             let uy = yForMidi(u.midi - Double(octaveShiftSemitones))
-                            context.fill(Path(ellipseIn: CGRect(x: px - 4.5, y: uy - 4.5, width: 9, height: 9)), with: .color(mineColor))
+                            var guide = Path()
+                            guide.move(to: CGPoint(x: yAxisWidth, y: uy))
+                            guide.addLine(to: CGPoint(x: px, y: uy))
+                            context.stroke(guide, with: .color(mineGold.opacity(0.65)), style: StrokeStyle(lineWidth: 1.1, dash: [4, 3]))
+
+                            context.fill(Path(ellipseIn: CGRect(x: px - 4.5, y: uy - 4.5, width: 9, height: 9)), with: .color(mineGold))
                             context.stroke(Path(ellipseIn: CGRect(x: px - 4.5, y: uy - 4.5, width: 9, height: 9)), with: .color(.white), lineWidth: 1.2)
                             usrLabelY = max(topPad + 12, min(topPad + plotHeight - 12, uy + 13))
                         }
-                        // 如果两个标签太近，强制上下错开 20pt 绝不重叠
                         if let ry = refLabelY, let uy = usrLabelY, abs(ry - uy) < 20 {
                             refLabelY = max(topPad + 11, min(ry, uy) - 10)
                             usrLabelY = min(topPad + plotHeight - 11, max(ry, uy) + 10)
@@ -330,6 +414,11 @@ struct InteractivePitchTimelineView: View {
                     }
                 }
                 .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    if !isFullscreenInstance {
+                        showFullscreenModal = true
+                    }
+                }
                 .gesture(
                     DragGesture(minimumDistance: 4)
                         .onChanged { value in
@@ -339,19 +428,16 @@ struct InteractivePitchTimelineView: View {
                                 isFollowingLive = false
                                 isAutoPitchCenter = false
                             }
-                            // 水平拖时间线
                             let secPerPx = visibleWindowSec / Double(plotWidth)
                             let deltaSec = -Double(value.translation.width) * secPerPx
                             let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
                             let candT = (dragStartEndTime ?? visibleWindowSec) + deltaSec
                             viewportEndTime = max(visibleWindowSec, min(maxEnd, candT))
 
-                            // 垂直拖音高范围（手指向上拖看更低音，向下拖看更高音，或直觉跟随内容）
                             let midiPerPx = visibleSemitones / Double(plotHeight)
                             let deltaMidi = Double(value.translation.height) * midiPerPx
-                            let halfSpan = visibleSemitones * 0.5
                             let candM = (dragStartCenterMidi ?? 60.0) + deltaMidi
-                            viewportCenterMidi = max(minAllowedMidi + halfSpan, min(maxAllowedMidi - halfSpan, candM))
+                            viewportCenterMidi = max(loClamp, min(hiClamp, candM))
                         }
                         .onEnded { _ in
                             dragStartEndTime = nil
@@ -364,7 +450,7 @@ struct InteractivePitchTimelineView: View {
                 )
             }
 
-            // 顶部交互按钮（双向拖动提示 / 回到实时 / 自动居中音高）
+            // 顶部右侧交互胶囊：自动追音/回到实时 + 一键全屏放大
             HStack(spacing: 6) {
                 if !isAutoPitchCenter || (isLive && !isFollowingLive) {
                     Button {
@@ -376,9 +462,9 @@ struct InteractivePitchTimelineView: View {
                             }
                         }
                     } label: {
-                        Label(isLive ? "回到实时" : "自动居中", systemImage: "scope")
+                        Label(isLive ? "回到实时" : "自动追音", systemImage: "scope")
                             .font(.caption2.bold())
-                            .padding(.horizontal, 9)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(KTVTheme.neonCyan.opacity(0.88), in: Capsule())
                             .foregroundStyle(.black)
@@ -388,18 +474,45 @@ struct InteractivePitchTimelineView: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(KTVTheme.neonCyan.opacity(0.9))
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 4)
                         .background(Color.black.opacity(0.55), in: Capsule())
+                }
+
+                if !isFullscreenInstance {
+                    Button {
+                        showFullscreenModal = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            Text("全屏")
+                        }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.9))
+                        .foregroundStyle(.white)
+                    }
                 }
             }
             .padding(7)
         }
-        .background(Color.black.opacity(0.42))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Color.black.opacity(0.46))
+        .clipShape(RoundedRectangle(cornerRadius: isFullscreenInstance ? 0 : 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(KTVTheme.cardBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: isFullscreenInstance ? 0 : 14, style: .continuous)
+                .stroke(isFullscreenInstance ? Color.clear : KTVTheme.cardBorder, lineWidth: 1)
         )
+        .onAppear {
+            smoothedAutoMidi = computeTargetAutoMidi(startT: startT, endT: endT)
+        }
+        .onChange(of: frames.count) { _, _ in
+            guard isAutoPitchCenter else { return }
+            let target = computeTargetAutoMidi(startT: startT, endT: endT)
+            if abs(target - smoothedAutoMidi) > 0.3 {
+                smoothedAutoMidi += (target - smoothedAutoMidi) * 0.22
+            }
+        }
         .onChange(of: isLive) { _, nowLive in
             if nowLive {
                 isFollowingLive = true
@@ -415,6 +528,9 @@ struct InteractivePitchTimelineView: View {
             isAutoPitchCenter = true
             let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
             viewportEndTime = max(visibleWindowSec, min(maxEnd, t + visibleWindowSec * 0.72))
+            let newEnd = viewportEndTime
+            let newStart = max(0.0, newEnd - visibleWindowSec)
+            smoothedAutoMidi = computeTargetAutoMidi(startT: newStart, endT: newEnd)
         }
         .onChange(of: playbackTime) { _, pt in
             guard let t = pt, dragStartEndTime == nil else { return }
@@ -423,10 +539,67 @@ struct InteractivePitchTimelineView: View {
                 let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
                 viewportEndTime = max(visibleWindowSec, min(maxEnd, t + visibleWindowSec * 0.72))
             }
+            if isAutoPitchCenter {
+                let target = computeTargetAutoMidi(startT: startT, endT: endT)
+                if abs(target - smoothedAutoMidi) > 0.3 {
+                    smoothedAutoMidi += (target - smoothedAutoMidi) * 0.22
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $showFullscreenModal) {
+            ZStack {
+                KTVTheme.backgroundGradient.ignoresSafeArea()
+                VStack(spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("全屏音高时间轴 · 自动追踪当前 Key")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            if let last = frames.last(where: { $0.isVoiced && $0.midi > 0 }) {
+                                let m = last.midi - Double(octaveShiftSemitones)
+                                Text("当前音高：\(PitchMath.midiToNoteName(m)) · \(String(format: "%.1f Hz", last.frequency)) · \(String(format: "%+.0f¢", PitchMath.centsFromNearestSemitone(m)))")
+                                    .font(.caption.monospacedDigit().bold())
+                                    .foregroundStyle(mineGold)
+                            } else {
+                                Text("支持上下拖动看 C1–E6 · 左右拖动回看历史")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button {
+                            showFullscreenModal = false
+                        } label: {
+                            Label("退出全屏", systemImage: "xmark.circle.fill")
+                                .font(.subheadline.bold())
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.white.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+
+                    InteractivePitchTimelineView(
+                        frames: frames,
+                        referenceFrames: referenceFrames,
+                        referenceNotes: referenceNotes,
+                        isLive: isLive,
+                        octaveShiftSemitones: octaveShiftSemitones,
+                        focusTime: focusTime,
+                        playbackTime: playbackTime,
+                        showOriginal: showOriginal,
+                        showMine: showMine,
+                        isFullscreenInstance: true
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
         }
     }
 
-    // MARK: - 视觉去毛刺平滑滤波（剔除 <50ms 噪点与跳变竖线，输出干净连续段）
+    // MARK: - 视觉去毛刺平滑滤波（保护短快音与花腔，剔除极端跳变毛刺）
     private func cleanSmoothSegments(
         source: [PitchFrame],
         startT: Double,
@@ -443,29 +616,28 @@ struct InteractivePitchTimelineView: View {
         for i in startIdx..<endIdx {
             let fr = source[i]
             guard fr.isVoiced && fr.midi > 0 else {
-                if cur.count >= 4 { rawSegments.append(cur) }
+                if cur.count >= 2 { rawSegments.append(cur) }
                 cur.removeAll(keepingCapacity: true)
                 continue
             }
             let m = fr.midi - shiftSemitones
             if let last = cur.last {
-                // 时间间隔过大或单帧突跳 > 2.5 半音（八度毛刺/辅音噪点）立即断开，绝不画杂乱竖线
-                if (fr.time - last.time) > 0.085 || abs(m - last.midi) > 2.5 {
-                    if cur.count >= 4 { rawSegments.append(cur) }
+                if (fr.time - last.time) > 0.13 || abs(m - last.midi) > 3.8 {
+                    if cur.count >= 2 { rawSegments.append(cur) }
                     cur.removeAll(keepingCapacity: true)
                 }
             }
             cur.append((fr.time, m))
         }
-        if cur.count >= 4 { rawSegments.append(cur) }
+        if cur.count >= 2 { rawSegments.append(cur) }
 
-        // 对每段做 5 点中值 + 轻度移动平均，让曲线丝滑干净
         return rawSegments.map { seg in
             let n = seg.count
+            guard n >= 3 else { return seg }
             var med = [Double](repeating: 0, count: n)
             for i in 0..<n {
-                let lo = max(0, i - 2)
-                let hi = min(n - 1, i + 2)
+                let lo = max(0, i - 1)
+                let hi = min(n - 1, i + 1)
                 let win = seg[lo...hi].map(\.midi).sorted()
                 med[i] = win[win.count / 2]
             }
@@ -519,12 +691,23 @@ struct InteractivePitchTimelineView: View {
         }
     }
 
-    private func drawPillBadge(in context: inout GraphicsContext, text: String, center: CGPoint, fill: Color) {
-        let rect = CGRect(x: center.x - 24, y: center.y - 8, width: 48, height: 16)
+    private func drawPillBadge(
+        in context: inout GraphicsContext,
+        text: String,
+        center: CGPoint,
+        fill: Color,
+        border: Color? = nil,
+        textColor: Color = .white,
+        width: CGFloat = 48
+    ) {
+        let rect = CGRect(x: center.x - width * 0.5, y: center.y - 8.5, width: width, height: 17)
         context.fill(Path(roundedRect: rect, cornerRadius: 5), with: .color(fill))
+        if let border {
+            context.stroke(Path(roundedRect: rect, cornerRadius: 5), with: .color(border), lineWidth: 1)
+        }
         let txt = Text(text)
             .font(.system(size: 9, weight: .bold, design: .monospaced))
-            .foregroundColor(.white)
+            .foregroundColor(textColor)
         context.draw(txt, at: center, anchor: .center)
     }
 

@@ -24,6 +24,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -106,6 +107,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
     private var vocalPlayer: MediaPlayer? = null
     private var livePlayer: MediaPlayer? = null
     private val pausedFlag = AtomicBoolean(false)
+    private val seekGeneration = AtomicInteger(0)
     private val capturedFrames = ArrayList<PitchFrame>()
 
     private val liveTempWavFile: File?
@@ -291,10 +293,13 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 timerJob = scope.launch {
                     while (isActive && _isPlayingSong.value) {
                         if (!pausedFlag.get()) {
-                            val posMs = runCatching { accPlayer?.currentPosition ?: 0 }.getOrDefault(0)
-                            val fallback = (System.currentTimeMillis() - wallStart) / 1000.0
-                            val t = if (posMs > 0) posMs / 1000.0 else min(fallback, 0.25)
-                            _currentTime.value = min(_songDuration.value, t)
+                            val posMs = runCatching { accPlayer?.currentPosition ?: -1 }.getOrDefault(-1)
+                            val t = if (posMs >= 0) {
+                                posMs / 1000.0
+                            } else {
+                                min((System.currentTimeMillis() - wallStart) / 1000.0, 0.25)
+                            }
+                            _currentTime.value = t.coerceIn(0.0, _songDuration.value)
                         }
                         delay(16L)
                     }
@@ -322,6 +327,27 @@ class AudioEngineController(private val cacheDir: File? = null) {
         runCatching { vocalPlayer?.start() }
         applyVolumes()
         applyPlaybackParams()
+    }
+
+    /** KTV 跟唱实时拖动进度条 / 音高卷帘横滑跳转（双轨同步跳转并重置时间戳避免倒跳卡死） */
+    fun seekSingAlong(targetSeconds: Double) {
+        val dur = _songDuration.value
+        val clamped = targetSeconds.coerceIn(0.0, max(0.0, dur - 0.1))
+        val prevTime = _currentTime.value
+        val targetMs = (clamped * 1000.0).toInt()
+
+        runCatching { accPlayer?.seekTo(targetMs) }
+        runCatching { vocalPlayer?.seekTo(targetMs) }
+        _currentTime.value = clamped
+
+        if (clamped < prevTime) {
+            val pruned = synchronized(capturedFrames) {
+                capturedFrames.removeAll { it.time > clamped }
+                capturedFrames.toList()
+            }
+            _pitchHistory.value = pruned
+        }
+        seekGeneration.incrementAndGet()
     }
 
     fun stop(): List<PitchFrame> {
@@ -401,14 +427,17 @@ class AudioEngineController(private val cacheDir: File? = null) {
             val wantAec = _routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value
             val tracker = RealtimePitchTracker(
                 frameSize = frameSize,
-                clarityThreshold = if (wantAec) 0.76 else 0.72,
-                rmsDbThreshold = if (wantAec) -36.0 else -44.0
+                minFrequency = 60.0,
+                maxFrequency = 1350.0,
+                clarityThreshold = if (wantAec) 0.56 else 0.52,
+                rmsDbThreshold = if (wantAec) -46.0 else -54.0
             )
             val readShortBuf = ShortArray(1024)
             val ring = FloatArray(frameSize * 4)
             var ringCount = 0
             var totalSamples = 0L
             var lastTs = -1.0
+            var localSeekGen = seekGeneration.get()
             val hopSec = hopSize.toDouble() / sampleRate.toDouble()
             val window = FloatArray(frameSize)
             var lastUiEmitMs = 0L
@@ -419,6 +448,14 @@ class AudioEngineController(private val cacheDir: File? = null) {
                     val read = recorder.read(readShortBuf, 0, readShortBuf.size)
                     if (read <= 0) continue
                     if (pausedFlag.get()) continue
+
+                    val curSeekGen = seekGeneration.get()
+                    if (curSeekGen != localSeekGen) {
+                        localSeekGen = curSeekGen
+                        tracker.resetState()
+                        ringCount = 0
+                        lastTs = _currentTime.value - 0.01
+                    }
 
                     if (wavRaf != null) {
                         val bb = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)

@@ -105,5 +105,27 @@ final class VocalScoringEngineTests: XCTestCase {
             config: ScoringConfig(allowOctaveShift: false)
         )
         XCTAssertLessThan(badReport.dimensions.pitch, 20.0)
+
+        // 4. 全民K歌式实时单句容错：+180ms 延迟且微偏 75 音分不应判 Miss，而应给 Great/Good
+        let delayedPhraseFrames = refFrames.compactMap { fr -> PitchFrame? in
+            guard fr.isVoiced && fr.time >= 0.5 && fr.time <= 2.5 else { return nil }
+            let shiftedM = fr.midi + 0.75
+            return PitchFrame(time: fr.time + 0.18, frequency: PitchMath.midiToFreq(shiftedM), midi: shiftedM, confidence: 0.85, rmsDb: -25, isVoiced: true)
+        }
+        let rt = VocalScoringEngine.evaluateRealtimePhrase(phrase: phrases[0], userFrames: delayedPhraseFrames)
+        XCTAssertNotEqual(rt.rating, "Miss")
+        XCTAssertGreaterThanOrEqual(rt.score, 65.0)
+
+        // 5. 高音弱假声 (-44 dBFS, 784 Hz = G5) 能被准确捕捉不漏录
+        let sr = 44_100.0
+        let falsettoHz = 784.0
+        var softSamples = [Float](repeating: 0, count: 2048)
+        for i in 0..<2048 {
+            softSamples[i] = 0.009 * sin(Float(2.0 * Double.pi * falsettoHz * Double(i) / sr))
+        }
+        let softTracker = RealtimePitchTracker(frameSize: 2048)
+        let softFrame = softTracker.detectSingleFrame(samples: softSamples, sampleRate: sr, timestamp: 0)
+        XCTAssertTrue(softFrame.isVoiced)
+        XCTAssertLessThan(abs(1200.0 * log2(softFrame.frequency / falsettoHz)), 8.0)
     }
 }

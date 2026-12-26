@@ -94,5 +94,22 @@ class VocalScoringEngineTest {
 
         val bad = VocalScoringEngine.evaluatePerformance(ref, offPitch, ScoringConfig(allowOctaveShift = false))
         assertTrue(bad.dimensions.pitch < 20.0)
+
+        // 全民K歌式实时单句容错：+180ms 延迟且偏 75 音分不应误判 Miss
+        val delayed = refFrames.filter { it.isVoiced && it.time in 0.5..2.5 }.map { fr ->
+            val m = fr.midi + 0.75
+            PitchFrame(fr.time + 0.18, PitchMath.midiToFreq(m), m, 0.85, -25.0, true)
+        }
+        val (rtScore, rtRating) = VocalScoringEngine.evaluateRealtimePhrase(phrases[0], delayed)
+        assertTrue("Expected non-Miss, got $rtRating ($rtScore)", rtRating != "Miss" && rtScore >= 65.0)
+
+        // 高音弱假声 (-44 dBFS, 784 Hz = G5) 稳定捕捉不漏录
+        val sr = 44_100.0
+        val falsettoHz = 784.0
+        val soft = FloatArray(2048) { i -> (0.009 * sin(2.0 * PI * falsettoHz * i / sr)).toFloat() }
+        val softTracker = RealtimePitchTracker(frameSize = 2048)
+        val softFr = softTracker.detectSingleFrame(soft, sr, 0.0)
+        assertTrue("Expected soft falsetto voiced", softFr.isVoiced)
+        assertTrue(abs(1200.0 * log2(softFr.frequency / falsettoHz)) < 8.0)
     }
 }

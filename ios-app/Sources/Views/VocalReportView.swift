@@ -511,6 +511,7 @@ struct VocalReportView: View {
         case "Perfect": return KTVTheme.neonGreen
         case "Great": return KTVTheme.neonCyan
         case "Good": return KTVTheme.neonAmber
+        case "OK": return Color(red: 0.99, green: 0.57, blue: 0.24)
         default: return KTVTheme.neonRed
         }
     }

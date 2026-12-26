@@ -477,11 +477,11 @@ public enum LRCParser {
         for i in 0..<nonEmpty.count {
             let cur = nonEmpty[i]
             let charCount = cur.text.filter { !$0.isWhitespace }.count
-            // 按字数合理估算单句最长演唱时长（中文约 0.48s/字 + 2.0s 长音余量，上限 9.5s）
-            let estMaxSingDur = max(2.4, min(9.5, Double(charCount) * 0.48 + 2.0))
+            // 留足长假声拖音/转音/气声尾音余量（绝不提前截断假声长音！）
+            let estMaxSingDur = max(4.2, min(14.5, Double(charCount) * 0.65 + 3.4))
             let nextTime = (i + 1 < nonEmpty.count) ? nonEmpty[i + 1].time : duration
-            let wStart = max(0.0, cur.time - 0.35)
-            let wEnd = min(duration, min(nextTime + 0.15, cur.time + estMaxSingDur))
+            let wStart = max(0.0, cur.time - 0.60)
+            let wEnd = min(duration, min(nextTime + 0.45, cur.time + estMaxSingDur))
             if wEnd > wStart {
                 rawWindows.append((wStart, wEnd))
             }
@@ -490,7 +490,7 @@ public enum LRCParser {
         // 合并相邻或重叠的演唱窗口
         var merged: [(start: Double, end: Double)] = []
         for w in rawWindows {
-            if let last = merged.last, w.start <= last.end + 0.4 {
+            if let last = merged.last, w.start <= last.end + 0.85 {
                 merged[merged.count - 1].end = max(last.end, w.end)
             } else {
                 merged.append(w)

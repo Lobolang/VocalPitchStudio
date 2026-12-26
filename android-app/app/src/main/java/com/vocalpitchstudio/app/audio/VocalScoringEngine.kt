@@ -11,9 +11,11 @@ import com.vocalpitchstudio.app.model.VocalReport
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -32,11 +34,13 @@ data class ScoringConfig(
 object VocalScoringEngine {
 
     fun centErrorToScore(absCents: Double): Double = when {
-        absCents <= 25.0 -> 100.0
-        absCents <= 50.0 -> 100.0 - (absCents - 25.0) * (20.0 / 25.0)
-        absCents <= 100.0 -> 80.0 - (absCents - 50.0) * (45.0 / 50.0)
-        absCents <= 150.0 -> 35.0 - (absCents - 100.0) * (35.0 / 50.0)
-        else -> 0.0
+        absCents <= 20.0 -> 100.0
+        absCents <= 45.0 -> 100.0 - (absCents - 20.0) * (4.0 / 25.0)
+        absCents <= 90.0 -> 96.0 - (absCents - 45.0) * (16.0 / 45.0)
+        absCents <= 150.0 -> 80.0 - (absCents - 90.0) * (25.0 / 60.0)
+        absCents <= 220.0 -> 55.0 - (absCents - 150.0) * (35.0 / 70.0)
+        absCents <= 270.0 -> 20.0 - (absCents - 220.0) * (15.0 / 50.0)
+        else -> max(0.0, 5.0 - (absCents - 270.0) * 0.05)
     }
 
     fun scoreToGrade(total: Double): String = when {
@@ -48,35 +52,89 @@ object VocalScoringEngine {
         else -> "C"
     }
 
-    fun phraseScoreToRating(score: Double): String = when {
-        score >= 88.0 -> "Perfect"
-        score >= 75.0 -> "Great"
-        score >= 60.0 -> "Good"
+    fun phraseScoreToRating(score: Double, coverage: Double = 1.0): String = when {
+        coverage < 0.16 -> "Miss"
+        score >= 85.0 -> "Perfect"
+        score >= 70.0 -> "Great"
+        score >= 52.0 -> "Good"
+        score >= 28.0 -> "OK"
         else -> "Miss"
     }
 
+    /**
+     * 全民K歌式实时单句结算：
+     * - ±250ms 自动时间对齐（消除蓝牙/外放延迟和轻微抢拖拍导致的误判 Miss）
+     * - 剔除起音/辅音最差 15% 瞬态帧 + 八度适配 + 音准/节奏/参与度综合判定
+     */
     fun evaluateRealtimePhrase(
         phrase: VocalPhrase,
         userFrames: List<PitchFrame>,
         keyTranspose: Double = 0.0,
         allowOctaveShift: Boolean = true
     ): Pair<Double, String> {
-        val inRange = userFrames.filter { it.isVoiced && it.midi > 0 && it.time in phrase.startTime..phrase.endTime }
-        if (inRange.isEmpty() || phrase.notes.isEmpty()) return 0.0 to "Miss"
+        val searchStart = phrase.startTime - 0.30
+        val searchEnd = phrase.endTime + 0.30
+        val inRange = userFrames.filter { it.isVoiced && it.midi > 0 && it.time in searchStart..searchEnd }
+        if (inRange.size < 3 || phrase.notes.isEmpty()) return 0.0 to "Miss"
 
-        val scores = ArrayList<Double>()
-        for (fr in inRange) {
-            val note = phrase.notes.firstOrNull { fr.time in it.startTime..it.endTime } ?: continue
-            val target = note.midiPitch + keyTranspose
-            var diff = abs(fr.midi - target)
-            if (allowOctaveShift) {
-                diff = min(diff, min(abs(fr.midi - 12 - target), abs(fr.midi + 12 - target)))
+        val totalNoteDur = max(0.20, phrase.notes.sumOf { max(0.05, it.endTime - it.startTime) })
+        val shifts = doubleArrayOf(-0.25, -0.20, -0.15, -0.10, -0.05, 0.0, 0.05, 0.10, 0.15, 0.20, 0.25)
+
+        var bestScore = 0.0
+        var bestCoverage = 0.0
+
+        for (dt in shifts) {
+            val frameScores = ArrayList<Double>()
+            val hitNotes = HashSet<Int>()
+            for (fr in inRange) {
+                val adjTime = fr.time - dt
+                var matchedIdx = -1
+                var bestDist = 0.11
+                for (nIdx in phrase.notes.indices) {
+                    val note = phrase.notes[nIdx]
+                    if (adjTime in note.startTime..note.endTime) {
+                        matchedIdx = nIdx
+                        break
+                    }
+                    val edgeDist = if (adjTime < note.startTime) note.startTime - adjTime else adjTime - note.endTime
+                    if (edgeDist < bestDist) {
+                        bestDist = edgeDist
+                        matchedIdx = nIdx
+                    }
+                }
+                if (matchedIdx < 0) continue
+                hitNotes.add(matchedIdx)
+                val target = phrase.notes[matchedIdx].midiPitch + keyTranspose
+                var diff = abs(fr.midi - target)
+                if (allowOctaveShift) {
+                    diff = min(diff, min(abs(fr.midi - 12 - target), abs(fr.midi + 12 - target)))
+                }
+                frameScores.add(centErrorToScore(diff * 100.0))
             }
-            scores.add(centErrorToScore(diff * 100.0))
+            if (frameScores.isEmpty()) continue
+
+            val sorted = frameScores.sortedDescending()
+            val keepN = max(1, ceil(sorted.size * 0.85).toInt())
+            val trimmedPitch = sorted.take(keepN).average()
+
+            val expectedFrames = max(4.0, totalNoteDur / 0.012)
+            val frameCov = min(1.0, frameScores.size / expectedFrames)
+            val noteCov = hitNotes.size.toDouble() / phrase.notes.size
+            val coverage = max(frameCov, noteCov * 0.85)
+
+            val rhythmScore = max(58.0, 100.0 - abs(dt) * 145.0)
+            val partScore = min(100.0, 55.0 + coverage * 45.0)
+            val blended = 0.62 * trimmedPitch + 0.23 * rhythmScore + 0.15 * partScore
+            val covFactor = if (coverage < 0.35) (coverage / 0.35).pow(0.65) else 1.0
+            val cand = blended * covFactor
+            if (cand > bestScore) {
+                bestScore = cand
+                bestCoverage = coverage
+            }
         }
-        if (scores.isEmpty()) return 0.0 to "Miss"
-        val avg = round1(scores.average())
-        return avg to phraseScoreToRating(avg)
+
+        val rounded = round1(bestScore)
+        return rounded to phraseScoreToRating(rounded, bestCoverage)
     }
 
     fun evaluatePerformance(
@@ -358,7 +416,10 @@ object VocalScoringEngine {
             )
         }
         val both = indices.filter { refV[it] && usrV[it] }
-        val coverage = both.size.toDouble() / refCount
+        val userAny = indices.count { usrV[it] }
+        val rawOverlapCov = both.size.toDouble() / refCount
+        val softVoicedCov = min(1.0, userAny.toDouble() / refCount)
+        val coverage = max(rawOverlapCov, softVoicedCov * 0.78)
         val nonTrans = both.filter { times[it] >= phrase.startTime + transientIgnoreSec }
         val evalIdx = if (nonTrans.size >= 3) nonTrans else both
 
@@ -368,7 +429,9 @@ object VocalScoringEngine {
         if (evalIdx.isNotEmpty()) {
             val signed = evalIdx.map { (usrM[it] - refM[it]) * 100.0 }
             val absC = signed.map { abs(it) }
-            pitchScore = absC.map { centErrorToScore(it) }.average()
+            val sortedScores = absC.map { centErrorToScore(it) }.sortedDescending()
+            val keepN = max(1, ceil(sortedScores.size * 0.88).toInt())
+            pitchScore = sortedScores.take(keepN).average()
             meanCent = absC.average()
             signedBias = signed.average()
         } else {
@@ -421,27 +484,27 @@ object VocalScoringEngine {
         }
 
         val raw = 0.55 * pitchScore + 0.25 * rhythmScore + 0.20 * stabScore
-        val covFactor = if (coverage < 0.72) min(1.0, coverage / 0.72) else 1.0
+        val covFactor = if (coverage < 0.48) min(1.0, (coverage / 0.48).pow(0.72)) else 1.0
         val finalScore = round1(raw * covFactor)
 
         val tips = ArrayList<String>()
-        if (coverage < 0.45) {
+        if (coverage < 0.25) {
             tips.add("漏唱较多")
         } else {
             when {
-                meanCent <= 25 -> tips.add("音准精准")
-                signedBias > 28 -> tips.add("音高偏高约 ${abs(signedBias).toInt()} 音分")
-                signedBias < -28 -> tips.add("音高偏低约 ${abs(signedBias).toInt()} 音分")
+                meanCent <= 42 -> tips.add("音准精准")
+                signedBias > 35 -> tips.add("音高偏高约 ${abs(signedBias).toInt()} 音分")
+                signedBias < -35 -> tips.add("音高偏低约 ${abs(signedBias).toInt()} 音分")
                 else -> tips.add("音高波动略大")
             }
-            if (onsetMs < -85) tips.add("进唱抢拍 ${abs(onsetMs).toInt()}ms")
-            else if (onsetMs > 85) tips.add("进唱拖拍 ${abs(onsetMs).toInt()}ms")
+            if (onsetMs < -95) tips.add("进唱抢拍 ${abs(onsetMs).toInt()}ms")
+            else if (onsetMs > 95) tips.add("进唱拖拍 ${abs(onsetMs).toInt()}ms")
             if (stabScore < 68) tips.add("长音气息略晃")
         }
 
         return PhraseEvaluation(
             phrase.index, phrase.startTime, phrase.endTime, phrase.lyric,
-            finalScore, phraseScoreToRating(finalScore),
+            finalScore, phraseScoreToRating(finalScore, coverage),
             round1(pitchScore), round1(rhythmScore), round1(stabScore),
             round1(meanCent), round1(signedBias), round1(onsetMs),
             round(coverage * 1000.0) / 1000.0,

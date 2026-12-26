@@ -163,7 +163,8 @@ public final class SongLibraryStore {
                 analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
                     analysis.phrases,
                     lrc: embedded,
-                    duration: analysis.duration
+                    duration: analysis.duration,
+                    isAiSeparated: analysis.separationMode == "ai_mdx"
                 )
                 let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
                 try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
@@ -207,7 +208,8 @@ public final class SongLibraryStore {
                 analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
                     analysis.phrases,
                     lrc: lrc,
-                    duration: analysis.duration
+                    duration: analysis.duration,
+                    isAiSeparated: analysis.separationMode == "ai_mdx"
                 )
                 let jsonURL = songDirectory(for: song.id).appendingPathComponent("reference_analysis.json")
                 try JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
@@ -293,7 +295,7 @@ public final class SongLibraryStore {
 
             if let lrc = existingLrc, !lrc.lines.isEmpty {
                 analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
-                    analysis.phrases, lrc: lrc, duration: analysis.duration
+                    analysis.phrases, lrc: lrc, duration: analysis.duration, isAiSeparated: analysis.separationMode == "ai_mdx"
                 )
                 let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
                 try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)

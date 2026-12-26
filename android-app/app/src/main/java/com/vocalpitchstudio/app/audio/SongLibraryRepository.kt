@@ -141,7 +141,9 @@ class SongLibraryRepository(private val context: Context) {
             lyricsFile(song.id).writeText(LRCParser.serialize(lrc))
 
             loadAnalysis(song.id)?.let { analysis ->
-                val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc, analysis.duration)
+                val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(
+                    analysis.phrases, lrc, analysis.duration, isAiSeparated = analysis.separationMode == "ai_mdx"
+                )
                 val updated = analysis.copy(phrases = updatedPhrases)
                 File(songDir(song.id), "reference_analysis.json").writeText(gson.toJson(updated))
             }
@@ -240,7 +242,9 @@ class SongLibraryRepository(private val context: Context) {
         if (lrc == null || lrc.lines.isEmpty()) return@withContext false
         lyricsFile(song.id).writeText(LRCParser.serialize(lrc))
         loadAnalysis(song.id)?.let { analysis ->
-            val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc, analysis.duration)
+            val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(
+                analysis.phrases, lrc, analysis.duration, isAiSeparated = analysis.separationMode == "ai_mdx"
+            )
             File(songDir(song.id), "reference_analysis.json").writeText(gson.toJson(analysis.copy(phrases = updatedPhrases)))
         }
         val updatedPkg = song.copy(

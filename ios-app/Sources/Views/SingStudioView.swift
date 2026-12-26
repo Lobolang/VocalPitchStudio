@@ -27,6 +27,10 @@ struct SingStudioView: View {
     @State private var comboCount: Int = 0
     @State private var tempReviewAudioURL: URL?
     @State private var finishedReport: VocalReport?
+    @State private var isDraggingSlider: Bool = false
+    @State private var sliderTime: Double = 0.0
+    @State private var showFullscreenRoll: Bool = false
+    @State private var showLyricJumpSheet: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -40,15 +44,20 @@ struct SingStudioView: View {
                     // 2. 同步歌词显示区（MP3 内嵌歌词 / .lrc / 乐句提示）
                     lyricsPanel
 
-                    // 3. 60/120fps KTV 音高卷帘（含左侧 Y 轴 C1~C6 刻度）+ 单句评级悬浮徽章
-                    ZStack(alignment: .topTrailing) {
+                    // 3. 60/120fps KTV 音高卷帘（高亮当前 Key + 自动追音 + 左右滑进度 + 一键全屏）
+                    ZStack(alignment: .topLeading) {
                         let allNotes = analysis?.phrases.flatMap(\.notes) ?? []
+                        let totalDur = audio.songDuration > 0 ? audio.songDuration : song.duration
                         PitchRollCanvasView(
                             notes: allNotes,
                             userFrames: audio.livePitchHistory,
-                            currentTime: audio.currentTime,
+                            currentTime: isDraggingSlider ? sliderTime : audio.currentTime,
+                            duration: totalDur,
                             keyTransposeSemitones: Double(audio.pitchShiftSemitones),
-                            allowOctaveShift: allowOctaveShift
+                            allowOctaveShift: allowOctaveShift,
+                            isFullscreen: false,
+                            onSeek: { target in performSeek(to: target) },
+                            onToggleFullscreen: { showFullscreenRoll = true }
                         )
                         .frame(maxHeight: 225)
 
@@ -59,9 +68,10 @@ struct SingStudioView: View {
                                 .padding(.vertical, 6)
                                 .background(KTVTheme.neonAmber.opacity(0.9), in: Capsule())
                                 .foregroundStyle(.black)
-                                .padding(10)
+                                .padding(.leading, 50)
+                                .padding(.top, 8)
                         } else if let rating = livePhraseRating {
-                            VStack(alignment: .trailing, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(rating)
                                     .font(.title3.weight(.black))
                                     .foregroundStyle(ratingColor(rating))
@@ -74,10 +84,11 @@ struct SingStudioView: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.white.opacity(0.8))
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
                             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                            .padding(10)
+                            .padding(.leading, 50)
+                            .padding(.top, 8)
                             .transition(.scale.combined(with: .opacity))
                         }
                     }
@@ -125,11 +136,20 @@ struct SingStudioView: View {
                 }
             }
             .onChange(of: audio.currentTime) { _, newTime in
+                if !isDraggingSlider {
+                    sliderTime = newTime
+                }
                 guard !audio.isPaused else { return }
                 checkPhraseCompletion(at: newTime)
                 if audio.isPlayingSong && audio.songDuration > 1.0 && newTime >= audio.songDuration - 0.15 {
                     finishAndGenerateReport()
                 }
+            }
+            .fullScreenCover(isPresented: $showFullscreenRoll) {
+                fullscreenKTVView
+            }
+            .sheet(isPresented: $showLyricJumpSheet) {
+                lyricJumpSheetView
             }
             .fileImporter(
                 isPresented: $showLRCImporter,
@@ -311,16 +331,65 @@ struct SingStudioView: View {
             }
             .frame(maxWidth: .infinity)
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if (lyrics?.lines.isEmpty == false) || (analysis?.phrases.isEmpty == false) {
+                showLyricJumpSheet = true
+            }
+        }
     }
 
     private var progressBar: some View {
-        VStack(spacing: 4) {
-            ProgressView(value: audio.songDuration > 0 ? audio.currentTime / audio.songDuration : 0)
+        let totalDur = max(1.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+        let shownTime = isDraggingSlider ? sliderTime : audio.currentTime
+        return VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Button {
+                    performSeek(to: max(0.0, shownTime - 10.0))
+                } label: {
+                    Text("-10s")
+                        .font(.caption2.bold().monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { min(totalDur, max(0, shownTime)) },
+                        set: { newVal in
+                            sliderTime = newVal
+                        }
+                    ),
+                    in: 0...totalDur,
+                    onEditingChanged: { editing in
+                        isDraggingSlider = editing
+                        if !editing {
+                            performSeek(to: sliderTime)
+                        }
+                    }
+                )
                 .tint(KTVTheme.neonPink)
+
+                Button {
+                    performSeek(to: min(totalDur - 0.2, shownTime + 10.0))
+                } label: {
+                    Text("+10s")
+                        .font(.caption2.bold().monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+            }
             HStack {
-                Text(formatTime(audio.currentTime))
+                Text(formatTime(shownTime))
                 Spacer()
-                Text(formatTime(audio.songDuration > 0 ? audio.songDuration : song.duration))
+                Text(isDraggingSlider ? "松手跳转到 \(formatTime(sliderTime))" : "拖动进度条 / 点歌词选句跳转")
+                    .foregroundStyle(isDraggingSlider ? KTVTheme.neonAmber : .secondary)
+                Spacer()
+                Text(formatTime(totalDur))
             }
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
@@ -495,6 +564,144 @@ struct SingStudioView: View {
         }
     }
 
+    private func performSeek(to targetSeconds: Double) {
+        let dur = max(1.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+        let clamped = max(0.0, min(dur - 0.15, targetSeconds))
+        sliderTime = clamped
+        if audio.isPlayingSong {
+            audio.seekSingAlong(to: clamped)
+        } else {
+            audio.currentTime = clamped
+        }
+        // 同步更新已评分乐句索引，避免快进触发漏唱 Miss、回退后可重新打分
+        if let phrases = analysis?.phrases {
+            lastScoredPhraseIndex = phrases.last(where: { $0.endTime <= clamped + 0.05 })?.index ?? -1
+        }
+        livePhraseRating = nil
+    }
+
+    private var fullscreenKTVView: some View {
+        let allNotes = analysis?.phrases.flatMap(\.notes) ?? []
+        let totalDur = max(1.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+        return ZStack {
+            KTVTheme.backgroundGradient.ignoresSafeArea()
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(song.title)
+                            .font(.headline)
+                            .lineLimit(1)
+                        Text(audio.currentPitchFrame.isVoiced
+                             ? "当前 Key：\(PitchMath.midiToNoteName(audio.currentPitchFrame.midi)) (\(String(format: "%+.0f¢", PitchMath.centsFromNearestSemitone(audio.currentPitchFrame.midi))))"
+                             : "全屏跟唱 · 唱高唱低自动追随 Key")
+                            .font(.caption.bold().monospacedDigit())
+                            .foregroundStyle(Color(red: 0.98, green: 0.80, blue: 0.08))
+                    }
+                    Spacer()
+                    if let rating = livePhraseRating {
+                        Text("\(rating) \(Int(livePhraseScore))")
+                            .font(.subheadline.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(ratingColor(rating).opacity(0.22), in: Capsule())
+                            .foregroundStyle(ratingColor(rating))
+                    }
+                    Button {
+                        showFullscreenRoll = false
+                    } label: {
+                        Label("退出全屏", systemImage: "xmark.circle.fill")
+                            .font(.subheadline.bold())
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+
+                if let lrc = lyrics, !lrc.lines.isEmpty {
+                    let activeIdx = lrc.activeLineIndex(at: audio.currentTime)
+                    let curLine = activeIdx.map { lrc.lines[$0].text } ?? "♪ 准备进唱 ♪"
+                    Text(curLine)
+                        .font(.title3.bold())
+                        .foregroundStyle(KTVTheme.accentGradient)
+                        .lineLimit(1)
+                        .padding(.horizontal, 14)
+                }
+
+                PitchRollCanvasView(
+                    notes: allNotes,
+                    userFrames: audio.livePitchHistory,
+                    currentTime: isDraggingSlider ? sliderTime : audio.currentTime,
+                    duration: totalDur,
+                    keyTransposeSemitones: Double(audio.pitchShiftSemitones),
+                    allowOctaveShift: allowOctaveShift,
+                    isFullscreen: true,
+                    onSeek: { target in performSeek(to: target) },
+                    onToggleFullscreen: { showFullscreenRoll = false }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                progressBar
+                    .padding(.horizontal, 14)
+                actionButtons
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+            }
+        }
+    }
+
+    private var lyricJumpSheetView: some View {
+        NavigationStack {
+            List {
+                if let lrc = lyrics, !lrc.lines.isEmpty {
+                    ForEach(Array(lrc.lines.enumerated()), id: \.offset) { _, line in
+                        if !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button {
+                                performSeek(to: max(0.0, line.time - 0.3))
+                                showLyricJumpSheet = false
+                            } label: {
+                                HStack {
+                                    Text(formatTime(line.time))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(KTVTheme.neonCyan)
+                                        .frame(width: 44, alignment: .leading)
+                                    Text(line.text)
+                                        .foregroundStyle(.primary)
+                                }
+                            }
+                        }
+                    }
+                } else if let phrases = analysis?.phrases {
+                    ForEach(phrases) { ph in
+                        Button {
+                            performSeek(to: max(0.0, ph.startTime - 0.3))
+                            showLyricJumpSheet = false
+                        } label: {
+                            HStack {
+                                Text(formatTime(ph.startTime))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(KTVTheme.neonCyan)
+                                    .frame(width: 44, alignment: .leading)
+                                Text("第 \(ph.index + 1) 乐句")
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("点击歌词跳转进度")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showLyricJumpSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
     private func checkPhraseCompletion(at time: Double) {
         guard let phrases = analysis?.phrases else { return }
         if let completed = phrases.last(where: { $0.endTime <= time - 0.1 && $0.index > lastScoredPhraseIndex }) {
@@ -508,7 +715,7 @@ struct SingStudioView: View {
             withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
                 livePhraseScore = res.score
                 livePhraseRating = res.rating
-                if res.rating == "Perfect" || res.rating == "Great" {
+                if res.rating == "Perfect" || res.rating == "Great" || res.rating == "Good" {
                     comboCount += 1
                 } else {
                     comboCount = 0
@@ -540,6 +747,7 @@ struct SingStudioView: View {
         case "Perfect": return KTVTheme.neonGreen
         case "Great": return KTVTheme.neonCyan
         case "Good": return KTVTheme.neonAmber
+        case "OK": return Color(red: 0.99, green: 0.57, blue: 0.24)
         default: return KTVTheme.neonRed
         }
     }

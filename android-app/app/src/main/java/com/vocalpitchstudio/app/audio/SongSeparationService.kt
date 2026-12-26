@@ -113,7 +113,7 @@ object SongSeparationService {
             val duration = totalFrames.toDouble() / sampleRate.toDouble()
             val f0Hop = max(1, (sampleRate * 0.01).roundToInt())
             val f0HopSec = f0Hop.toDouble() / sampleRate.toDouble()
-            val adaptiveRms = computeAdaptiveThresholdFromEnv(stats.vocBlockDbs, vocGain)
+            val adaptiveRms = computeAdaptiveThresholdFromEnv(stats.vocBlockDbs, vocGain, isAiSeparated = usedAi)
             val rawFrames = extractF0StreamingFromWav(
                 vocalsWav = vocalsWav,
                 sampleRate = sampleRate,
@@ -122,7 +122,8 @@ object SongSeparationService {
                 vocalDominanceEnv = stats.vocalDomRatio,
                 envBlockSec = 0.04,
                 duration = duration,
-                lrc = preEmbeddedLrc
+                lrc = preEmbeddedLrc,
+                isAiSeparated = usedAi
             )
 
             onProgress(SeparationProgress("正在切分乐句并匹配同步歌词...", 0.92f))
@@ -133,7 +134,7 @@ object SongSeparationService {
                 LRCParser.extractEmbeddedLyrics(sourceFile, rawPhrases, duration)
                     ?: LRCParser.fetchOnlineLyrics(title, duration)
             }
-            val finalPhrases = filterPhrasesWithLyrics(rawPhrases, finalLrc, duration)
+            val finalPhrases = filterPhrasesWithLyrics(rawPhrases, finalLrc, duration, isAiSeparated = usedAi)
 
             val analysis = ReferenceAnalysis(
                 songId = songId,
@@ -778,7 +779,7 @@ object SongSeparationService {
         }
     }
 
-    /** 流式读取 vocals.wav 提取 F0 音高轨（三段全过滤：前奏 + 中间间奏 + 尾奏绝不生成跟唱条） */
+    /** 流式读取 vocals.wav 提取 F0 音高轨（过滤纯背景音乐同时完整保留假声、弱气声与桥段哼唱） */
     private fun extractF0StreamingFromWav(
         vocalsWav: File,
         sampleRate: Int,
@@ -787,12 +788,15 @@ object SongSeparationService {
         vocalDominanceEnv: FloatArray,
         envBlockSec: Double,
         duration: Double,
-        lrc: LRCLyrics?
+        lrc: LRCLyrics?,
+        isAiSeparated: Boolean = false
     ): List<PitchFrame> {
         val frameSize = 2048
         val tracker = RealtimePitchTracker(
             frameSize = frameSize,
-            clarityThreshold = 0.75,
+            minFrequency = 65.0,
+            maxFrequency = 1380.0,
+            clarityThreshold = if (isAiSeparated) 0.54 else 0.62,
             rmsDbThreshold = rmsDbThreshold
         )
         val activeWindows = LRCParser.vocalActiveWindows(lrc, duration)
@@ -830,9 +834,27 @@ object SongSeparationService {
 
                         val envIdx = (centerTime / envBlockSec).toInt().coerceIn(0, vocalDominanceEnv.lastIndex)
                         val domRatio = vocalDominanceEnv[envIdx]
-                        val outsideVocalWindow = activeWindows.isNotEmpty() && activeWindows.none { centerTime in it.first..it.second }
-                        val lowInstrument = rawFrame.frequency < 105.0
-                        val finalFrame = if (rawFrame.isVoiced && (outsideVocalWindow || domRatio < 0.26f || lowInstrument)) {
+                        val inLyricWindow = activeWindows.isEmpty() || activeWindows.any { centerTime in it.first..it.second }
+                        val lowInstrument = rawFrame.frequency < 72.0
+                        val shouldDrop = if (!rawFrame.isVoiced) {
+                            false
+                        } else if (lowInstrument) {
+                            true
+                        } else if (isAiSeparated) {
+                            if (inLyricWindow) {
+                                domRatio < 0.035f
+                            } else {
+                                !(domRatio >= 0.08f && rawFrame.rmsDb >= rmsDbThreshold + 4.0 && rawFrame.confidence >= 0.62)
+                            }
+                        } else {
+                            if (!inLyricWindow) {
+                                true
+                            } else {
+                                val minRatio = if (activeWindows.isEmpty()) 0.22f else 0.14f
+                                domRatio < minRatio
+                            }
+                        }
+                        val finalFrame = if (shouldDrop) {
                             rawFrame.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
                         } else {
                             rawFrame
@@ -850,12 +872,16 @@ object SongSeparationService {
         return frames
     }
 
-    private fun computeAdaptiveThresholdFromEnv(blockDbs: DoubleArray, gain: Float): Double {
-        if (blockDbs.size < 5) return -42.0
+    private fun computeAdaptiveThresholdFromEnv(blockDbs: DoubleArray, gain: Float, isAiSeparated: Boolean = false): Double {
+        if (blockDbs.size < 5) return if (isAiSeparated) -46.0 else -42.0
         val gainDb = 20.0 * log10(max(1.0, gain.toDouble()))
         val sorted = blockDbs.map { min(0.0, it + gainDb) }.sorted()
         val p95 = sorted[min(sorted.lastIndex, (sorted.size * 0.95).toInt())]
-        return (p95 - 22.0).coerceIn(-42.0, -20.0)
+        return if (isAiSeparated) {
+            (p95 - 34.0).coerceIn(-48.0, -30.0)
+        } else {
+            (p95 - 28.0).coerceIn(-45.0, -26.0)
+        }
     }
 
     private fun estimateBpmFromEnv(envs: DoubleArray, blockSec: Double): Double {
@@ -881,19 +907,29 @@ object SongSeparationService {
         return round((60.0 * fps / max(1, bestLag)) * 10.0) / 10.0
     }
 
-    fun filterPhrasesWithLyrics(phrases: List<VocalPhrase>, lrc: LRCLyrics?, duration: Double = 600.0): List<VocalPhrase> {
+    fun filterPhrasesWithLyrics(
+        phrases: List<VocalPhrase>,
+        lrc: LRCLyrics?,
+        duration: Double = 600.0,
+        isAiSeparated: Boolean = false
+    ): List<VocalPhrase> {
         val windows = LRCParser.vocalActiveWindows(lrc, duration)
         if (windows.isEmpty() || lrc == null) return phrases
+        val firstWindowStart = windows.firstOrNull()?.start ?: 0.0
         val kept = ArrayList<VocalPhrase>()
         for (ph in phrases) {
             val validNotes = ph.notes.filter { nb ->
                 val mid = 0.5 * (nb.startTime + nb.endTime)
-                windows.any { mid in it.first..it.second }
+                if (windows.any { mid in it.first..it.second }) {
+                    true
+                } else {
+                    isAiSeparated && nb.startTime >= max(0.0, firstWindowStart - 0.8) && nb.confidence >= 0.66
+                }
             }
             if (validNotes.isEmpty()) continue
             val sT = validNotes.first().startTime
             val eT = validNotes.last().endTime
-            if (eT - sT < 0.40) continue
+            if (eT - sT < 0.35) continue
             kept.add(
                 VocalPhrase(
                     index = kept.size,

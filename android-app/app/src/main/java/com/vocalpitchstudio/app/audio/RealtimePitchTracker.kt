@@ -13,10 +13,10 @@ import kotlin.math.sqrt
  */
 class RealtimePitchTracker(
     val frameSize: Int = 2048,
-    private val minFrequency: Double = 75.0,
-    private val maxFrequency: Double = 1150.0,
-    private val clarityThreshold: Double = 0.72,
-    private val rmsDbThreshold: Double = -45.0
+    private val minFrequency: Double = 60.0,
+    private val maxFrequency: Double = 1350.0,
+    private val clarityThreshold: Double = 0.56,
+    private val rmsDbThreshold: Double = -52.0
 ) {
     private val fftLength: Int = run {
         var n = 1
@@ -35,10 +35,18 @@ class RealtimePitchTracker(
     }
 
     fun processRealtimeFrame(samples: FloatArray, sampleRate: Double, timestamp: Double): PitchFrame {
-        var frame = detectSingleFrame(samples, sampleRate, timestamp)
+        val isContinuing = prevMidi != null && unvoicedGap <= 4
+        var frame = detectSingleFrame(
+            samples = samples,
+            sampleRate = sampleRate,
+            timestamp = timestamp,
+            hintMidi = if (isContinuing) prevMidi else null,
+            clarityBonus = if (isContinuing) -0.08 else 0.0,
+            rmsBonusDb = if (isContinuing) -4.0 else 0.0
+        )
         if (!frame.isVoiced || frame.midi <= 0.0) {
             unvoicedGap += 1
-            if (unvoicedGap > 6) {
+            if (unvoicedGap > 8) {
                 prevMidi = null
                 recentMidis.clear()
             }
@@ -48,10 +56,10 @@ class RealtimePitchTracker(
         val prev = prevMidi
         if (prev != null && unvoicedGap <= 4) {
             val diff = frame.midi - prev
-            if (abs(diff - 12.0) < 1.2 && frame.confidence < 0.95) {
+            if (abs(diff - 12.0) < 1.3 && frame.confidence < 0.94) {
                 val fixed = frame.midi - 12.0
                 frame = frame.copy(midi = fixed, frequency = PitchMath.midiToFreq(fixed))
-            } else if (abs(diff + 12.0) < 1.2 && frame.confidence < 0.95) {
+            } else if (abs(diff + 12.0) < 1.3 && frame.confidence < 0.94) {
                 val fixed = frame.midi + 12.0
                 frame = frame.copy(midi = fixed, frequency = PitchMath.midiToFreq(fixed))
             }
@@ -69,33 +77,39 @@ class RealtimePitchTracker(
         return frame
     }
 
-    fun detectSingleFrame(samples: FloatArray, sampleRate: Double, timestamp: Double): PitchFrame {
+    fun detectSingleFrame(
+        samples: FloatArray,
+        sampleRate: Double,
+        timestamp: Double,
+        hintMidi: Double? = null,
+        clarityBonus: Double = 0.0,
+        rmsBonusDb: Double = 0.0
+    ): PitchFrame {
         val n = min(samples.size, frameSize)
         if (n < 256) return PitchFrame(timestamp, 0.0, 0.0, 0.0, -90.0, false)
 
-        var sumSq = 0.0
-        var sum = 0.0
-        for (i in 0 until n) {
-            val v = samples[i].toDouble()
-            sum += v
-            sumSq += v * v
-        }
-        val rmsDb = 20.0 * log10(sqrt(sumSq / n + 1e-12) + 1e-12)
-        if (rmsDb < rmsDbThreshold) {
-            return PitchFrame(timestamp, 0.0, 0.0, 0.0, rmsDb, false)
-        }
-
-        val mean = sum / n
+        // 1. 65Hz 高通滤波（去除喷麦、手持低频震动与低音喇叭串音，提升气声/假声与弱音捕获率）
+        val rc = 1.0 / (2.0 * kotlin.math.PI * 65.0)
+        val dt = 1.0 / max(8000.0, sampleRate)
+        val alpha = rc / (rc + dt)
         val centered = DoubleArray(n)
         val cumsum = DoubleArray(n)
+        var prevIn = samples[0].toDouble()
+        var prevOut = 0.0
         var runningSq = 0.0
         for (i in 0 until n) {
-            val c = samples[i].toDouble() - mean
-            centered[i] = c
-            runningSq += c * c
+            val cur = samples[i].toDouble()
+            val y = alpha * (prevOut + cur - prevIn)
+            centered[i] = y
+            prevIn = cur
+            prevOut = y
+            runningSq += y * y
             cumsum[i] = runningSq
         }
-        if (runningSq < 1e-8) {
+
+        val rmsDb = 20.0 * log10(sqrt(runningSq / n + 1e-12) + 1e-12)
+        val effectiveRmsGate = rmsDbThreshold + rmsBonusDb
+        if (rmsDb < effectiveRmsGate || runningSq < 1e-9) {
             return PitchFrame(timestamp, 0.0, 0.0, 0.0, rmsDb, false)
         }
 
@@ -149,13 +163,22 @@ class RealtimePitchTracker(
         }
         if (inPos && curIdx >= minTau) keyMaxima.add(curIdx to curVal)
 
+        val effectiveClarity = max(0.38, clarityThreshold + clarityBonus)
         val maxPeakVal = keyMaxima.maxOfOrNull { it.second } ?: 0.0
-        if (keyMaxima.isEmpty() || maxPeakVal < clarityThreshold) {
+        if (keyMaxima.isEmpty() || maxPeakVal < effectiveClarity) {
             return PitchFrame(timestamp, 0.0, 0.0, max(0.0, maxPeakVal), rmsDb, false)
         }
 
-        val cutoff = 0.88 * maxPeakVal
-        val chosen = keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()
+        val cutoff = 0.82 * maxPeakVal
+        val chosen = if (hintMidi != null) {
+            keyMaxima.firstOrNull { peak ->
+                if (peak.second < 0.76 * maxPeakVal) return@firstOrNull false
+                val f = sampleRate / peak.first.toDouble()
+                f in minFrequency..maxFrequency && abs(PitchMath.freqToMidi(f) - hintMidi) <= 3.0
+            } ?: keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()
+        } else {
+            keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()
+        }
         val (refinedTau, refinedClarity) = parabolicInterpolation(nsdf, chosen.first)
         if (refinedTau <= 0.0) return PitchFrame(timestamp, 0.0, 0.0, 0.0, rmsDb, false)
 

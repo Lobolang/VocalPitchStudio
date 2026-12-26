@@ -47,6 +47,7 @@ object KTVColors {
         "Perfect" -> NeonGreen
         "Great" -> NeonCyan
         "Good" -> NeonAmber
+        "OK" -> Color(0xFFFB923C)
         else -> NeonRed
     }
 }

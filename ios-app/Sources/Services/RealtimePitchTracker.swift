@@ -22,10 +22,10 @@ public final class RealtimePitchTracker {
 
     public init(
         frameSize: Int = 2048,
-        minFrequency: Double = 75.0,
-        maxFrequency: Double = 1150.0,
-        clarityThreshold: Double = 0.72,
-        rmsDbThreshold: Double = -45.0
+        minFrequency: Double = 60.0,
+        maxFrequency: Double = 1350.0,
+        clarityThreshold: Double = 0.56,
+        rmsDbThreshold: Double = -52.0
     ) {
         self.frameSize = frameSize
         self.minFrequency = minFrequency
@@ -54,17 +54,25 @@ public final class RealtimePitchTracker {
         recentMidis.removeAll(keepingCapacity: true)
     }
 
-    /// 分析单帧 PCM 样本并应用实时平滑状态（适合实时麦克风回调）
+    /// 分析单帧 PCM 样本并应用实时平滑状态（适合实时麦克风回调，内置续音滞回保护避免假声/弱音断录）
     public func processRealtimeFrame(
         samples: [Float],
         sampleRate: Double,
         timestamp: Double
     ) -> PitchFrame {
-        var frame = detectSingleFrame(samples: samples, sampleRate: sampleRate, timestamp: timestamp)
+        let isContinuing = (prevMidi != nil && unvoicedGap <= 4)
+        var frame = detectSingleFrame(
+            samples: samples,
+            sampleRate: sampleRate,
+            timestamp: timestamp,
+            hintMidi: isContinuing ? prevMidi : nil,
+            clarityBonus: isContinuing ? -0.08 : 0.0,
+            rmsBonusDb: isContinuing ? -4.0 : 0.0
+        )
 
         if !frame.isVoiced || frame.midi <= 0 {
             unvoicedGap += 1
-            if unvoicedGap > 6 {
+            if unvoicedGap > 8 {
                 prevMidi = nil
                 recentMidis.removeAll(keepingCapacity: true)
             }
@@ -74,10 +82,10 @@ public final class RealtimePitchTracker {
         // 八度跳变纠偏
         if let prev = prevMidi, unvoicedGap <= 4 {
             let diff = frame.midi - prev
-            if abs(diff - 12.0) < 1.2 && frame.confidence < 0.95 {
+            if abs(diff - 12.0) < 1.3 && frame.confidence < 0.94 {
                 frame.midi -= 12.0
                 frame.frequency = PitchMath.midiToFreq(frame.midi)
-            } else if abs(diff + 12.0) < 1.2 && frame.confidence < 0.95 {
+            } else if abs(diff + 12.0) < 1.3 && frame.confidence < 0.94 {
                 frame.midi += 12.0
                 frame.frequency = PitchMath.midiToFreq(frame.midi)
             }
@@ -100,40 +108,49 @@ public final class RealtimePitchTracker {
         return frame
     }
 
-    /// 无状态单帧 MPM 音高检测（也用于离线批处理与单元测试）
+    /// 无状态单帧 MPM 音高检测（内置 65Hz 高通去喷麦/低频底噪 + 假声/弱音灵敏捕捉）
     public func detectSingleFrame(
         samples: [Float],
         sampleRate: Double,
-        timestamp: Double
+        timestamp: Double,
+        hintMidi: Double? = nil,
+        clarityBonus: Double = 0.0,
+        rmsBonusDb: Double = 0.0
     ) -> PitchFrame {
         let n = min(samples.count, frameSize)
         guard n >= 256 else {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: -90, isVoiced: false)
         }
 
-        var x = [Float](repeating: 0, count: n)
-        for i in 0..<n { x[i] = samples[i] }
+        // 1. 一阶 65Hz 高通滤波（去除直流偏移、呼吸喷麦、手持低频震动和低音喇叭串音，大幅提升自相关清晰度）
+        let rc = 1.0 / (2.0 * Double.pi * 65.0)
+        let dt = 1.0 / max(8000.0, sampleRate)
+        let alpha = Float(rc / (rc + dt))
+        var centered = [Float](repeating: 0, count: n)
+        var prevIn: Float = samples[0]
+        var prevOut: Float = 0
+        for i in 0..<n {
+            let cur = samples[i]
+            let y = alpha * (prevOut + cur - prevIn)
+            centered[i] = y
+            prevIn = cur
+            prevOut = y
+        }
 
-        // 1. 计算 RMS dBFS
+        // 2. 计算高通后的有效人声 RMS dBFS
         var meanSquare: Float = 0
-        vDSP_measqv(x, 1, &meanSquare, vDSP_Length(n))
+        vDSP_measqv(centered, 1, &meanSquare, vDSP_Length(n))
         let rms = sqrt(Double(meanSquare) + 1e-12)
         let rmsDb = 20.0 * log10(rms + 1e-12)
 
-        if rmsDb < rmsDbThreshold {
+        let effectiveRmsGate = rmsDbThreshold + rmsBonusDb
+        if rmsDb < effectiveRmsGate {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: rmsDb, isVoiced: false)
         }
 
-        // 2. 去直流分量（使用独立输出缓冲避免 Swift 内存独占访问冲突）
-        var mean: Float = 0
-        vDSP_meanv(x, 1, &mean, vDSP_Length(n))
-        var negMean = -mean
-        var centered = [Float](repeating: 0, count: n)
-        vDSP_vsadd(x, 1, &negMean, &centered, 1, vDSP_Length(n))
-
         var energy: Float = 0
         vDSP_svesq(centered, 1, &energy, vDSP_Length(n))
-        if energy < 1e-8 {
+        if energy < 1e-9 {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: rmsDb, isVoiced: false)
         }
 
@@ -199,13 +216,26 @@ public final class RealtimePitchTracker {
             keyMaxima.append((curMaxIdx, curMaxVal))
         }
 
-        guard let maxPeakVal = keyMaxima.map(\.val).max(), maxPeakVal >= clarityThreshold else {
+        let effectiveClarity = max(0.38, clarityThreshold + clarityBonus)
+        guard let maxPeakVal = keyMaxima.map(\.val).max(), maxPeakVal >= effectiveClarity else {
             let conf = max(0.0, keyMaxima.map(\.val).max() ?? 0.0)
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: conf, rmsDb: rmsDb, isVoiced: false)
         }
 
-        let cutoff = 0.88 * maxPeakVal
-        let chosen = keyMaxima.first(where: { $0.val >= cutoff }) ?? keyMaxima[0]
+        // 结合音高连续性优选峰值（防止假声/气声在谐波峰之间跳变或丢失）
+        let cutoff = 0.82 * maxPeakVal
+        let chosen: (tau: Int, val: Double)
+        if let hint = hintMidi,
+           let continuousPeak = keyMaxima.first(where: { peak in
+               guard peak.val >= 0.76 * maxPeakVal else { return false }
+               let f = sampleRate / Double(peak.tau)
+               guard f >= minFrequency && f <= maxFrequency else { return false }
+               return abs(PitchMath.freqToMidi(f) - hint) <= 3.0
+           }) {
+            chosen = continuousPeak
+        } else {
+            chosen = keyMaxima.first(where: { $0.val >= cutoff }) ?? keyMaxima[0]
+        }
         let (refinedTau, refinedClarity) = parabolicInterpolation(nsdf, index: chosen.tau)
         guard refinedTau > 0 else {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: rmsDb, isVoiced: false)

@@ -8,8 +8,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +45,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.vocalpitchstudio.app.model.NoteBlock
 import com.vocalpitchstudio.app.model.PitchFrame
 import com.vocalpitchstudio.app.model.PitchMath
@@ -48,17 +55,18 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.round
+import kotlin.math.roundToInt
 
 private val NATURAL_PCS = setOf(0, 2, 4, 5, 7, 9, 11) // C D E F G A B
-private val MINE_ORANGE = Color(0xFFFB923C)
+private val MINE_GOLD = Color(0xFFFA9E28)
 private val DARK_HALO = Color(0xD90D1022)
 
 /**
- * Android v1.3 双向自由拖动全音名音高时间轴：
- * - Y 轴显示完整 C / D / E / F / G / A / B 音名（支持上下拖动浏览 C1 ~ C6 全部音域）
- * - X 轴时间线（支持左右拖动查看任意历史片段）
- * - 视觉去毛刺平滑滤波 + 原唱青蓝光带虚线 vs 我的暖橙高亮粗线，一眼区分
- * - 同步播放头 + 防重叠双悬浮音名标牌
+ * Android v1.6 双向自由拖动全音名音高时间轴：
+ * - 钢琴卷帘黑白键底纹 + 当前活跃 Key 高亮光带 + 横向虚线直指左侧 Y 轴高亮 Key 胶囊（含 # 升降号）
+ * - 自动平滑追踪当前所唱 Key（唱高唱低自动平滑跳到对应 Key 位置）
+ * - 内置「⛶ 全屏」与双击全屏模式，在练声仪和唱功复盘页均可一键放大全屏细看！
  */
 @Composable
 fun InteractivePitchTimeline(
@@ -71,12 +79,13 @@ fun InteractivePitchTimeline(
     playbackTime: Double? = null,
     showOriginal: Boolean = true,
     showMine: Boolean = true,
+    isFullscreenInstance: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val visibleWindowSec = 10.0
-    val visibleSemitones = 18.0
+    val visibleSemitones = if (isFullscreenInstance) 24.0 else 18.0
     val minAllowedMidi = 24.0 // C1
-    val maxAllowedMidi = 84.0 // C6
+    val maxAllowedMidi = 88.0 // E6
 
     val totalDuration = max(
         frames.lastOrNull()?.time ?: 0.0,
@@ -88,9 +97,63 @@ fun InteractivePitchTimeline(
 
     var viewportEndTime by remember { mutableDoubleStateOf(visibleWindowSec) }
     var viewportCenterMidi by remember { mutableDoubleStateOf(60.0) }
+    var smoothedAutoMidi by remember { mutableDoubleStateOf(60.0) }
     var isFollowingLive by remember { mutableStateOf(true) }
     var isAutoPitchCenter by remember { mutableStateOf(true) }
     var isDragging by remember { mutableStateOf(false) }
+    var showFullscreenDialog by remember { mutableStateOf(false) }
+
+    val halfSpan = visibleSemitones * 0.5
+    val loClamp = minAllowedMidi + halfSpan
+    val hiClamp = maxAllowedMidi - halfSpan
+
+    fun computeTargetAuto(startT: Double, endT: Double): Double {
+        if (playbackTime != null) {
+            if (showMine) {
+                nearestVoiced(frames, playbackTime)?.let { return (it.midi - octaveShiftSemitones).coerceIn(loClamp, hiClamp) }
+            }
+            if (showOriginal) {
+                nearestVoiced(referenceFrames, playbackTime)?.let { return it.midi.coerceIn(loClamp, hiClamp) }
+            }
+        }
+        if (isLive) {
+            val last = frames.lastOrNull { it.isVoiced && it.midi > 0 }
+            if (last != null) return (last.midi - octaveShiftSemitones).coerceIn(loClamp, hiClamp)
+        }
+        val samples = ArrayList<Double>()
+        if (showOriginal && referenceFrames.isNotEmpty()) {
+            val s = lowerBound(referenceFrames, startT)
+            val e = upperBound(referenceFrames, endT)
+            val step = max(1, (e - s) / 40)
+            var i = s
+            while (i < e) {
+                val fr = referenceFrames[i]
+                if (fr.isVoiced && fr.midi > 0) samples.add(fr.midi)
+                i += step
+            }
+        }
+        if (showMine && frames.isNotEmpty()) {
+            val s = lowerBound(frames, startT)
+            val e = upperBound(frames, endT)
+            val step = max(1, (e - s) / 40)
+            var i = s
+            while (i < e) {
+                val fr = frames[i]
+                if (fr.isVoiced && fr.midi > 0) samples.add(fr.midi - octaveShiftSemitones)
+                i += step
+            }
+        }
+        if (samples.isEmpty()) return smoothedAutoMidi.coerceIn(loClamp, hiClamp)
+        samples.sort()
+        return samples[samples.size / 2].coerceIn(loClamp, hiClamp)
+    }
+
+    val effectiveEnd = if (isLive && isFollowingLive) {
+        max(visibleWindowSec, totalDuration + 0.5)
+    } else {
+        viewportEndTime.coerceIn(visibleWindowSec, max(visibleWindowSec, totalDuration + 0.5))
+    }
+    val startT = max(0.0, effectiveEnd - visibleWindowSec)
 
     LaunchedEffect(isLive) {
         if (isLive) {
@@ -107,68 +170,34 @@ fun InteractivePitchTimeline(
         isFollowingLive = false
         isAutoPitchCenter = true
         val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
-        viewportEndTime = (target + visibleWindowSec * 0.72).coerceIn(visibleWindowSec, maxEnd)
+        val newEnd = (target + visibleWindowSec * 0.72).coerceIn(visibleWindowSec, maxEnd)
+        viewportEndTime = newEnd
+        smoothedAutoMidi = computeTargetAuto(max(0.0, newEnd - visibleWindowSec), newEnd)
     }
 
-    LaunchedEffect(playbackTime) {
-        val pt = playbackTime ?: return@LaunchedEffect
-        if (isDragging) return@LaunchedEffect
-        val endNow = if (isLive && isFollowingLive) max(visibleWindowSec, totalDuration + 0.5) else viewportEndTime
-        val startNow = max(0.0, endNow - visibleWindowSec)
-        if (pt < startNow + 0.6 || pt > endNow - 1.2) {
-            val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
-            viewportEndTime = (pt + visibleWindowSec * 0.72).coerceIn(visibleWindowSec, maxEnd)
+    LaunchedEffect(playbackTime, frames.size) {
+        val pt = playbackTime
+        if (pt != null && !isDragging) {
+            val endNow = if (isLive && isFollowingLive) max(visibleWindowSec, totalDuration + 0.5) else viewportEndTime
+            val startNow = max(0.0, endNow - visibleWindowSec)
+            if (pt < startNow + 0.6 || pt > endNow - 1.2) {
+                val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
+                viewportEndTime = (pt + visibleWindowSec * 0.72).coerceIn(visibleWindowSec, maxEnd)
+            }
+        }
+        if (isAutoPitchCenter) {
+            val target = computeTargetAuto(startT, effectiveEnd)
+            if (abs(target - smoothedAutoMidi) > 0.3) {
+                smoothedAutoMidi += (target - smoothedAutoMidi) * 0.24
+            }
         }
     }
 
-    val effectiveEnd = if (isLive && isFollowingLive) {
-        max(visibleWindowSec, totalDuration + 0.5)
+    val centerMidi = if (isAutoPitchCenter) {
+        smoothedAutoMidi.coerceIn(loClamp, hiClamp)
     } else {
-        viewportEndTime.coerceIn(visibleWindowSec, max(visibleWindowSec, totalDuration + 0.5))
+        viewportCenterMidi.coerceIn(loClamp, hiClamp)
     }
-    val startT = max(0.0, effectiveEnd - visibleWindowSec)
-
-    val halfSpan = visibleSemitones * 0.5
-    val loClamp = minAllowedMidi + halfSpan
-    val hiClamp = maxAllowedMidi - halfSpan
-    val centerMidi = remember(startT, effectiveEnd, isAutoPitchCenter, viewportCenterMidi, frames.size, referenceFrames.size, showOriginal, showMine) {
-        if (!isAutoPitchCenter) {
-            viewportCenterMidi.coerceIn(loClamp, hiClamp)
-        } else if (isLive) {
-            val last = frames.lastOrNull { it.isVoiced && it.midi > 0 }
-            ((last?.midi ?: viewportCenterMidi) - octaveShiftSemitones).coerceIn(loClamp, hiClamp)
-        } else {
-            val samples = ArrayList<Double>()
-            if (showOriginal && referenceFrames.isNotEmpty()) {
-                val s = lowerBound(referenceFrames, startT)
-                val e = upperBound(referenceFrames, effectiveEnd)
-                val step = max(1, (e - s) / 40)
-                var i = s
-                while (i < e) {
-                    val fr = referenceFrames[i]
-                    if (fr.isVoiced && fr.midi > 0) samples.add(fr.midi)
-                    i += step
-                }
-            }
-            if (showMine && frames.isNotEmpty()) {
-                val s = lowerBound(frames, startT)
-                val e = upperBound(frames, effectiveEnd)
-                val step = max(1, (e - s) / 40)
-                var i = s
-                while (i < e) {
-                    val fr = frames[i]
-                    if (fr.isVoiced && fr.midi > 0) samples.add(fr.midi - octaveShiftSemitones)
-                    i += step
-                }
-            }
-            if (samples.isEmpty()) viewportCenterMidi.coerceIn(loClamp, hiClamp)
-            else {
-                samples.sort()
-                samples[samples.size / 2].coerceIn(loClamp, hiClamp)
-            }
-        }
-    }
-
     val minMidi = centerMidi - halfSpan
     val maxMidi = centerMidi + halfSpan
 
@@ -180,6 +209,12 @@ fun InteractivePitchTimeline(
         }
     }
     val pillPaint = remember { Paint().apply { isAntiAlias = true } }
+    val pillStrokePaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            style = Paint.Style.STROKE
+        }
+    }
     val pillTextPaint = remember {
         Paint().apply {
             isAntiAlias = true
@@ -189,16 +224,23 @@ fun InteractivePitchTimeline(
         }
     }
 
+    val shape = RoundedCornerShape(if (isFullscreenInstance) 0.dp else 14.dp)
+
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color.Black.copy(alpha = 0.42f))
-            .border(1.dp, KTVColors.CardBorder, RoundedCornerShape(14.dp))
+            .clip(shape)
+            .background(Color.Black.copy(alpha = 0.46f))
+            .border(if (isFullscreenInstance) 0.dp else 1.dp, if (isFullscreenInstance) Color.Transparent else KTVColors.CardBorder, shape)
     ) {
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(totalDuration, isLive) {
+                .pointerInput(isFullscreenInstance) {
+                    if (!isFullscreenInstance) {
+                        detectTapGestures(onDoubleTap = { showFullscreenDialog = true })
+                    }
+                }
+                .pointerInput(totalDuration, isLive, isFullscreenInstance) {
                     detectDragGestures(
                         onDragStart = {
                             isDragging = true
@@ -217,7 +259,7 @@ fun InteractivePitchTimeline(
                         onDragCancel = { isDragging = false },
                         onDrag = { change, dragAmount ->
                             change.consume()
-                            val plotW = max(1f, size.width - 42.dp.toPx())
+                            val plotW = max(1f, size.width - 48.dp.toPx())
                             val plotH = max(1f, size.height - 34.dp.toPx())
                             val deltaSec = -dragAmount.x * (visibleWindowSec / plotW)
                             val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
@@ -229,7 +271,7 @@ fun InteractivePitchTimeline(
                     )
                 }
         ) {
-            val yAxisW = 38.dp.toPx()
+            val yAxisW = 44.dp.toPx()
             val xAxisH = 22.dp.toPx()
             val topPad = 10.dp.toPx()
             val plotW = max(1f, size.width - yAxisW - 10.dp.toPx())
@@ -241,37 +283,99 @@ fun InteractivePitchTimeline(
                 return topPad + plotH * (1f - norm)
             }
 
-            // 左侧 Y 轴底色
-            drawRect(Color.White.copy(alpha = 0.025f), Offset(0f, topPad), Size(yAxisW, plotH))
+            // 当前活跃音高点（实时最新点 OR 同步回放点）
+            val activeDisplayMidi: Double? = when {
+                playbackTime != null -> {
+                    val u = if (showMine) nearestVoiced(frames, playbackTime) else null
+                    val r = if (showOriginal) nearestVoiced(referenceFrames, playbackTime) else null
+                    when {
+                        u != null -> u.midi - octaveShiftSemitones
+                        r != null -> r.midi
+                        else -> null
+                    }
+                }
+                isLive -> frames.lastOrNull()?.takeIf { it.isVoiced && it.midi > 0 }?.let { it.midi - octaveShiftSemitones }
+                else -> null
+            }
 
-            // 1. C D E F G A B 全音名水平网格与标签
+            val rowH = plotH / visibleSemitones.toFloat()
             val firstM = floor(minMidi).toInt()
             val lastM = ceil(maxMidi).toInt()
+
+            // 1. 钢琴卷帘黑白键底纹
             for (m in firstM..lastM) {
                 val pc = ((m % 12) + 12) % 12
-                if (pc !in NATURAL_PCS) continue
+                val y = yForMidi(m.toDouble())
+                val laneTop = max(topPad, y - rowH * 0.5f)
+                if (pc !in NATURAL_PCS) {
+                    drawRect(Color.Black.copy(alpha = 0.24f), Offset(yAxisW, laneTop), Size(plotW, rowH))
+                } else if (pc == 0) {
+                    drawRect(KTVColors.NeonCyan.copy(alpha = 0.06f), Offset(yAxisW, laneTop), Size(plotW, rowH))
+                }
+            }
+
+            // 2. 当前活跃 Key 高亮横带
+            if (activeDisplayMidi != null) {
+                val laneY = yForMidi(round(activeDisplayMidi))
+                drawRect(MINE_GOLD.copy(alpha = 0.15f), Offset(yAxisW, laneY - rowH * 0.52f), Size(plotW, rowH * 1.04f))
+            }
+
+            // 3. 左侧 Y 轴与 C D E F G A B 全音名刻度
+            drawRect(Color(0xE00A0D1C), Offset(0f, topPad), Size(yAxisW, plotH))
+
+            val activeSnappedInt = activeDisplayMidi?.roundToInt()
+            for (m in firstM..lastM) {
+                val pc = ((m % 12) + 12) % 12
+                val isNat = pc in NATURAL_PCS
+                val isActRow = (activeSnappedInt == m)
+                if (!isNat && !isActRow) continue
                 val y = yForMidi(m.toDouble())
                 if (y < topPad - 2f || y > topPad + plotH + 2f) continue
                 val isC = (pc == 0)
-                drawLine(
-                    color = if (isC) KTVColors.NeonCyan.copy(alpha = 0.32f) else Color.White.copy(alpha = 0.09f),
-                    start = Offset(yAxisW, y),
-                    end = Offset(yAxisW + plotW, y),
-                    strokeWidth = if (isC) 2.2f else 1.2f,
-                    pathEffect = if (isC) null else PathEffect.dashPathEffect(floatArrayOf(6f, 8f))
+                if (isNat) {
+                    drawLine(
+                        color = if (isC) KTVColors.NeonCyan.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.10f),
+                        start = Offset(yAxisW, y),
+                        end = Offset(yAxisW + plotW, y),
+                        strokeWidth = if (isC) 2.2f else 1.2f,
+                        pathEffect = if (isC) null else PathEffect.dashPathEffect(floatArrayOf(6f, 8f))
+                    )
+                }
+                if (!isActRow) {
+                    labelPaint.textSize = (if (isC) 10.5f else 9.5f) * density
+                    labelPaint.color = if (isC) android.graphics.Color.rgb(56, 189, 248) else android.graphics.Color.argb(185, 255, 255, 255)
+                    labelPaint.isFakeBoldText = isC
+                    drawContext.canvas.nativeCanvas.drawText(
+                        PitchMath.midiToNoteName(m.toDouble()),
+                        yAxisW * 0.5f,
+                        y + 3.5f * density,
+                        labelPaint
+                    )
+                }
+            }
+
+            // 4. 左侧 Y 轴高亮当前精确 Key 胶囊（含 # 升降号）
+            if (activeDisplayMidi != null) {
+                val cy = yForMidi(activeDisplayMidi).coerceIn(topPad + 10f * density, topPad + plotH - 10f * density)
+                pillPaint.color = android.graphics.Color.rgb(250, 158, 40)
+                drawContext.canvas.nativeCanvas.drawRoundRect(
+                    RectF(3f * density, cy - 9f * density, yAxisW - 3f * density, cy + 9f * density),
+                    5f * density,
+                    5f * density,
+                    pillPaint
                 )
-                labelPaint.textSize = (if (isC) 10.5f else 9.5f) * density
-                labelPaint.color = if (isC) android.graphics.Color.rgb(56, 189, 248) else android.graphics.Color.argb(175, 255, 255, 255)
-                labelPaint.isFakeBoldText = isC
+                labelPaint.textSize = 10f * density
+                labelPaint.color = android.graphics.Color.BLACK
+                labelPaint.isFakeBoldText = true
                 drawContext.canvas.nativeCanvas.drawText(
-                    PitchMath.midiToNoteName(m.toDouble()),
+                    PitchMath.midiToNoteName(activeDisplayMidi),
                     yAxisW * 0.5f,
-                    y + 3.5f * density,
+                    cy + 3.4f * density,
                     labelPaint
                 )
             }
 
-            // 2. X 轴时间刻度（每 2 秒）
+            // 5. X 轴时间刻度（每 2 秒）
             val firstTick = (floor(startT / 2.0) * 2).toInt()
             val lastTick = (ceil(effectiveEnd / 2.0) * 2).toInt()
             for (sec in max(0, firstTick)..lastTick step 2) {
@@ -300,7 +404,7 @@ fun InteractivePitchTimeline(
             drawLine(Color.White.copy(alpha = 0.28f), Offset(yAxisW, topPad), Offset(yAxisW, topPad + plotH), 2f)
             drawLine(Color.White.copy(alpha = 0.28f), Offset(yAxisW, topPad + plotH), Offset(yAxisW + plotW, topPad + plotH), 2f)
 
-            // 右侧纵向滚动指示条 (C1~C6)
+            // 右侧纵向滚动指示条 (C1~E6)
             val totalSpan = maxAllowedMidi - minAllowedMidi
             val barH = max(22f * density, plotH * (visibleSemitones / totalSpan).toFloat())
             val progressFromTop = ((maxAllowedMidi - maxMidi) / max(1.0, totalSpan - visibleSemitones)).toFloat()
@@ -312,9 +416,8 @@ fun InteractivePitchTimeline(
                 cornerRadius = CornerRadius(2f * density, 2f * density)
             )
 
-            // 裁切绘图区
             clipRect(yAxisW, topPad, yAxisW + plotW, topPad + plotH) {
-                // 3. 原唱轨（半透明冰蓝光带 + 虚线）
+                // 6. 原唱轨（半透明冰蓝光带 + 虚线）
                 if (showOriginal) {
                     for (nb in referenceNotes) {
                         if (nb.endTime < startT || nb.startTime > effectiveEnd) continue
@@ -343,15 +446,15 @@ fun InteractivePitchTimeline(
                     }
                 }
 
-                // 4. 我的音高轨（深色外描边 + 高亮暖橙粗实线）
+                // 7. 我的音高轨（深色外描边 + 高亮金橙粗实线）
                 if (showMine && frames.isNotEmpty()) {
                     val segs = cleanSmoothSegments(frames, startT, effectiveEnd, octaveShiftSemitones.toDouble())
                     drawSmoothSegments(
                         segments = segs,
                         haloColor = DARK_HALO,
                         haloWidth = 5.5f * density,
-                        strokeColor = MINE_ORANGE,
-                        strokeWidth = 3.1f * density,
+                        strokeColor = MINE_GOLD,
+                        strokeWidth = 3.2f * density,
                         dashed = false,
                         xForTime = ::xForTime,
                         yForMidi = ::yForMidi
@@ -360,15 +463,37 @@ fun InteractivePitchTimeline(
                     if (isLive) {
                         val last = frames.lastOrNull()
                         if (last != null && last.isVoiced && last.midi > 0 && last.time in startT..effectiveEnd) {
+                            val dispM = last.midi - octaveShiftSemitones
                             val lx = xForTime(last.time)
-                            val ly = yForMidi(last.midi - octaveShiftSemitones)
-                            drawCircle(MINE_ORANGE.copy(alpha = 0.35f), 8f * density, Offset(lx, ly))
-                            drawCircle(Color.White, 3.6f * density, Offset(lx, ly))
+                            val ly = yForMidi(dispM)
+                            drawLine(
+                                color = MINE_GOLD.copy(alpha = 0.75f),
+                                start = Offset(yAxisW, ly),
+                                end = Offset(lx, ly),
+                                strokeWidth = 2f,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
+                            )
+                            drawCircle(MINE_GOLD.copy(alpha = 0.38f), 8f * density, Offset(lx, ly))
+                            drawCircle(Color.White, 4f * density, Offset(lx, ly))
+
+                            val cents = PitchMath.centsFromNearestSemitone(dispM)
+                            val tag = "${PitchMath.midiToNoteName(dispM)} ${String.format("%+.0f¢", cents)}"
+                            val bx = if (lx + 42f * density < yAxisW + plotW) lx + 36f * density else lx - 36f * density
+                            val by = (ly - 15f * density).coerceIn(topPad + 12f * density, topPad + plotH - 12f * density)
+                            val rect = RectF(bx - 32f * density, by - 9f * density, bx + 32f * density, by + 9f * density)
+                            pillPaint.color = android.graphics.Color.argb(215, 0, 0, 0)
+                            pillStrokePaint.color = android.graphics.Color.rgb(250, 158, 40)
+                            pillStrokePaint.strokeWidth = 1.2f * density
+                            drawContext.canvas.nativeCanvas.drawRoundRect(rect, 6f * density, 6f * density, pillPaint)
+                            drawContext.canvas.nativeCanvas.drawRoundRect(rect, 6f * density, 6f * density, pillStrokePaint)
+                            pillTextPaint.textSize = 9.2f * density
+                            pillTextPaint.color = android.graphics.Color.rgb(250, 158, 40)
+                            drawContext.canvas.nativeCanvas.drawText(tag, bx, by + 3.2f * density, pillTextPaint)
                         }
                     }
                 }
 
-                // 5. 同步播放头 + 不重叠双悬浮音名标牌
+                // 8. 同步播放头 + 横向瞄准线 + 防重叠双悬浮音名标牌
                 if (playbackTime != null && playbackTime in startT..effectiveEnd) {
                     val px = xForTime(playbackTime)
                     drawLine(KTVColors.NeonAmber, Offset(px, topPad), Offset(px, topPad + plotH), 2.5f)
@@ -387,8 +512,15 @@ fun InteractivePitchTimeline(
                     }
                     if (usrFr != null) {
                         val uy = yForMidi(usrFr.midi - octaveShiftSemitones)
+                        drawLine(
+                            color = MINE_GOLD.copy(alpha = 0.65f),
+                            start = Offset(yAxisW, uy),
+                            end = Offset(px, uy),
+                            strokeWidth = 1.8f,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
+                        )
                         drawCircle(Color.White, 5.5f * density, Offset(px, uy))
-                        drawCircle(MINE_ORANGE, 4f * density, Offset(px, uy))
+                        drawCircle(MINE_GOLD, 4f * density, Offset(px, uy))
                         usrY = (uy + 13f * density).coerceIn(topPad + 11f * density, topPad + plotH - 11f * density)
                     }
                     if (refY != null && usrY != null && abs(refY - usrY) < 20f * density) {
@@ -400,6 +532,7 @@ fun InteractivePitchTimeline(
 
                     val badgeX = if (px + 56f * density < yAxisW + plotW) px + 30f * density else px - 30f * density
                     pillTextPaint.textSize = 9f * density
+                    pillTextPaint.color = android.graphics.Color.WHITE
                     if (refFr != null && refY != null) {
                         drawPill(
                             text = "原 ${PitchMath.midiToNoteName(refFr.midi)}",
@@ -426,40 +559,121 @@ fun InteractivePitchTimeline(
             }
         }
 
-        // 右上角交互提示 / 一键自动居中
-        if (!isAutoPitchCenter || (isLive && !isFollowingLive)) {
-            Text(
-                if (isLive) "↺ 回到实时" else "↺ 自动居中",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.Black,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(7.dp)
-                    .clip(CircleShape)
-                    .background(KTVColors.NeonCyan)
-                    .clickable {
-                        isAutoPitchCenter = true
-                        if (isLive) {
-                            isFollowingLive = true
-                            viewportEndTime = max(visibleWindowSec, totalDuration + 0.5)
+        // 右上角交互提示 + 一键全屏按钮
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(7.dp)
+        ) {
+            if (!isAutoPitchCenter || (isLive && !isFollowingLive)) {
+                Text(
+                    if (isLive) "↺ 回到实时" else "🎯 自动追音",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Black,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(KTVColors.NeonCyan)
+                        .clickable {
+                            isAutoPitchCenter = true
+                            if (isLive) {
+                                isFollowingLive = true
+                                viewportEndTime = max(visibleWindowSec, totalDuration + 0.5)
+                            }
                         }
-                    }
-                    .padding(horizontal = 9.dp, vertical = 4.dp)
-            )
-        } else {
-            Text(
-                "↕拖音高 · ↔拖时间",
-                fontSize = 9.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = KTVColors.NeonCyan,
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            } else {
+                Text(
+                    "↕拖音高 · ↔拖时间",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = KTVColors.NeonCyan,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.58f))
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                )
+            }
+
+            if (!isFullscreenInstance) {
+                Text(
+                    "⛶ 全屏",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.68f))
+                        .border(0.8.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                        .clickable { showFullscreenDialog = true }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+
+    if (showFullscreenDialog && !isFullscreenInstance) {
+        Dialog(
+            onDismissRequest = { showFullscreenDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(7.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.58f))
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
-            )
+                    .fillMaxSize()
+                    .background(KTVColors.BackgroundBrush)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("全屏音高时间轴 · 自动追随当前 Key", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        val lastV = frames.lastOrNull { it.isVoiced && it.midi > 0 }
+                        Text(
+                            if (lastV != null) {
+                                val m = lastV.midi - octaveShiftSemitones
+                                "当前音高：${PitchMath.midiToNoteName(m)} · ${String.format("%.1f Hz", lastV.frequency)} · ${String.format("%+.0f¢", PitchMath.centsFromNearestSemitone(m))}"
+                            } else "上下拖动看 C1–E6 · 左右拖动回看历史",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MINE_GOLD
+                        )
+                    }
+                    Text(
+                        "✕ 退出全屏",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .clickable { showFullscreenDialog = false }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
+
+                InteractivePitchTimeline(
+                    frames = frames,
+                    referenceFrames = referenceFrames,
+                    referenceNotes = referenceNotes,
+                    isLive = isLive,
+                    octaveShiftSemitones = octaveShiftSemitones,
+                    focusTime = focusTime,
+                    playbackTime = playbackTime,
+                    showOriginal = showOriginal,
+                    showMine = showMine,
+                    isFullscreenInstance = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                )
+            }
         }
     }
 }
@@ -531,26 +745,27 @@ private fun cleanSmoothSegments(
     for (i in sIdx until eIdx) {
         val fr = source[i]
         if (!fr.isVoiced || fr.midi <= 0.0) {
-            if (cur.size >= 4) rawSegs.add(cur)
+            if (cur.size >= 2) rawSegs.add(cur)
             cur = ArrayList()
             continue
         }
         val m = fr.midi - shiftSemitones
         val last = cur.lastOrNull()
-        if (last != null && ((fr.time - last.first) > 0.085 || abs(m - last.second) > 2.5)) {
-            if (cur.size >= 4) rawSegs.add(cur)
+        if (last != null && ((fr.time - last.first) > 0.13 || abs(m - last.second) > 3.8)) {
+            if (cur.size >= 2) rawSegs.add(cur)
             cur = ArrayList()
         }
         cur.add(fr.time to m)
     }
-    if (cur.size >= 4) rawSegs.add(cur)
+    if (cur.size >= 2) rawSegs.add(cur)
 
     return rawSegs.map { seg ->
         val n = seg.size
+        if (n < 3) return@map seg
         val med = DoubleArray(n)
         for (i in 0 until n) {
-            val lo = max(0, i - 2)
-            val hi = min(n - 1, i + 2)
+            val lo = max(0, i - 1)
+            val hi = min(n - 1, i + 1)
             val win = ArrayList<Double>(hi - lo + 1)
             for (k in lo..hi) win.add(seg[k].second)
             win.sort()

@@ -103,17 +103,29 @@ public final class CoreMLSeparationService: Sendable {
 
         let f0Hop = max(1, Int((sampleRate * 0.01).rounded())) // 10ms 步长
         let f0HopSec = Double(f0Hop) / sampleRate
-        let adaptiveRmsDb = Self.computeAdaptiveVocalRmsThreshold(mono: monoVocal, sampleRate: sampleRate)
+        let isAiSeparated = (separationMode == "ai_mdx")
+        let adaptiveRmsDb = Self.computeAdaptiveVocalRmsThreshold(
+            mono: monoVocal,
+            sampleRate: sampleRate,
+            isAiSeparated: isAiSeparated
+        )
         var frames: [PitchFrame]
 
         if let f0Model = loadOptionalCoreMLModel(named: "PitchExtractor_SwiftF0") {
             frames = extractF0WithCoreML(mono: monoVocal, sampleRate: sampleRate, hopSamples: f0Hop, rmsDbThreshold: adaptiveRmsDb, model: f0Model)
         } else {
-            let tracker = RealtimePitchTracker(frameSize: 2048, clarityThreshold: 0.75, rmsDbThreshold: adaptiveRmsDb)
+            // AI 纯人声轨底噪极低，放宽清晰度与高频上限至 1380Hz，完整保留弱气声与高音假声！
+            let tracker = RealtimePitchTracker(
+                frameSize: 2048,
+                minFrequency: 65.0,
+                maxFrequency: 1380.0,
+                clarityThreshold: isAiSeparated ? 0.54 : 0.62,
+                rmsDbThreshold: adaptiveRmsDb
+            )
             frames = tracker.extractTrack(monoSamples: monoVocal, sampleRate: sampleRate, hopSize: f0Hop)
         }
 
-        // 过滤纯前奏/中间间奏/尾奏背景音乐（三段全部清理，绝不让背景音乐生成跟唱条或算分）
+        // 过滤纯前奏/中间间奏/尾奏背景音乐，同时完整保留真假声、弱气声与间奏人声哼唱
         let songDuration = Double(vocalL.count) / sampleRate
         frames = Self.filterInstrumentalFrames(
             frames: frames,
@@ -121,12 +133,14 @@ public final class CoreMLSeparationService: Sendable {
             monoAcc: monoAcc,
             sampleRate: sampleRate,
             duration: songDuration,
-            lrc: lrc
+            lrc: lrc,
+            isAiSeparated: isAiSeparated,
+            adaptiveRmsDb: adaptiveRmsDb
         )
 
         onProgress?(SeparationProgress(stage: "正在切分乐句并生成 KTV 音高条...", fraction: 0.92))
         let rawPhrases = Self.segmentPhrases(frames: frames, hopSeconds: f0HopSec, lrc: lrc)
-        let phrases = Self.filterPhrasesWithLyrics(rawPhrases, lrc: lrc, duration: songDuration)
+        let phrases = Self.filterPhrasesWithLyrics(rawPhrases, lrc: lrc, duration: songDuration, isAiSeparated: isAiSeparated)
         let key = Self.estimateKey(frames: frames)
         let bpm = Self.estimateBPM(mono: monoVocal, sampleRate: sampleRate)
         let duration = Double(vocalL.count) / sampleRate
@@ -995,11 +1009,15 @@ public final class CoreMLSeparationService: Sendable {
         return windowed
     }
 
-    /// 自适应静音门限：过滤去伴奏后静音间奏处比主唱低 >22dB 的残余伴奏泄漏
-    public static func computeAdaptiveVocalRmsThreshold(mono: [Float], sampleRate: Double) -> Double {
+    /// 自适应静音门限（AI 分离模式下放宽动态范围 34dB，避免弱气声与高音假声被误删）
+    public static func computeAdaptiveVocalRmsThreshold(
+        mono: [Float],
+        sampleRate: Double,
+        isAiSeparated: Bool = false
+    ) -> Double {
         let win = max(1, Int(sampleRate * 0.04))
         let numBlocks = mono.count / win
-        guard numBlocks >= 5 else { return -42.0 }
+        guard numBlocks >= 5 else { return isAiSeparated ? -46.0 : -42.0 }
         var blockDbs = [Double](repeating: -90.0, count: numBlocks)
         for b in 0..<numBlocks {
             var sumSq = 0.0
@@ -1012,17 +1030,22 @@ public final class CoreMLSeparationService: Sendable {
         }
         blockDbs.sort()
         let p95 = blockDbs[min(blockDbs.count - 1, Int(Double(blockDbs.count) * 0.95))]
-        return max(-42.0, min(-20.0, p95 - 22.0))
+        if isAiSeparated {
+            return max(-48.0, min(-30.0, p95 - 34.0))
+        }
+        return max(-45.0, min(-26.0, p95 - 28.0))
     }
 
-    /// 过滤纯前奏 / 中间间奏 / 尾奏背景音乐（三段全过滤，绝不让背景音乐生成跟唱音高条）
+    /// 过滤纯前奏 / 中间间奏 / 尾奏背景音乐（同时完整保留弱气声、高音假声与桥段人声哼唱！）
     public static func filterInstrumentalFrames(
         frames: [PitchFrame],
         monoVocal: [Float],
         monoAcc: [Float],
         sampleRate: Double,
         duration: Double,
-        lrc: LRCLyrics?
+        lrc: LRCLyrics?,
+        isAiSeparated: Bool = false,
+        adaptiveRmsDb: Double = -42.0
     ) -> [PitchFrame] {
         let halfWin = max(1, Int(sampleRate * 0.03))
         let nSamples = min(monoVocal.count, monoAcc.count)
@@ -1030,20 +1053,14 @@ public final class CoreMLSeparationService: Sendable {
 
         return frames.map { fr in
             guard fr.isVoiced && fr.midi > 0 else { return fr }
-            // 1. 有同步歌词时：严格按演唱窗口过滤「前奏 + 中间间奏 + 尾奏」
-            if !activeWindows.isEmpty {
-                let inWindow = activeWindows.contains { fr.time >= $0.start && fr.time <= $0.end }
-                if !inWindow {
-                    return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
-                }
-            }
-            // 2. 人声能量占比门限（过滤无歌词时的纯伴奏间奏与低频乐器）
-            if fr.frequency < 105.0 {
+            if fr.frequency < 72.0 {
                 return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
             }
+
             let center = Int(fr.time * sampleRate)
             let s = max(0, center - halfWin)
             let e = min(nSamples, center + halfWin)
+            var ratio = 0.5
             if e > s {
                 var vSq = 0.0, aSq = 0.0
                 for i in s..<e {
@@ -1052,8 +1069,31 @@ public final class CoreMLSeparationService: Sendable {
                     vSq += v * v
                     aSq += a * a
                 }
-                let ratio = vSq / (vSq + aSq + 1e-12)
-                if ratio < 0.26 {
+                ratio = vSq / (vSq + aSq + 1e-12)
+            }
+
+            let inLyricWindow = activeWindows.isEmpty || activeWindows.contains { fr.time >= $0.start && fr.time <= $0.end }
+
+            if isAiSeparated {
+                // AI 纯人声轨：纯背景音乐处几乎完全静音，极柔假声/气声在强伴奏下能量占比可能仅 4%~10%，坚决保留！
+                if inLyricWindow {
+                    if ratio < 0.035 {
+                        return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
+                    }
+                } else {
+                    // 歌词窗口外（如假声哼唱/尾音 ad-lib）：只要 AI 人声轨有明确歌唱信号即保留，仅滤掉无声纯间奏
+                    let strongAiVocal = (ratio >= 0.08 && fr.rmsDb >= adaptiveRmsDb + 4.0 && fr.confidence >= 0.62)
+                    if !strongAiVocal {
+                        return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
+                    }
+                }
+            } else {
+                // DSP 降级模式：歌词窗内放宽至 0.14 保护假声，歌词窗外严格过滤纯背景音乐
+                if !inLyricWindow {
+                    return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
+                }
+                let minRatio = activeWindows.isEmpty ? 0.22 : 0.14
+                if ratio < minRatio {
                     return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
                 }
             }
@@ -1061,21 +1101,34 @@ public final class CoreMLSeparationService: Sendable {
         }
     }
 
-    /// 根据同步歌词的「演唱窗口」剔除前奏、中间长间奏与尾奏的误检乐句，同时把纯间奏里的音符块也裁剪干净
-    public static func filterPhrasesWithLyrics(_ phrases: [VocalPhrase], lrc: LRCLyrics?, duration: Double = 600.0) -> [VocalPhrase] {
+    /// 根据同步歌词的「演唱窗口」剔除前奏、中间长间奏与尾奏的误检乐句，同时保护 AI 分离出的假声哼唱乐句
+    public static func filterPhrasesWithLyrics(
+        _ phrases: [VocalPhrase],
+        lrc: LRCLyrics?,
+        duration: Double = 600.0,
+        isAiSeparated: Bool = false
+    ) -> [VocalPhrase] {
         let windows = LRCParser.vocalActiveWindows(for: lrc, duration: duration)
         guard !windows.isEmpty, let lrc else { return phrases }
+        let firstWindowStart = windows.first?.start ?? 0.0
 
         var kept: [VocalPhrase] = []
         for ph in phrases {
             let validNotes = ph.notes.filter { nb in
                 let mid = 0.5 * (nb.startTime + nb.endTime)
-                return windows.contains { mid >= $0.start && mid <= $0.end }
+                if windows.contains(where: { mid >= $0.start && mid <= $0.end }) {
+                    return true
+                }
+                // AI 模式下，首句歌词之后的高置信度假声哼唱/拖音音符块予以保留
+                if isAiSeparated && nb.startTime >= max(0.0, firstWindowStart - 0.8) && nb.confidence >= 0.66 {
+                    return true
+                }
+                return false
             }
             guard !validNotes.isEmpty else { continue }
             let sT = validNotes.first!.startTime
             let eT = validNotes.last!.endTime
-            guard (eT - sT) >= 0.40 else { continue }
+            guard (eT - sT) >= 0.35 else { continue }
             kept.append(VocalPhrase(
                 index: kept.count,
                 startTime: sT,

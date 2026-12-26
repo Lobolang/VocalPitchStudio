@@ -84,6 +84,7 @@ public final class AudioEngineManager {
     private var recordedFrames: [PitchFrame] = []
     private var progressTimer: Timer?
     private var playbackWallStart: Date?
+    private var seekOffsetSec: Double = 0.0
     private var pausedAccumulatedSec: Double = 0.0
     private var pauseBeganDate: Date?
     private var onPitchFrameCallback: ((PitchFrame) -> Void)?
@@ -148,10 +149,16 @@ public final class AudioEngineManager {
         if engine.inputNode.isVoiceProcessingEnabled != wantAEC {
             try? engine.inputNode.setVoiceProcessingEnabled(wantAEC)
         }
-        // 外放防串音时提高底噪门限 (-36dBFS) 防止残余外放伴奏被当成用户歌声算分
-        let micGate = wantAEC ? -36.0 : -44.0
-        let clarity = wantAEC ? 0.76 : 0.72
-        pitchTracker = RealtimePitchTracker(frameSize: 2048, clarityThreshold: clarity, rmsDbThreshold: micGate)
+        // v1.6 灵敏收音参数：搭配 65Hz 高通 + 续音滞回保护，大幅提升气声/弱音/高音假声捕获率，外放模式下由硬件 AEC 抑制伴奏串音
+        let micGate = wantAEC ? -46.0 : -54.0
+        let clarity = wantAEC ? 0.56 : 0.52
+        pitchTracker = RealtimePitchTracker(
+            frameSize: 2048,
+            minFrequency: 60.0,
+            maxFrequency: 1350.0,
+            clarityThreshold: clarity,
+            rmsDbThreshold: micGate
+        )
     }
 
     public func requestMicrophonePermission() async -> Bool {
@@ -284,6 +291,7 @@ public final class AudioEngineManager {
             recordedFrames.removeAll(keepingCapacity: true)
             totalCapturedSamples = 0
             currentTime = 0
+            seekOffsetSec = 0
             pausedAccumulatedSec = 0
             pauseBeganDate = nil
             isPaused = false
@@ -353,6 +361,72 @@ public final class AudioEngineManager {
         accompanimentPlayer.play()
         if vocalGuideFile != nil {
             vocalGuidePlayer.play()
+        }
+    }
+
+    /// KTV 跟唱实时拖动进度条 / 音高卷帘横滑跳转（双轨严格同步，回退时自动清理后续音高轨避免折返杂线）
+    public func seekSingAlong(to targetSeconds: Double) {
+        guard isPlayingSong, let accFile = accompanimentFile else {
+            currentTime = max(0, min(songDuration, targetSeconds))
+            return
+        }
+        let prevTime = currentTime
+        let clamped = max(0.0, min(max(0.0, songDuration - 0.1), targetSeconds))
+        let wasPaused = isPaused
+
+        pauseFlag.set(true)
+        accompanimentPlayer.stop()
+        vocalGuidePlayer.stop()
+
+        let accRate = accFile.processingFormat.sampleRate
+        let accStartFrame = AVAudioFramePosition(max(0.0, clamped * accRate))
+        let accRemaining = max(1, accFile.length - accStartFrame)
+        if accStartFrame < accFile.length {
+            accompanimentPlayer.scheduleSegment(
+                accFile,
+                startingFrame: accStartFrame,
+                frameCount: AVAudioFrameCount(accRemaining),
+                at: nil,
+                completionHandler: nil
+            )
+        }
+
+        if let vFile = vocalGuideFile {
+            let vRate = vFile.processingFormat.sampleRate
+            let vStartFrame = AVAudioFramePosition(max(0.0, clamped * vRate))
+            let vRemaining = max(1, vFile.length - vStartFrame)
+            if vStartFrame < vFile.length {
+                vocalGuidePlayer.scheduleSegment(
+                    vFile,
+                    startingFrame: vStartFrame,
+                    frameCount: AVAudioFrameCount(vRemaining),
+                    at: nil,
+                    completionHandler: nil
+                )
+            }
+        }
+
+        seekOffsetSec = clamped
+        currentTime = clamped
+        playbackWallStart = Date()
+        pausedAccumulatedSec = 0
+        pauseBeganDate = wasPaused ? Date() : nil
+
+        pitchTracker.resetState()
+        ringBuffer.removeAll(keepingCapacity: true)
+        lastFrameTimestamp = clamped - 0.01
+
+        if clamped < prevTime {
+            livePitchHistory.removeAll { $0.time > clamped }
+            recordedFrames.removeAll { $0.time > clamped }
+        }
+
+        if !wasPaused {
+            accompanimentPlayer.play()
+            if vocalGuideFile != nil {
+                vocalGuidePlayer.play()
+            }
+            pauseFlag.set(false)
         }
     }
 
@@ -481,11 +555,11 @@ public final class AudioEngineManager {
                    let playerTime = self.accompanimentPlayer.playerTime(forNodeTime: nodeTime),
                    playerTime.sampleRate > 0,
                    playerTime.sampleTime >= 0 {
-                    let t = Double(playerTime.sampleTime) / playerTime.sampleRate
+                    let t = self.seekOffsetSec + Double(playerTime.sampleTime) / playerTime.sampleRate
                     self.currentTime = max(0, min(self.songDuration, t))
                 } else if let start = self.playbackWallStart {
                     // 音频节点预热兜底时钟，保证进度条绝不会卡死在 0:00
-                    let elapsed = (Date().timeIntervalSince(start) - self.pausedAccumulatedSec) * Double(self.playbackRate)
+                    let elapsed = self.seekOffsetSec + (Date().timeIntervalSince(start) - self.pausedAccumulatedSec) * Double(self.playbackRate)
                     self.currentTime = max(0, min(self.songDuration, elapsed))
                 }
             }
