@@ -102,35 +102,23 @@ struct LiveTunerView: View {
                             .frame(height: 200)
                         }
 
-                        // 3. 本次练声音域统计
-                        HStack(spacing: 12) {
-                            GlassCard {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("本次最低音").font(.caption).foregroundStyle(.secondary)
-                                    Text(sessionMinMidi.map(PitchMath.midiToNoteName) ?? "--")
-                                        .font(.title2.bold())
-                                        .foregroundStyle(KTVTheme.neonCyan)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            GlassCard {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("本次最高音").font(.caption).foregroundStyle(.secondary)
-                                    Text(sessionMaxMidi.map(PitchMath.midiToNoteName) ?? "--")
-                                        .font(.title2.bold())
-                                        .foregroundStyle(KTVTheme.neonPink)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            GlassCard {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("音量 dBFS").font(.caption).foregroundStyle(.secondary)
-                                    Text(String(format: "%.0f dB", audio.currentPitchFrame.rmsDb))
-                                        .font(.title2.bold().monospacedDigit())
-                                        .foregroundStyle(.white)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
+                        // 3. 本次练声音域统计（统一等高、防换行）
+                        HStack(spacing: 10) {
+                            statCard(
+                                title: "本次最低音",
+                                value: sessionMinMidi.map(PitchMath.midiToNoteName) ?? "--",
+                                valueColor: KTVTheme.neonCyan
+                            )
+                            statCard(
+                                title: "本次最高音",
+                                value: sessionMaxMidi.map(PitchMath.midiToNoteName) ?? "--",
+                                valueColor: KTVTheme.neonPink
+                            )
+                            statCard(
+                                title: "音量 dBFS",
+                                value: String(format: "%.0f dB", audio.currentPitchFrame.rmsDb),
+                                valueColor: .white
+                            )
                         }
 
                         if let err = audio.lastErrorMessage {
@@ -177,6 +165,24 @@ struct LiveTunerView: View {
                     audio.stop()
                 }
             }
+        }
+    }
+
+    private func statCard(title: String, value: String, valueColor: Color) -> some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Text(value)
+                    .font(.title3.bold().monospacedDigit())
+                    .foregroundStyle(valueColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
         }
     }
 }

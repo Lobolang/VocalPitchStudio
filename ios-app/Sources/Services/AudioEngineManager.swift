@@ -107,8 +107,11 @@ public final class AudioEngineManager {
         try session.setPreferredSampleRate(48_000)
         try session.setActive(true)
 
-        // 仅在外放模式启用 VoiceProcessing 硬件回声消除
-        try? engine.inputNode.setVoiceProcessingEnabled(routingMode == .speakerAEC)
+        // 仅在状态变化时切换 VoiceProcessing 硬件回声消除，避免触发音频会话重置
+        let wantAEC = (routingMode == .speakerAEC)
+        if engine.inputNode.isVoiceProcessingEnabled != wantAEC {
+            try? engine.inputNode.setVoiceProcessingEnabled(wantAEC)
+        }
     }
 
     /// 请求麦克风权限
@@ -262,7 +265,8 @@ public final class AudioEngineManager {
             + AVAudioSession.sharedInstance().outputLatency
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+        // format 传 nil 让 AVAudioEngine 自动匹配真实硬件/蓝牙输入格式，避免 0 通道或采样率变化抛 NSException
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             // 写入干声录音（后台音频线程直接落盘，避免跨线程访问 @MainActor 属性）
             if let file = writerFile {
                 try? file.write(from: buffer)
@@ -270,11 +274,13 @@ public final class AudioEngineManager {
 
             guard let self, let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
+            guard frameLength > 0 else { return }
+            let actualRate = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : sampleRate
             let chunk = Array(UnsafeBufferPointer(start: channelData, count: frameLength))
 
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning else { return }
-                self.consumeAudioChunk(chunk, sampleRate: sampleRate, ioLatency: sessionLatency)
+                self.consumeAudioChunk(chunk, sampleRate: actualRate, ioLatency: sessionLatency)
             }
         }
     }
