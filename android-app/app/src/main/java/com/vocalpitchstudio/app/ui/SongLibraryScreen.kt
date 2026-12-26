@@ -191,6 +191,17 @@ fun SongLibraryScreen(
                                     SmallTag("强力纯伴奏 v2", KTVColors.NeonGreen)
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    if (!song.hasLyrics) {
+                                        Text(
+                                            "搜歌词",
+                                            fontSize = 12.sp,
+                                            color = KTVColors.NeonGreen,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.clickable {
+                                                scope.launch { repo.searchOnlineLyrics(song) }
+                                            }
+                                        )
+                                    }
                                     Text(
                                         if (song.hasLyrics) "更换 LRC" else "导入 LRC",
                                         fontSize = 12.sp,

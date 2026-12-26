@@ -1,12 +1,18 @@
 package com.vocalpitchstudio.app.audio
 
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import com.vocalpitchstudio.app.model.LRCLine
 import com.vocalpitchstudio.app.model.LRCLyrics
 import com.vocalpitchstudio.app.model.VocalPhrase
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -419,4 +425,101 @@ object LRCParser {
             ((b[i + 1].toInt() and 0x7F) shl 14) or
             ((b[i + 2].toInt() and 0x7F) shl 7) or
             (b[i + 3].toInt() and 0x7F)
+
+    private data class LrcLibItem(
+        val trackName: String? = null,
+        val artistName: String? = null,
+        val duration: Double? = null,
+        val syncedLyrics: String? = null,
+        val plainLyrics: String? = null
+    )
+
+    fun cleanQueryFromFilename(rawTitle: String): Pair<String, String> {
+        val noBrackets = rawTitle.replace(Regex("""[\(\[（【][^)\]）】]*[\)\]）】]"""), " ")
+        val normalized = noBrackets
+            .replace("+-+", " - ")
+            .replace("_", " ")
+            .replace("—", " - ")
+            .replace("–", " - ")
+        val parts = normalized.split(" - ").map { it.trim() }.filter { it.isNotEmpty() }
+        val full = parts.joinToString(" ")
+        val track = if (parts.size >= 2) parts.last() else full
+        return full to track
+    }
+
+    /** 免费联网匹配精准同步 LRC 歌词（LRCLIB，自动清洗文件名并按歌曲时长优选） */
+    fun fetchOnlineLyrics(rawTitle: String, duration: Double): LRCLyrics? {
+        val (fullQuery, trackOnly) = cleanQueryFromFilename(rawTitle)
+        if (fullQuery.isBlank()) return null
+
+        val queries = if (trackOnly.isNotBlank() && trackOnly != fullQuery) listOf(fullQuery, trackOnly) else listOf(fullQuery)
+        val gson = Gson()
+        val listType = object : TypeToken<List<LrcLibItem>>() {}.type
+
+        for (q in queries) {
+            try {
+                val encoded = URLEncoder.encode(q, "UTF-8")
+                val conn = (URL("https://lrclib.net/api/search?q=$encoded").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 7000
+                    readTimeout = 8000
+                    setRequestProperty("User-Agent", "VocalAssistant/1.4")
+                }
+                if (conn.responseCode != 200) {
+                    conn.disconnect()
+                    continue
+                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                val items: List<LrcLibItem> = gson.fromJson(body, listType) ?: continue
+                val syncedList = items.filter { !it.syncedLyrics.isNullOrBlank() }
+                val best = syncedList.minByOrNull { abs((it.duration ?: duration) - duration) } ?: continue
+                val parsed = parse(best.syncedLyrics!!)
+                if (parsed.lines.isNotEmpty()) {
+                    return parsed.copy(
+                        artist = parsed.artist?.takeIf { it.isNotBlank() } ?: best.artistName,
+                        title = parsed.title?.takeIf { it.isNotBlank() } ?: best.trackName
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    /** 根据同步歌词估算「实际有人声演唱的窗口」，自动屏蔽前奏、中间长间奏与尾奏背景音乐 */
+    fun vocalActiveWindows(lrc: LRCLyrics?, duration: Double): List<Pair<Double, Double>> {
+        if (lrc == null) return emptyList()
+        val nonEmpty = lrc.lines.filter { ln ->
+            val t = ln.text.trim()
+            if (t.isEmpty()) return@filter false
+            val low = t.lowercase()
+            !(low.startsWith("作词") || low.startsWith("作曲") || low.startsWith("编曲") ||
+                low.startsWith("制作") || low.startsWith("词：") || low.startsWith("曲：") ||
+                low.startsWith("词:") || low.startsWith("曲:") || low.contains("纯音乐") ||
+                low.contains("间奏") || low == "music")
+        }
+        if (nonEmpty.isEmpty()) return emptyList()
+
+        val raw = ArrayList<Pair<Double, Double>>()
+        for (i in nonEmpty.indices) {
+            val cur = nonEmpty[i]
+            val charCount = cur.text.count { !it.isWhitespace() }
+            val estMaxSingDur = (charCount * 0.48 + 2.0).coerceIn(2.4, 9.5)
+            val nextTime = nonEmpty.getOrNull(i + 1)?.time ?: duration
+            val wStart = max(0.0, cur.time - 0.35)
+            val wEnd = min(duration, min(nextTime + 0.15, cur.time + estMaxSingDur))
+            if (wEnd > wStart) raw.add(wStart to wEnd)
+        }
+
+        val merged = ArrayList<Pair<Double, Double>>()
+        for (w in raw) {
+            if (merged.isNotEmpty() && w.first <= merged.last().second + 0.4) {
+                val prev = merged.removeAt(merged.lastIndex)
+                merged.add(prev.first to max(prev.second, w.second))
+            } else {
+                merged.add(w)
+            }
+        }
+        return merged
+    }
 }

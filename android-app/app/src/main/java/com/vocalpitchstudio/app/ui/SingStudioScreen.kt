@@ -169,28 +169,45 @@ fun SingStudioScreen(
                 Text("${song.estimatedKey} · $noteStr", fontSize = 11.sp, color = KTVColors.NeonCyan)
             }
             Text(
-                if (lyrics == null) "导入LRC" else "换LRC",
+                if (lyrics == null) "🔍 搜词" else "换LRC",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 color = KTVColors.NeonCyan,
+                maxLines = 1,
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(KTVColors.NeonCyan.copy(alpha = 0.2f))
-                    .clickable { lrcPicker.launch(arrayOf("*/*")) }
+                    .clickable {
+                        if (lyrics == null) {
+                            scope.launch {
+                                val ok = repo.searchOnlineLyrics(song)
+                                if (ok) {
+                                    lyrics = repo.loadLyrics(song.id)
+                                    analysis = repo.loadAnalysis(song.id)
+                                } else {
+                                    lrcPicker.launch(arrayOf("*/*"))
+                                }
+                            }
+                        } else {
+                            lrcPicker.launch(arrayOf("*/*"))
+                        }
+                    }
                     .padding(horizontal = 9.dp, vertical = 5.dp)
             )
             Text(
-                routingMode.label,
-                fontSize = 10.sp,
-                color = Color.White,
+                if (routingMode == AndroidRoutingMode.SPEAKER_AEC) "🔊 防串音" else "🎧 耳机",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (routingMode == AndroidRoutingMode.SPEAKER_AEC) KTVColors.NeonGreen else KTVColors.NeonPink,
+                maxLines = 1,
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.1f))
+                    .background((if (routingMode == AndroidRoutingMode.SPEAKER_AEC) KTVColors.NeonGreen else KTVColors.NeonPink).copy(alpha = 0.18f))
                     .clickable(enabled = !isRunning) {
                         val next = if (routingMode == AndroidRoutingMode.HEADPHONE) AndroidRoutingMode.SPEAKER_AEC else AndroidRoutingMode.HEADPHONE
                         audio.setRoutingMode(next)
                     }
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
             )
         }
 

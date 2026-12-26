@@ -139,7 +139,7 @@ class SongLibraryRepository(private val context: Context) {
             lyricsFile(song.id).writeText(LRCParser.serialize(lrc))
 
             loadAnalysis(song.id)?.let { analysis ->
-                val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc)
+                val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc, analysis.duration)
                 val updated = analysis.copy(phrases = updatedPhrases)
                 File(songDir(song.id), "reference_analysis.json").writeText(gson.toJson(updated))
             }
@@ -185,6 +185,23 @@ class SongLibraryRepository(private val context: Context) {
     fun deleteAllReports() {
         reportsRoot.listFiles()?.filter { it.extension == "json" }?.forEach { it.delete() }
         reloadAll()
+    }
+
+    suspend fun searchOnlineLyrics(song: SongPackage): Boolean = withContext(Dispatchers.IO) {
+        val lrc = LRCParser.fetchOnlineLyrics(song.title, song.duration)
+        if (lrc == null || lrc.lines.isEmpty()) return@withContext false
+        lyricsFile(song.id).writeText(LRCParser.serialize(lrc))
+        loadAnalysis(song.id)?.let { analysis ->
+            val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc, analysis.duration)
+            File(songDir(song.id), "reference_analysis.json").writeText(gson.toJson(analysis.copy(phrases = updatedPhrases)))
+        }
+        val updatedPkg = song.copy(
+            hasLyrics = true,
+            artist = lrc.artist?.takeIf { it.isNotBlank() } ?: song.artist
+        )
+        File(songDir(song.id), "meta.json").writeText(gson.toJson(updatedPkg))
+        reloadAll()
+        true
     }
 
     private fun queryDisplayName(uri: Uri): String? {

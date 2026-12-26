@@ -30,8 +30,8 @@ import kotlin.math.min
 import kotlin.math.pow
 
 enum class AndroidRoutingMode(val label: String) {
-    HEADPHONE("标准大音量"),
-    SPEAKER_AEC("外放防串音")
+    HEADPHONE("耳机"),
+    SPEAKER_AEC("防串音")
 }
 
 /**
@@ -73,7 +73,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
     private val _livePlaybackTime = MutableStateFlow<Double?>(null)
     val livePlaybackTime: StateFlow<Double?> = _livePlaybackTime.asStateFlow()
 
-    private val _routingMode = MutableStateFlow(AndroidRoutingMode.HEADPHONE)
+    private val _routingMode = MutableStateFlow(AndroidRoutingMode.SPEAKER_AEC)
     val routingMode: StateFlow<AndroidRoutingMode> = _routingMode.asStateFlow()
 
     private val _isAccompanimentEnabled = MutableStateFlow(true)
@@ -398,11 +398,18 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 }.onFailure { wavRaf = null }
             }
 
-            val tracker = RealtimePitchTracker(frameSize = frameSize)
+            val wantAec = _routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value
+            val tracker = RealtimePitchTracker(
+                frameSize = frameSize,
+                clarityThreshold = if (wantAec) 0.76 else 0.72,
+                rmsDbThreshold = if (wantAec) -36.0 else -44.0
+            )
             val readShortBuf = ShortArray(1024)
             val ring = FloatArray(frameSize * 4)
             var ringCount = 0
             var totalSamples = 0L
+            var lastTs = -1.0
+            val hopSec = hopSize.toDouble() / sampleRate.toDouble()
             val window = FloatArray(frameSize)
             var lastUiEmitMs = 0L
 
@@ -423,22 +430,28 @@ class AudioEngineController(private val cacheDir: File? = null) {
                     if (ringCount + read > ring.size) ringCount = 0
                     for (i in 0 until read) ring[ringCount++] = readShortBuf[i] / 32768.0f
 
-                    while (ringCount >= frameSize) {
-                        System.arraycopy(ring, 0, window, 0, frameSize)
-                        val remaining = ringCount - hopSize
-                        System.arraycopy(ring, hopSize, ring, 0, remaining)
-                        ringCount = remaining
-                        totalSamples += hopSize
+                    if (ringCount >= frameSize) {
+                        val numFrames = (ringCount - frameSize) / hopSize + 1
+                        val anchor = max(0.0, _currentTime.value - 0.04)
+                        for (k in 0 until numFrames) {
+                            System.arraycopy(ring, 0, window, 0, frameSize)
+                            val remaining = ringCount - hopSize
+                            System.arraycopy(ring, hopSize, ring, 0, remaining)
+                            ringCount = remaining
+                            totalSamples += hopSize
 
-                        val ts = if (_isPlayingSong.value) {
-                            max(0.0, _currentTime.value - 0.04)
-                        } else {
-                            totalSamples.toDouble() / sampleRate.toDouble()
+                            val ts = if (_isPlayingSong.value) {
+                                val cand = max(0.0, anchor - (numFrames - 1 - k) * hopSec)
+                                max(lastTs + 0.004, cand)
+                            } else {
+                                totalSamples.toDouble() / sampleRate.toDouble()
+                            }
+                            lastTs = ts
+
+                            val frame = tracker.processRealtimeFrame(window, sampleRate.toDouble(), ts)
+                            _currentFrame.value = frame
+                            synchronized(capturedFrames) { capturedFrames.add(frame) }
                         }
-
-                        val frame = tracker.processRealtimeFrame(window, sampleRate.toDouble(), ts)
-                        _currentFrame.value = frame
-                        synchronized(capturedFrames) { capturedFrames.add(frame) }
 
                         val now = System.currentTimeMillis()
                         if (now - lastUiEmitMs >= 33L) {

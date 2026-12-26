@@ -11,6 +11,10 @@ import com.vocalpitchstudio.app.model.PitchMath
 import com.vocalpitchstudio.app.model.ReferenceAnalysis
 import com.vocalpitchstudio.app.model.SeparationProgress
 import com.vocalpitchstudio.app.model.VocalPhrase
+import org.jflac.FLACDecoder
+import org.jflac.PCMProcessor
+import org.jflac.metadata.StreamInfo
+import org.jflac.util.ByteData
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -87,6 +91,7 @@ object SongSeparationService {
             tempAccRaw.delete()
 
             onProgress(SeparationProgress("正在提取原唱参考音高曲线 (F0)...", 0.78f))
+            val duration = totalFrames.toDouble() / sampleRate.toDouble()
             val f0Hop = max(1, (sampleRate * 0.01).roundToInt())
             val f0HopSec = f0Hop.toDouble() / sampleRate.toDouble()
             val adaptiveRms = computeAdaptiveThresholdFromEnv(stats.vocBlockDbs, vocGain)
@@ -97,18 +102,19 @@ object SongSeparationService {
                 rmsDbThreshold = adaptiveRms,
                 vocalDominanceEnv = stats.vocalDomRatio,
                 envBlockSec = 0.04,
+                duration = duration,
                 lrc = preEmbeddedLrc
             )
 
-            onProgress(SeparationProgress("正在切分乐句并解析内嵌歌词...", 0.92f))
-            val duration = totalFrames.toDouble() / sampleRate.toDouble()
+            onProgress(SeparationProgress("正在切分乐句并匹配同步歌词...", 0.92f))
             val rawPhrases = segmentPhrases(rawFrames, f0HopSec, lrc = preEmbeddedLrc)
             val finalLrc = if (preEmbeddedLrc != null && preEmbeddedLrc.lines.isNotEmpty()) {
                 preEmbeddedLrc
             } else {
                 LRCParser.extractEmbeddedLyrics(sourceFile, rawPhrases, duration)
+                    ?: LRCParser.fetchOnlineLyrics(title, duration)
             }
-            val finalPhrases = filterPhrasesWithLyrics(rawPhrases, finalLrc)
+            val finalPhrases = filterPhrasesWithLyrics(rawPhrases, finalLrc, duration)
 
             val analysis = ReferenceAnalysis(
                 songId = songId,
@@ -141,16 +147,168 @@ object SongSeparationService {
     )
 
     /**
-     * 零 OOM 流式解码：MediaExtractor + MediaCodec 直接流式写入 stereo 16-bit PCM 临时文件，
-     * 兼容 16-bit / 24-bit / 32-bit / Float PCM 及 88.2kHz/96kHz FLAC 自动 2:1 降采。
+     * 零 OOM 流式解码（v1.4 彻底修复安卓 FLAC `Failed to instantiate extractor.`）：
+     * 1) 自动扫描前 512KB 查找 "fLaC" 魔数（自动跳过国内 FLAC 头部常见的 ID3v2 附加标签）
+     * 2) 优先 Android 原生 MediaExtractor + MediaCodec（支持偏移直读）
+     * 3) 若系统 ROM 缺失 FLAC 提取器或报 instantiate extractor 错误，无缝切到纯 Java jFLAC 流式软解！
      */
     private fun decodeToStereoPcm16File(
         file: File,
         outPcmFile: File,
         onProgress: (Float) -> Unit
     ): Pair<Int, Int> {
+        val flacOffset = findFlacMagicOffset(file)
+        if (flacOffset >= 0) {
+            // 先试系统硬解（跳过前缀 ID3v2 偏移），失败则 100% 走纯 Java jFLAC 流式软解
+            val nativeRes = runCatching {
+                decodeWithMediaExtractor(file, outPcmFile, startOffset = flacOffset.toLong(), onProgress = onProgress)
+            }.getOrNull()
+            if (nativeRes != null && nativeRes.second > N_FFT) {
+                return nativeRes
+            }
+            return decodeFlacWithJFlac(file, flacOffset.toLong(), outPcmFile, onProgress)
+        }
+
+        return try {
+            decodeWithMediaExtractor(file, outPcmFile, startOffset = 0L, onProgress = onProgress)
+        } catch (e: Throwable) {
+            throw IllegalStateException("无法解码该音频文件（若为 QQ/网易云加密音频请先转为标准 FLAC 或 MP3）：${e.message}", e)
+        }
+    }
+
+    /** 扫描前 512KB 查找 "fLaC" 魔数偏移，兼容头部带 ID3v2 标签的中文 FLAC 文件 */
+    private fun findFlacMagicOffset(file: File): Int {
+        return try {
+            val scanLen = min(file.length(), 512 * 1024L).toInt()
+            if (scanLen < 4) return -1
+            val buf = ByteArray(scanLen)
+            FileInputStream(file).use { ins ->
+                var read = 0
+                while (read < scanLen) {
+                    val r = ins.read(buf, read, scanLen - read)
+                    if (r <= 0) break
+                    read += r
+                }
+                for (i in 0 until read - 3) {
+                    if (buf[i] == 0x66.toByte() && buf[i + 1] == 0x4C.toByte() &&
+                        buf[i + 2] == 0x61.toByte() && buf[i + 3] == 0x43.toByte()
+                    ) {
+                        return i
+                    }
+                }
+            }
+            -1
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    /** 纯 Java jFLAC 流式软解兜底（支持 8/16/24-bit、单/双/多声道与 96kHz 自动降采，峰值内存 < 5MB） */
+    private fun decodeFlacWithJFlac(
+        file: File,
+        startOffset: Long,
+        outPcmFile: File,
+        onProgress: (Float) -> Unit
+    ): Pair<Int, Int> {
+        var sampleRate = 44_100
+        var channels = 2
+        var bitsPerSample = 16
+        var totalSamplesEst = 0L
+        var decimation = 1
+        var decimationCounter = 0
+        var writtenFrames = 0
+
+        BufferedOutputStream(FileOutputStream(outPcmFile), 65536).use { out ->
+            BufferedInputStream(FileInputStream(file), 65536).use { ins ->
+                var toSkip = startOffset
+                while (toSkip > 0) {
+                    val s = ins.skip(toSkip)
+                    if (s <= 0) break
+                    toSkip -= s
+                }
+
+                val outChunk = ByteArray(16384)
+                val decoder = FLACDecoder(ins)
+                decoder.addPCMProcessor(object : PCMProcessor {
+                    override fun processStreamInfo(streamInfo: StreamInfo) {
+                        sampleRate = max(8000, streamInfo.sampleRate)
+                        channels = max(1, streamInfo.channels)
+                        bitsPerSample = streamInfo.bitsPerSample
+                        totalSamplesEst = streamInfo.totalSamples
+                        decimation = if (sampleRate > 50_000) 2 else 1
+                    }
+
+                    override fun processPCM(pcm: ByteData) {
+                        val raw = pcm.data
+                        val len = pcm.len
+                        if (len <= 0) return
+                        val bytesPerSample = max(1, (bitsPerSample + 7) / 8)
+                        val frameStride = bytesPerSample * channels
+                        val frameCount = len / max(1, frameStride)
+                        var outPos = 0
+
+                        fun readNormSample(offset: Int): Float = when (bytesPerSample) {
+                            1 -> ((raw[offset].toInt() and 0xFF) - 128) / 128.0f
+                            3 -> {
+                                val b0 = raw[offset].toInt() and 0xFF
+                                val b1 = raw[offset + 1].toInt() and 0xFF
+                                val b2 = raw[offset + 2].toInt()
+                                ((b2 shl 16) or (b1 shl 8) or b0) / 8388608.0f
+                            }
+                            else -> {
+                                val s = ((raw[offset + 1].toInt() shl 8) or (raw[offset].toInt() and 0xFF)).toShort()
+                                s / 32768.0f
+                            }
+                        }
+
+                        for (f in 0 until frameCount) {
+                            decimationCounter++
+                            if (decimation > 1 && (decimationCounter % decimation) != 0) continue
+
+                            val base = f * frameStride
+                            val l = readNormSample(base)
+                            val r = if (channels >= 2) readNormSample(base + bytesPerSample) else l
+                            val ls = (l.coerceIn(-1f, 1f) * 32767f).toInt()
+                            val rs = (r.coerceIn(-1f, 1f) * 32767f).toInt()
+
+                            outChunk[outPos++] = (ls and 0xFF).toByte()
+                            outChunk[outPos++] = ((ls ushr 8) and 0xFF).toByte()
+                            outChunk[outPos++] = (rs and 0xFF).toByte()
+                            outChunk[outPos++] = ((rs ushr 8) and 0xFF).toByte()
+                            writtenFrames++
+
+                            if (outPos >= outChunk.size - 4) {
+                                out.write(outChunk, 0, outPos)
+                                outPos = 0
+                            }
+                        }
+                        if (outPos > 0) out.write(outChunk, 0, outPos)
+                        if (totalSamplesEst > 0) {
+                            onProgress((writtenFrames.toFloat() * decimation / totalSamplesEst.toFloat()).coerceIn(0f, 1f))
+                        }
+                    }
+                })
+                decoder.decode()
+            }
+        }
+
+        val finalRate = if (decimation > 1) sampleRate / decimation else sampleRate
+        return finalRate to writtenFrames
+    }
+
+    private fun decodeWithMediaExtractor(
+        file: File,
+        outPcmFile: File,
+        startOffset: Long,
+        onProgress: (Float) -> Unit
+    ): Pair<Int, Int> {
         val extractor = MediaExtractor()
-        extractor.setDataSource(file.absolutePath)
+        val fis = FileInputStream(file)
+        if (startOffset > 0L) {
+            extractor.setDataSource(fis.fd, startOffset, file.length() - startOffset)
+        } else {
+            extractor.setDataSource(fis.fd)
+        }
         var trackIndex = -1
         var format: MediaFormat? = null
         for (i in 0 until extractor.trackCount) {
@@ -279,6 +437,7 @@ object SongSeparationService {
                 runCatching { codec.stop() }
                 runCatching { codec.release() }
                 runCatching { extractor.release() }
+                runCatching { fis.close() }
             }
         }
 
@@ -439,11 +598,12 @@ object SongSeparationService {
                             val lrBalance = (2.0 * magL * magR) / (magL * magL + magR * magR + 1e-8)
                             val centerScore = centerRatio * (0.42 + 0.58 * lrBalance)
 
-                            val remNorm = ((centerScore - 0.50) / 0.25).coerceIn(0.0, 1.0)
-                            val rawRem = remNorm.pow(1.25) * 0.96 * removeBandWeight[k]
+                            // v1.4 全中置人声强力直减（86%~98% 消居中干声，保留 <125Hz 低音贝斯与立体声伴奏）
+                            val remBoost = ((centerScore - 0.38) / 0.30).coerceIn(0.0, 1.0)
+                            val rawRem = (0.86 + 0.12 * remBoost) * removeBandWeight[k]
 
-                            val vocNorm = ((centerScore - 0.60) / 0.26).coerceIn(0.0, 1.0)
-                            val rawVoc = vocNorm.pow(1.55) * vocalBandWeight[k]
+                            val vocNorm = ((centerScore - 0.62) / 0.24).coerceIn(0.0, 1.0)
+                            val rawVoc = vocNorm.pow(1.65) * vocalBandWeight[k]
 
                             val smoothVoc = median3(prevVocM[k], currVocM[k], rawVoc)
                             val smoothRem = median3(prevRemM[k], currRemM[k], rawRem)
@@ -599,7 +759,7 @@ object SongSeparationService {
         }
     }
 
-    /** 流式读取 vocals.wav 提取 F0 音高轨（零全曲 FloatArray 分配，并过滤纯前奏/间奏背景音乐） */
+    /** 流式读取 vocals.wav 提取 F0 音高轨（三段全过滤：前奏 + 中间间奏 + 尾奏绝不生成跟唱条） */
     private fun extractF0StreamingFromWav(
         vocalsWav: File,
         sampleRate: Int,
@@ -607,15 +767,16 @@ object SongSeparationService {
         rmsDbThreshold: Double,
         vocalDominanceEnv: FloatArray,
         envBlockSec: Double,
+        duration: Double,
         lrc: LRCLyrics?
     ): List<PitchFrame> {
         val frameSize = 2048
         val tracker = RealtimePitchTracker(
             frameSize = frameSize,
-            clarityThreshold = 0.72,
+            clarityThreshold = 0.75,
             rmsDbThreshold = rmsDbThreshold
         )
-        val firstLyricTime = lrc?.lines?.firstOrNull { it.text.isNotBlank() }?.time
+        val activeWindows = LRCParser.vocalActiveWindows(lrc, duration)
         val frames = ArrayList<PitchFrame>()
         val ring = FloatArray(frameSize + hopSamples * 4)
         var ringCount = 0
@@ -624,7 +785,6 @@ object SongSeparationService {
         val readBuf = ByteArray(8192)
 
         BufferedInputStream(FileInputStream(vocalsWav), 65536).use { ins ->
-            // 跳过 44 字节 WAV 文件头
             var skipped = 0L
             while (skipped < 44) {
                 val s = ins.skip(44 - skipped)
@@ -649,11 +809,11 @@ object SongSeparationService {
                         val centerTime = (totalConsumed + frameSize * 0.5) / sampleRate.toDouble()
                         val rawFrame = tracker.processRealtimeFrame(window, sampleRate.toDouble(), centerTime)
 
-                        // 过滤纯前奏/间奏背景音乐
                         val envIdx = (centerTime / envBlockSec).toInt().coerceIn(0, vocalDominanceEnv.lastIndex)
                         val domRatio = vocalDominanceEnv[envIdx]
-                        val isIntroBeforeLyrics = firstLyricTime != null && centerTime < max(0.0, firstLyricTime - 0.55)
-                        val finalFrame = if (rawFrame.isVoiced && (isIntroBeforeLyrics || domRatio < 0.24f)) {
+                        val outsideVocalWindow = activeWindows.isNotEmpty() && activeWindows.none { centerTime in it.first..it.second }
+                        val lowInstrument = rawFrame.frequency < 105.0
+                        val finalFrame = if (rawFrame.isVoiced && (outsideVocalWindow || domRatio < 0.26f || lowInstrument)) {
                             rawFrame.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
                         } else {
                             rawFrame
@@ -702,24 +862,30 @@ object SongSeparationService {
         return round((60.0 * fps / max(1, bestLag)) * 10.0) / 10.0
     }
 
-    fun filterPhrasesWithLyrics(phrases: List<VocalPhrase>, lrc: LRCLyrics?): List<VocalPhrase> {
-        if (lrc == null) return phrases
-        val nonEmpty = lrc.lines.filter {
-            val t = it.text.trim()
-            t.isNotEmpty() && !t.contains("纯音乐") && !t.contains("间奏")
-        }
-        val firstT = nonEmpty.firstOrNull()?.time ?: return phrases
-        val filtered = phrases.filter { ph ->
-            if (ph.endTime < firstT - 0.45) return@filter false
-            nonEmpty.any { ln ->
-                val lnEnd = ln.endTime ?: (ln.time + 6.0)
-                ph.endTime >= ln.time - 0.6 && ph.startTime <= min(lnEnd + 0.8, ln.time + 9.0)
+    fun filterPhrasesWithLyrics(phrases: List<VocalPhrase>, lrc: LRCLyrics?, duration: Double = 600.0): List<VocalPhrase> {
+        val windows = LRCParser.vocalActiveWindows(lrc, duration)
+        if (windows.isEmpty() || lrc == null) return phrases
+        val kept = ArrayList<VocalPhrase>()
+        for (ph in phrases) {
+            val validNotes = ph.notes.filter { nb ->
+                val mid = 0.5 * (nb.startTime + nb.endTime)
+                windows.any { mid in it.first..it.second }
             }
+            if (validNotes.isEmpty()) continue
+            val sT = validNotes.first().startTime
+            val eT = validNotes.last().endTime
+            if (eT - sT < 0.40) continue
+            kept.add(
+                VocalPhrase(
+                    index = kept.size,
+                    startTime = sT,
+                    endTime = eT,
+                    lyric = lrc.lyricsInSpan(sT, eT),
+                    notes = validNotes
+                )
+            )
         }
-        val keep = if (filtered.isEmpty()) phrases else filtered
-        return keep.mapIndexed { idx, ph ->
-            ph.copy(index = idx, lyric = lrc.lyricsInSpan(ph.startTime, ph.endTime))
-        }
+        return if (kept.isEmpty()) phrases else kept
     }
 
     fun buildWavHeader(dataSize: Int, sampleRate: Int, channels: Int): ByteArray {
@@ -744,7 +910,7 @@ object SongSeparationService {
     fun quantizeNotes(
         phraseFrames: List<PitchFrame>,
         hopSeconds: Double,
-        minNoteDuration: Double = 0.11,
+        minNoteDuration: Double = 0.13,
         pitchMergeTolerance: Double = 0.65
     ): List<NoteBlock> {
         val notes = ArrayList<NoteBlock>()
@@ -797,7 +963,7 @@ object SongSeparationService {
         hopSeconds: Double,
         lrc: LRCLyrics? = null,
         minSilenceGap: Double = 0.35,
-        minPhraseDuration: Double = 0.55
+        minPhraseDuration: Double = 0.65
     ): List<VocalPhrase> {
         val phrases = ArrayList<VocalPhrase>()
         val bucket = ArrayList<PitchFrame>()

@@ -25,8 +25,10 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
@@ -44,13 +46,13 @@ import kotlin.math.max
 import kotlin.math.min
 
 private val ROLL_NATURAL_PCS = setOf(0, 2, 4, 5, 7, 9, 11)
-private val ROLL_ORANGE = Color(0xFFFB923C)
+private val GOLDEN_YELLOW = Color(0xFFFACC15)
 
 /**
- * Android v1.3 KTV 实时滚动音高卷帘：
+ * Android v1.4 KTV 实时滚动音高卷帘：
  * - 左侧 Y 轴完整显示 C / D / E / F / G / A / B 全音名刻度，支持上下拖动微调视野
- * - 纯前奏/间奏无音符块时显示「♪ 背景音乐间奏 · 无需跟唱 ♪」提示
- * - 内置跳变过滤与暗描边，轨迹清晰不杂乱
+ * - 用户实时演唱音高改为「一条丝滑亮金黄曲线 (#FACC15)」+ 5 点平滑与二次贝塞尔拟合，告别彩色竖点堆叠
+ * - 纯前奏/中间间奏/尾奏无目标音符块时显示「♪ 背景音乐间奏 · 无需跟唱 ♪」
  */
 @Composable
 fun PitchRollCanvas(
@@ -121,7 +123,6 @@ fun PitchRollCanvas(
                 return size.height * (1f - norm)
             }
 
-            // Y 轴底色与分割线
             drawRect(Color.White.copy(alpha = 0.025f), Offset.Zero, Size(yAxisW, size.height))
             drawLine(Color.White.copy(alpha = 0.26f), Offset(yAxisW, 0f), Offset(yAxisW, size.height), 2f)
 
@@ -172,13 +173,13 @@ fun PitchRollCanvas(
                     val rectTop = Offset(x1, y - 5.5f * density)
                     val rectSize = Size(max(5f * density, x2 - x1), 11f * density)
                     drawRoundRect(
-                        color = if (active) KTVColors.NeonCyan.copy(alpha = 0.85f) else KTVColors.NeonCyan.copy(alpha = 0.36f),
+                        color = if (active) KTVColors.NeonCyan.copy(alpha = 0.82f) else KTVColors.NeonCyan.copy(alpha = 0.35f),
                         topLeft = rectTop,
                         size = rectSize,
                         cornerRadius = CornerRadius(5.5f * density, 5.5f * density)
                     )
                     drawRoundRect(
-                        color = if (active) Color.White.copy(alpha = 0.95f) else KTVColors.NeonCyan.copy(alpha = 0.6f),
+                        color = if (active) Color.White.copy(alpha = 0.95f) else KTVColors.NeonCyan.copy(alpha = 0.62f),
                         topLeft = rectTop,
                         size = rectSize,
                         cornerRadius = CornerRadius(5.5f * density, 5.5f * density),
@@ -186,51 +187,40 @@ fun PitchRollCanvas(
                     )
                 }
 
-                // 用户实时音高轨迹（带跳变过滤与暗描边）
-                val visibleUser = userFrames.filter { it.time >= startTime && it.time <= currentTime + 0.05 }
-                var prevPt: Offset? = null
-                var prevTime = -10.0
-                var prevMidi = -100.0
-
-                for (fr in visibleUser) {
-                    if (!fr.isVoiced || fr.midi <= 0.0) {
-                        prevPt = null
-                        continue
+                // 单条丝滑亮金黄演唱曲线（5 点中值平滑 + 二次贝塞尔曲线）
+                val segments = buildSmoothRollSegments(
+                    userFrames = userFrames,
+                    visibleNotes = visibleNotes,
+                    startTime = startTime - 0.15,
+                    endTime = currentTime + 0.05,
+                    keyTransposeSemitones = keyTransposeSemitones,
+                    allowOctaveShift = allowOctaveShift
+                )
+                for (seg in segments) {
+                    if (seg.size < 2) continue
+                    val path = Path()
+                    path.moveTo(xForTime(seg[0].first), yForMidi(seg[0].second))
+                    for (i in 1 until seg.size) {
+                        val px = xForTime(seg[i - 1].first)
+                        val py = yForMidi(seg[i - 1].second)
+                        val cx = xForTime(seg[i].first)
+                        val cy = yForMidi(seg[i].second)
+                        path.quadraticTo(px, py, (px + cx) * 0.5f, (py + cy) * 0.5f)
                     }
-                    val target = visibleNotes.firstOrNull { fr.time in it.startTime..it.endTime }
-                    var displayMidi = fr.midi
-                    var color = ROLL_ORANGE
-                    if (target != null) {
-                        val targetM = target.midiPitch + keyTransposeSemitones
-                        if (allowOctaveShift) {
-                            val d0 = abs(fr.midi - targetM)
-                            val dDown = abs(fr.midi - 12 - targetM)
-                            val dUp = abs(fr.midi + 12 - targetM)
-                            if (dDown < d0 && dDown < dUp) displayMidi = fr.midi - 12
-                            else if (dUp < d0 && dUp < dDown) displayMidi = fr.midi + 12
-                        }
-                        color = KTVColors.colorForCentError(abs(displayMidi - targetM) * 100.0)
-                    }
-
-                    val pt = Offset(xForTime(fr.time), yForMidi(displayMidi))
-                    val p0 = prevPt
-                    if (p0 != null && (fr.time - prevTime) < 0.08 && abs(displayMidi - prevMidi) < 2.5) {
-                        drawLine(Color.Black.copy(alpha = 0.65f), p0, pt, strokeWidth = 5.5f * density, cap = StrokeCap.Round)
-                        drawLine(color, p0, pt, strokeWidth = 3.4f * density, cap = StrokeCap.Round)
-                    }
-                    prevPt = pt
-                    prevTime = fr.time
-                    prevMidi = displayMidi
+                    val lastPt = seg.last()
+                    path.lineTo(xForTime(lastPt.first), yForMidi(lastPt.second))
+                    drawPath(path, GOLDEN_YELLOW.copy(alpha = 0.28f), style = Stroke(width = 8.5f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(path, GOLDEN_YELLOW, style = Stroke(width = 3.2f * density, cap = StrokeCap.Round, join = StrokeJoin.Round))
                 }
 
-                val last = visibleUser.lastOrNull()
-                if (last != null && last.isVoiced && last.midi > 0.0) {
-                    val cy = yForMidi(last.midi)
-                    drawCircle(ROLL_ORANGE.copy(alpha = 0.38f), 8f * density, Offset(playheadX, cy))
+                val lastPt = segments.lastOrNull()?.lastOrNull()
+                if (lastPt != null && abs(currentTime - lastPt.first) < 0.16) {
+                    val cy = yForMidi(lastPt.second)
+                    drawCircle(GOLDEN_YELLOW.copy(alpha = 0.40f), 8f * density, Offset(playheadX, cy))
                     drawCircle(Color.White, 4f * density, Offset(playheadX, cy))
                 }
 
-                drawLine(Color.White.copy(alpha = 0.70f), Offset(playheadX, 0f), Offset(playheadX, size.height), 2.5f)
+                drawLine(Color.White.copy(alpha = 0.72f), Offset(playheadX, 0f), Offset(playheadX, size.height), 2.5f)
             }
         }
 
@@ -248,6 +238,64 @@ fun PitchRollCanvas(
                     .clickable { manualVerticalShift = 0.0 }
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             )
+        }
+    }
+}
+
+private fun buildSmoothRollSegments(
+    userFrames: List<PitchFrame>,
+    visibleNotes: List<NoteBlock>,
+    startTime: Double,
+    endTime: Double,
+    keyTransposeSemitones: Double,
+    allowOctaveShift: Boolean
+): List<List<Pair<Double, Double>>> {
+    val rawSegs = ArrayList<List<Pair<Double, Double>>>()
+    var cur = ArrayList<Pair<Double, Double>>()
+    for (fr in userFrames) {
+        if (fr.time < startTime || fr.time > endTime) continue
+        if (!fr.isVoiced || fr.midi <= 0.0) {
+            if (cur.size >= 3) rawSegs.add(cur)
+            cur = ArrayList()
+            continue
+        }
+        var displayMidi = fr.midi
+        if (allowOctaveShift) {
+            val tn = visibleNotes.firstOrNull { fr.time in it.startTime..it.endTime }
+            if (tn != null) {
+                val targetM = tn.midiPitch + keyTransposeSemitones
+                val d0 = abs(fr.midi - targetM)
+                val dDown = abs(fr.midi - 12 - targetM)
+                val dUp = abs(fr.midi + 12 - targetM)
+                if (dDown < d0 && dDown < dUp) displayMidi = fr.midi - 12
+                else if (dUp < d0 && dUp < dDown) displayMidi = fr.midi + 12
+            }
+        }
+        val last = cur.lastOrNull()
+        if (last != null && ((fr.time - last.first) > 0.085 || abs(displayMidi - last.second) > 2.5)) {
+            if (cur.size >= 3) rawSegs.add(cur)
+            cur = ArrayList()
+        }
+        cur.add(fr.time to displayMidi)
+    }
+    if (cur.size >= 3) rawSegs.add(cur)
+
+    return rawSegs.map { seg ->
+        val n = seg.size
+        val med = DoubleArray(n)
+        for (i in 0 until n) {
+            val lo = max(0, i - 2)
+            val hi = min(n - 1, i + 2)
+            val win = ArrayList<Double>(hi - lo + 1)
+            for (k in lo..hi) win.add(seg[k].second)
+            win.sort()
+            med[i] = win[win.size / 2]
+        }
+        List(n) { i ->
+            val p = med[max(0, i - 1)]
+            val c = med[i]
+            val nx = med[min(n - 1, i + 1)]
+            seg[i].first to (0.25 * p + 0.50 * c + 0.25 * nx)
         }
     }
 }
