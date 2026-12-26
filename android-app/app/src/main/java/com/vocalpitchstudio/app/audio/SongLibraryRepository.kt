@@ -142,15 +142,14 @@ class SongLibraryRepository(private val context: Context) {
         val dir = songDir(songId).apply { mkdirs() }
         val displayTitle = if (item.artist.isBlank() || item.artist == "未知歌手") item.name else "${item.artist} - ${item.name}"
         val apiBase = OnlineMusicService.getApiBaseUrl(context)
+        val useCustom = OnlineMusicService.hasCustomApiUrl(context)
 
         try {
-            val (audioUrl, ext) = OnlineMusicService.resolveAudioUrl(apiBase, item)
-            _importProgress.value = SeparationProgress("正在下载高清音频 (${item.name})...", 0.12f)
-            val localCopy = File(dir, "original.$ext")
-            OnlineMusicService.downloadFile(audioUrl, localCopy)
+            _importProgress.value = SeparationProgress("正在高速下载高清音频 (${item.name})...", 0.10f)
+            val localCopy = OnlineMusicService.downloadBestAudio(apiBase, useCustom, item, dir)
 
             _importProgress.value = SeparationProgress("正在获取官方同步歌词...", 0.24f)
-            val fetchedLrc = OnlineMusicService.fetchLyrics(apiBase, item)
+            val fetchedLrc = OnlineMusicService.fetchLyrics(apiBase, useCustom, item)
 
             runSeparationAndSave(localCopy, songId, displayTitle, item.artist, dir, fetchedLrc)
         } catch (e: Throwable) {

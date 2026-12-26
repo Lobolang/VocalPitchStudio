@@ -44,6 +44,78 @@ jobs:
             IPA_FILE=$(find /tmp/ios_art -name "*.ipa" | head -n 1 || true)
             if [ -n "$IPA_FILE" ]; then
               cp "$IPA_FILE" /tmp/release_assets/VocalPitchStudio-unsigned.ipa
+
+              # 自动生成 SideStore / AltStore 2.0 自动更新源 sidestore-source.json
+              python3 - <<'PYEOF'
+          import json, os, plistlib, zipfile
+          from datetime import datetime, timezone
+
+          ipa_path = "/tmp/release_assets/VocalPitchStudio-unsigned.ipa"
+          ipa_size = os.path.getsize(ipa_path)
+          version = "1.8.1"
+          build_ver = "9"
+          bundle_id = "com.vocalpitchstudio.app"
+          min_os = "17.0"
+          mic_desc = "需要使用麦克风实时识别你的歌唱音高，并在 K 歌结束后生成多维度唱功分析报告。"
+
+          with zipfile.ZipFile(ipa_path, "r") as zf:
+              for name in zf.namelist():
+                  if name.endswith("VocalPitchStudio.app/Info.plist"):
+                      info = plistlib.loads(zf.read(name))
+                      version = str(info.get("CFBundleShortVersionString", version))
+                      build_ver = str(info.get("CFBundleVersion", build_ver))
+                      bundle_id = str(info.get("CFBundleIdentifier", bundle_id))
+                      min_os = str(info.get("MinimumOSVersion", min_os))
+                      mic_desc = str(info.get("NSMicrophoneUsageDescription", mic_desc))
+                      break
+
+          repo = os.environ["REPO"]
+          today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+          source_url = f"https://github.com/{repo}/releases/download/latest/sidestore-source.json"
+          download_url = f"https://github.com/{repo}/releases/download/latest/VocalPitchStudio-unsigned.ipa"
+          icon_url = f"https://raw.githubusercontent.com/{repo}/main/ios-app/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+
+          source_json = {
+              "name": "声乐小助手 自动更新源",
+              "identifier": "com.vocalpitchstudio.sidestore",
+              "subtitle": "实时音高练声仪 · AI无痕人声分离 · 魅K六维唱功复盘",
+              "sourceURL": source_url,
+              "apps": [
+                  {
+                      "name": "声乐小助手",
+                      "bundleIdentifier": bundle_id,
+                      "developerName": "Lobolang",
+                      "subtitle": "实时音高识别 · AI消原声K歌 · 魅K六维唱功复盘",
+                      "localizedDescription": "专为练声与K歌打造的纯端侧声乐训练软件：10ms低延迟实时音高仪、免费离线AI人声分离(Kim_Vocal_2)、在线搜歌一键下载带歌词分离、魅K同款六维评分(音准/节奏/感情/气息/吐字/技巧)与逐曲实测诊断。",
+                      "iconURL": icon_url,
+                      "tintColor": "#F54D9E",
+                      "category": "music",
+                      "versions": [
+                          {
+                              "version": version,
+                              "buildVersion": build_ver,
+                              "date": today,
+                              "size": ipa_size,
+                              "downloadURL": download_url,
+                              "localizedDescription": f"v{version} (Build {build_ver})：支持国内直连在线搜歌下载+自动AI人声分离、全轴可拖动竖线选进度(拖动自动暂停不卡顿)、魅K同款六维评分与全曲三模式合听复盘。",
+                              "minOSVersion": min_os
+                          }
+                      ],
+                      "appPermissions": {
+                          "entitlements": [],
+                          "privacy": {
+                              "NSMicrophoneUsageDescription": mic_desc
+                          }
+                      }
+                  }
+              ],
+              "news": []
+          }
+
+          with open("/tmp/release_assets/sidestore-source.json", "w", encoding="utf-8") as f:
+              json.dump(source_json, f, ensure_ascii=False, indent=2)
+          print(f"Generated sidestore-source.json for v{version} (build {build_ver}, {ipa_size} bytes)")
+          PYEOF
             fi
           fi
 

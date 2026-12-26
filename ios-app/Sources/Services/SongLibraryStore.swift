@@ -207,11 +207,8 @@ public final class SongLibraryStore {
         do {
             try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
 
-            let (audioURL, ext) = try await OnlineMusicService.resolveAudioURL(for: item)
-            importProgress = SeparationProgress(stage: "正在下载高清音频 (\(item.name))...", fraction: 0.12)
-
-            let localCopy = destDir.appendingPathComponent("original.\(ext)")
-            try await downloadRemoteAudio(from: audioURL, to: localCopy)
+            importProgress = SeparationProgress(stage: "正在高速下载高清音频 (\(item.name))...", fraction: 0.10)
+            let localCopy = try await OnlineMusicService.downloadBestAudio(for: item, in: destDir)
 
             importProgress = SeparationProgress(stage: "正在获取官方同步歌词...", fraction: 0.24)
             let fetchedLrc = await OnlineMusicService.fetchLyrics(for: item)

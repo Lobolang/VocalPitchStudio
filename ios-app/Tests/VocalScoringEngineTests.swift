@@ -144,5 +144,13 @@ final class VocalScoringEngineTests: XCTestCase {
         XCTAssertEqual(items[0].name, "爱错")
         XCTAssertEqual(items[0].artist, "王力宏")
         XCTAssertEqual(items[0].urlId, "25642214")
+
+        let directJson = """
+        {"result":{"songs":[{"id":25642214,"name":"爱错(Live)","ar":[{"name":"王力宏"}],"al":{"name":"MUSIC-MAN"}}]}}
+        """.data(using: .utf8)!
+        let directItems = OnlineMusicService.parseNeteaseCloudSearchJSON(directJson)
+        XCTAssertEqual(directItems.count, 1)
+        XCTAssertEqual(directItems[0].artist, "王力宏")
+        XCTAssertEqual(directItems[0].urlId, "25642214")
     }
 }

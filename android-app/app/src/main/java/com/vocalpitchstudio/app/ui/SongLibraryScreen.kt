@@ -391,8 +391,9 @@ private fun OnlineSongSearchDialog(
         scope.launch {
             try {
                 val apiBase = OnlineMusicService.getApiBaseUrl(context)
+                val useCustom = OnlineMusicService.hasCustomApiUrl(context)
                 val list = withContext(Dispatchers.IO) {
-                    OnlineMusicService.searchSongs(apiBase, q, src)
+                    OnlineMusicService.searchSongs(apiBase, q, src, useCustomApi = useCustom)
                 }
                 results = list
                 if (list.isEmpty()) {

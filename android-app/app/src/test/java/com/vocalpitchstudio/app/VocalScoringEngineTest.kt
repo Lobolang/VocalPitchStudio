@@ -126,5 +126,11 @@ class VocalScoringEngineTest {
         assertEquals("爱错", items[0].name)
         assertEquals("王力宏", items[0].artist)
         assertEquals("25642214", items[0].urlId)
+
+        val directJson = """{"result":{"songs":[{"id":25642214,"name":"爱错(Live)","ar":[{"name":"王力宏"}],"al":{"name":"MUSIC-MAN"}}]}}"""
+        val directItems = com.vocalpitchstudio.app.audio.OnlineMusicService.parseNeteaseCloudSearchJson(directJson)
+        assertEquals(1, directItems.size)
+        assertEquals("王力宏", directItems[0].artist)
+        assertEquals("25642214", directItems[0].urlId)
     }
 }
