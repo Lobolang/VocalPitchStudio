@@ -1,0 +1,71 @@
+name: Publish Latest Direct Download Release
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '.github/workflows/publish-latest-release.yml'
+  workflow_run:
+    workflows:
+      - "Build iOS IPA (Unsigned for Sideloadly / AltStore)"
+      - "Build Android APK (声乐小助手)"
+    types: [ completed ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-latest-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Sync Latest iOS IPA & Android APK to Release
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+
+    steps:
+      - name: Ensure latest release exists and upload latest IPA + APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release_assets
+          cd /tmp/release_assets
+
+          # Find latest successful iOS run
+          IOS_RUN_ID=$(gh api "repos/$REPO/actions/workflows/build-ios-ipa.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].id // empty')
+          if [ -n "$IOS_RUN_ID" ]; then
+            echo "Downloading iOS IPA from run $IOS_RUN_ID"
+            gh run download "$IOS_RUN_ID" -R "$REPO" -n "VocalPitchStudio-iOS-IPA" -D /tmp/ios_art || true
+            IPA_FILE=$(find /tmp/ios_art -name "*.ipa" | head -n 1 || true)
+            if [ -n "$IPA_FILE" ]; then
+              cp "$IPA_FILE" /tmp/release_assets/VocalPitchStudio-unsigned.ipa
+            fi
+          fi
+
+          # Find latest successful Android run
+          AND_RUN_ID=$(gh api "repos/$REPO/actions/workflows/build-android-apk.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].id // empty')
+          if [ -n "$AND_RUN_ID" ]; then
+            echo "Downloading Android APK from run $AND_RUN_ID"
+            gh run download "$AND_RUN_ID" -R "$REPO" -n "ShengYueXiaoZhuShou-Android-APK" -D /tmp/and_art || true
+            APK_FILE=$(find /tmp/and_art -name "*.apk" | head -n 1 || true)
+            if [ -n "$APK_FILE" ]; then
+              cp "$APK_FILE" /tmp/release_assets/ShengYueXiaoZhuShou-latest.apk
+            fi
+          fi
+
+          ls -lh /tmp/release_assets/
+
+          # Create 'latest' release if missing
+          if ! gh release view latest -R "$REPO" >/dev/null 2>&1; then
+            gh release create latest -R "$REPO" --title "声乐小助手 最新版直链" --notes "自动同步最新通过单元测试的 iOS (.ipa) 与 Android (.apk) 安装包。"
+          fi
+
+          # Upload available assets with overwrite
+          for f in /tmp/release_assets/*; do
+            [ -f "$f" ] && gh release upload latest "$f" -R "$REPO" --clobber
+          done
