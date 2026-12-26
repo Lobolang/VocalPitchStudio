@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// 高性能 60/120fps KTV 实时滚动音高卷帘视图（SwiftUI Canvas 渲染）：
-/// - 左侧 35% 处为当前播放指针线（Playhead）
+/// 高性能 60/120fps KTV 实时滚动音高卷帘视图（带左侧清晰 Y 轴 C1~C6 音高刻度）：
+/// - 左侧固定 Y 轴显示标准八度刻度（C1/C2/C3/C4/C5/C6）与水平参考线
 /// - 蓝色圆角条块为原唱参考 MIDI 音符块（随升降调实时上下平移）
 /// - 彩色霓虹轨迹为用户的实时演唱音高曲线，命中音准发翡翠绿光、微偏琥珀黄、跑调珊瑚红
 struct PitchRollCanvasView: View {
@@ -14,15 +14,20 @@ struct PitchRollCanvasView: View {
     /// 可见时间窗口（秒）：指针左侧 2.5s 历史 + 右侧 4.5s 预告
     private let pastWindow: Double = 2.5
     private let futureWindow: Double = 4.5
+    private let cTicks: [(midi: Double, label: String)] = [
+        (24, "C1"), (36, "C2"), (48, "C3"), (60, "C4"), (72, "C5"), (84, "C6")
+    ]
 
     var body: some View {
         Canvas { context, size in
+            let yAxisWidth: CGFloat = 32
+            let plotWidth = max(1, size.width - yAxisWidth)
             let totalWindow = pastWindow + futureWindow
-            let playheadX = size.width * CGFloat(pastWindow / totalWindow)
+            let playheadX = yAxisWidth + plotWidth * CGFloat(pastWindow / totalWindow)
             let startTime = currentTime - pastWindow
             let endTime = currentTime + futureWindow
 
-            // 1. 计算动态音域显示范围（围绕当前窗口音符自动居中，至少跨越 18 半音）
+            // 1. 计算动态音域显示范围（至少跨越 24 半音以保证 Y 轴至少清晰显示 2~3 个 C 音刻度）
             let visibleNotes = notes.filter { $0.endTime >= startTime && $0.startTime <= endTime }
             let centerMidi: Double
             if !visibleNotes.isEmpty {
@@ -33,28 +38,42 @@ struct PitchRollCanvasView: View {
             } else {
                 centerMidi = 60.0 // C4
             }
-            let minMidi = centerMidi - 10.0
-            let maxMidi = centerMidi + 10.0
+            let minMidi = max(20.0, centerMidi - 13.0)
+            let maxMidi = min(88.0, centerMidi + 13.0)
 
             func xForTime(_ t: Double) -> CGFloat {
-                CGFloat((t - startTime) / totalWindow) * size.width
+                yAxisWidth + CGFloat((t - startTime) / totalWindow) * plotWidth
             }
             func yForMidi(_ m: Double) -> CGFloat {
                 let norm = (m - minMidi) / (maxMidi - minMidi)
                 return size.height * (1.0 - CGFloat(norm))
             }
 
-            // 2. 背景半音参考线
-            let minGrid = Int(floor(minMidi))
-            let maxGrid = Int(ceil(maxMidi))
-            for m in minGrid...maxGrid where m % 2 == 0 {
-                let y = yForMidi(Double(m))
-                var line = Path()
-                line.move(to: CGPoint(x: 0, y: y))
-                line.addLine(to: CGPoint(x: size.width, y: y))
-                let isC = (m % 12 == 0)
-                context.stroke(line, with: .color(.white.opacity(isC ? 0.16 : 0.06)), lineWidth: isC ? 1 : 0.5)
+            // 2. 左侧 Y 轴与 C1~C6 水平引导线
+            var yAxisLine = Path()
+            yAxisLine.move(to: CGPoint(x: yAxisWidth, y: 0))
+            yAxisLine.addLine(to: CGPoint(x: yAxisWidth, y: size.height))
+            context.stroke(yAxisLine, with: .color(.white.opacity(0.24)), lineWidth: 1)
+
+            for tick in cTicks where tick.midi >= minMidi && tick.midi <= maxMidi {
+                let y = yForMidi(tick.midi)
+                let isC4 = (tick.midi == 60)
+                var hLine = Path()
+                hLine.move(to: CGPoint(x: yAxisWidth, y: y))
+                hLine.addLine(to: CGPoint(x: size.width, y: y))
+                context.stroke(
+                    hLine,
+                    with: .color(.white.opacity(isC4 ? 0.25 : 0.12)),
+                    style: StrokeStyle(lineWidth: isC4 ? 1.0 : 0.7, dash: isC4 ? [] : [4, 4])
+                )
+                let text = Text(tick.label)
+                    .font(.system(size: 10, weight: isC4 ? .bold : .medium, design: .monospaced))
+                    .foregroundColor(isC4 ? KTVTheme.neonCyan : Color.white.opacity(0.68))
+                context.draw(text, at: CGPoint(x: yAxisWidth * 0.5, y: y), anchor: .center)
             }
+
+            // 裁切右侧绘图区避免音高条盖住 Y 轴文字
+            context.clip(to: Path(CGRect(x: yAxisWidth, y: 0, width: plotWidth, height: size.height)))
 
             // 3. 绘制参考音符条块（KTV 目标音准条）
             for note in visibleNotes {
@@ -85,7 +104,6 @@ struct PitchRollCanvasView: View {
                     prevPoint = nil
                     continue
                 }
-                // 找到同时刻目标音高以计算命中颜色 & 八度对齐显示
                 let targetNote = visibleNotes.first { fr.time >= $0.startTime && fr.time <= $0.endTime }
                 var displayMidi = fr.midi
                 var strokeColor = KTVTheme.neonPink

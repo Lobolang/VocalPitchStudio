@@ -1,34 +1,54 @@
 import SwiftUI
 
-/// 可左右自由拖动的 X/Y 轴音高时间轴视图：
+/// 可左右自由拖动的 X/Y 轴双轨音高时间轴视图：
 /// - Y 轴：清晰显示 C1 / C2 / C3 / C4 / C5 / C6 标准八度音高刻度线
-/// - X 轴：时间线（0s, 2s, 4s...），支持手指左右拖动回看本次练声/演唱的任意历史片段
-/// - 实时收音时自动向右跟随；手指拖动查看历史时自动解锁跟随，并显示「回到实时」一键回跳按钮
+/// - X 轴：时间线（0s, 2s, 4s...），支持手指左右拖动回看任意历史片段
+/// - 支持同时叠加「蓝色原唱参考曲线/音符块」与「粉色我的音高曲线」
+/// - 支持外部播放时间 `playbackTime` 实时联动：黄色竖线播放头随声音同步移动，并在曲线上实时标注「原唱音高」与「我的音高」
 struct InteractivePitchTimelineView: View {
     let frames: [PitchFrame]
+    let referenceFrames: [PitchFrame]
     let referenceNotes: [NoteBlock]
     let isLive: Bool
     let octaveShiftSemitones: Int
     let focusTime: Double?
+    let playbackTime: Double?
 
     /// 当前可视窗口右侧对应的时间点（秒）
     @State private var viewportEndTime: Double = 10.0
     @State private var isFollowingLive: Bool = true
     @State private var dragStartEndTime: Double?
 
-    /// 一屏显示的时间跨度（秒）
     private let visibleWindowSec: Double = 10.0
-    /// Y 轴固定显示 C1 (MIDI 24) 到 C6 (MIDI 84)，仅标注 C1~C6 干净刻度
     private let minMidi: Double = 24.0  // C1
     private let maxMidi: Double = 84.0  // C6
     private let yAxisLabels: [(midi: Double, name: String)] = [
         (24, "C1"), (36, "C2"), (48, "C3"), (60, "C4"), (72, "C5"), (84, "C6")
     ]
 
+    init(
+        frames: [PitchFrame],
+        referenceFrames: [PitchFrame] = [],
+        referenceNotes: [NoteBlock] = [],
+        isLive: Bool,
+        octaveShiftSemitones: Int = 0,
+        focusTime: Double? = nil,
+        playbackTime: Double? = nil
+    ) {
+        self.frames = frames
+        self.referenceFrames = referenceFrames
+        self.referenceNotes = referenceNotes
+        self.isLive = isLive
+        self.octaveShiftSemitones = octaveShiftSemitones
+        self.focusTime = focusTime
+        self.playbackTime = playbackTime
+    }
+
     private var totalDuration: Double {
         let maxFrameT = frames.last?.time ?? 0
+        let maxRefFrameT = referenceFrames.last?.time ?? 0
         let maxNoteT = referenceNotes.map(\.endTime).max() ?? 0
-        return max(maxFrameT, maxNoteT)
+        return max(maxFrameT, max(maxRefFrameT, maxNoteT))
     }
 
     private var effectiveEndTime: Double {
@@ -48,7 +68,7 @@ struct InteractivePitchTimelineView: View {
             GeometryReader { geo in
                 let yAxisWidth: CGFloat = 34
                 let xAxisHeight: CGFloat = 24
-                let topPad: CGFloat = 12
+                let topPad: CGFloat = 14
                 let plotWidth = max(1, geo.size.width - yAxisWidth - 8)
                 let plotHeight = max(1, geo.size.height - xAxisHeight - topPad)
 
@@ -98,68 +118,65 @@ struct InteractivePitchTimelineView: View {
                             style: StrokeStyle(lineWidth: 0.7, dash: [3, 4])
                         )
 
-                        let timeStr = formatAxisTime(sec)
-                        let tLabel = Text(timeStr)
+                        let tLabel = Text(formatAxisTime(sec))
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.55))
+                            .foregroundColor(Color.white.opacity(0.55))
                         context.draw(tLabel, at: CGPoint(x: x, y: topPad + plotHeight + 12), anchor: .center)
                     }
 
-                    // 坐标轴边框线（左 Y 轴线 + 底 X 轴线）
+                    // 坐标轴边框线
                     var axes = Path()
                     axes.move(to: CGPoint(x: yAxisWidth, y: topPad))
                     axes.addLine(to: CGPoint(x: yAxisWidth, y: topPad + plotHeight))
                     axes.addLine(to: CGPoint(x: yAxisWidth + plotWidth, y: topPad + plotHeight))
                     context.stroke(axes, with: .color(.white.opacity(0.26)), lineWidth: 1)
 
-                    // 裁切绘图区，防止曲线越过 Y 轴和 X 轴
-                    let clipRect = CGRect(x: yAxisWidth, y: topPad - 4, width: plotWidth, height: plotHeight + 8)
+                    // 裁切绘图区
+                    let clipRect = CGRect(x: yAxisWidth, y: topPad - 8, width: plotWidth, height: plotHeight + 16)
                     context.clip(to: Path(clipRect))
 
-                    // 3. 可选：绘制参考原唱音符块（用于唱功报告双轨对比）
+                    // 3. 绘制参考原唱音符块（淡蓝背景条）
                     if !referenceNotes.isEmpty {
                         for nb in referenceNotes where nb.endTime >= startT && nb.startTime <= endT {
                             let x1 = xForTime(nb.startTime)
                             let x2 = xForTime(nb.endTime)
                             let y = yForMidi(nb.midiPitch)
                             let rect = CGRect(x: x1, y: y - 4, width: max(3, x2 - x1), height: 8)
-                            context.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(KTVTheme.neonCyan.opacity(0.45)))
+                            context.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(KTVTheme.neonCyan.opacity(0.24)))
                         }
                     }
 
-                    // 4. 二分定位可视时间段内的用户音高帧并绘制霓虹折线（支持万帧 120fps 流畅拖动）
+                    // 4. 绘制原唱连续音高曲线（霓虹蓝）
+                    if !referenceFrames.isEmpty {
+                        drawCurve(
+                            in: &context,
+                            source: referenceFrames,
+                            startT: startT,
+                            endT: endT,
+                            shiftSemitones: 0,
+                            color: KTVTheme.neonCyan,
+                            lineWidth: 2.3,
+                            xForTime: xForTime,
+                            yForMidi: yForMidi
+                        )
+                    }
+
+                    // 5. 绘制用户音高曲线（霓虹粉）
                     if !frames.isEmpty {
-                        let startIdx = lowerBound(time: startT - 0.15)
-                        let endIdx = upperBound(time: endT + 0.15)
-                        var prevPt: CGPoint?
-                        var prevTime: Double = -10
+                        drawCurve(
+                            in: &context,
+                            source: frames,
+                            startT: startT,
+                            endT: endT,
+                            shiftSemitones: Double(octaveShiftSemitones),
+                            color: KTVTheme.neonPink,
+                            lineWidth: 2.8,
+                            xForTime: xForTime,
+                            yForMidi: yForMidi
+                        )
 
-                        if startIdx < endIdx {
-                            for i in startIdx..<endIdx {
-                                let fr = frames[i]
-                                guard fr.isVoiced && fr.midi > 0 else {
-                                    prevPt = nil
-                                    continue
-                                }
-                                let displayMidi = fr.midi - Double(octaveShiftSemitones)
-                                let pt = CGPoint(x: xForTime(fr.time), y: yForMidi(displayMidi))
-                                if let p0 = prevPt, (fr.time - prevTime) < 0.09 {
-                                    var seg = Path()
-                                    seg.move(to: p0)
-                                    seg.addLine(to: pt)
-                                    context.stroke(
-                                        seg,
-                                        with: .color(KTVTheme.neonPink),
-                                        style: StrokeStyle(lineWidth: 2.8, lineCap: .round)
-                                    )
-                                }
-                                prevPt = pt
-                                prevTime = fr.time
-                            }
-                        }
-
-                        // 最新实时发声发光点
-                        if let last = frames.last, last.isVoiced && last.midi > 0,
+                        // 实时模式最新发声发光点
+                        if isLive, let last = frames.last, last.isVoiced && last.midi > 0,
                            last.time >= startT && last.time <= endT {
                             let lx = xForTime(last.time)
                             let ly = yForMidi(last.midi - Double(octaveShiftSemitones))
@@ -173,6 +190,38 @@ struct InteractivePitchTimelineView: View {
                             )
                         }
                     }
+
+                    // 6. 复盘同步播放头竖线（黄色）+ 原唱/我的实时音高点标牌
+                    if let pt = playbackTime, pt >= startT && pt <= endT {
+                        let px = xForTime(pt)
+                        var pLine = Path()
+                        pLine.move(to: CGPoint(x: px, y: topPad))
+                        pLine.addLine(to: CGPoint(x: px, y: topPad + plotHeight))
+                        context.stroke(pLine, with: .color(KTVTheme.neonAmber), lineWidth: 1.8)
+
+                        // 标出该时刻原唱音高
+                        if let refFr = nearestVoicedFrame(in: referenceFrames, around: pt) {
+                            let ry = yForMidi(refFr.midi)
+                            context.fill(Path(ellipseIn: CGRect(x: px - 4, y: ry - 4, width: 8, height: 8)), with: .color(KTVTheme.neonCyan))
+                            context.stroke(Path(ellipseIn: CGRect(x: px - 4, y: ry - 4, width: 8, height: 8)), with: .color(.white), lineWidth: 1)
+                            let tag = Text(PitchMath.midiToNoteName(refFr.midi))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(KTVTheme.neonCyan)
+                            context.draw(tag, at: CGPoint(x: min(yAxisWidth + plotWidth - 18, px + 18), y: max(topPad + 8, ry - 9)), anchor: .center)
+                        }
+
+                        // 标出该时刻我的音高
+                        if let usrFr = nearestVoicedFrame(in: frames, around: pt) {
+                            let displayMidi = usrFr.midi - Double(octaveShiftSemitones)
+                            let uy = yForMidi(displayMidi)
+                            context.fill(Path(ellipseIn: CGRect(x: px - 4, y: uy - 4, width: 8, height: 8)), with: .color(KTVTheme.neonPink))
+                            context.stroke(Path(ellipseIn: CGRect(x: px - 4, y: uy - 4, width: 8, height: 8)), with: .color(.white), lineWidth: 1)
+                            let tag = Text(PitchMath.midiToNoteName(usrFr.midi))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(KTVTheme.neonPink)
+                            context.draw(tag, at: CGPoint(x: min(yAxisWidth + plotWidth - 18, px + 18), y: min(topPad + plotHeight - 8, uy + 11)), anchor: .center)
+                        }
+                    }
                 }
                 .contentShape(Rectangle())
                 .gesture(
@@ -183,7 +232,6 @@ struct InteractivePitchTimelineView: View {
                                 isFollowingLive = false
                             }
                             let secPerPixel = visibleWindowSec / Double(plotWidth)
-                            // 向右拖 -> 往过去看（endTime 减小）；向左拖 -> 往后看（endTime 增大）
                             let deltaSec = -Double(value.translation.width) * secPerPixel
                             let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
                             let candidate = (dragStartEndTime ?? visibleWindowSec) + deltaSec
@@ -199,9 +247,9 @@ struct InteractivePitchTimelineView: View {
                 )
             }
 
-            // 顶部提示条（拖动查看历史时一键回到实时）
+            // 顶部交互提示与回到实时按钮
             HStack(spacing: 6) {
-                if totalDuration > visibleWindowSec && isFollowingLive && !isLive {
+                if totalDuration > visibleWindowSec && isFollowingLive && !isLive && playbackTime == nil {
                     Text("左右拖动查看全段")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.65))
@@ -245,25 +293,85 @@ struct InteractivePitchTimelineView: View {
             guard let t = target else { return }
             isFollowingLive = false
             let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
-            // 把目标时间置于窗口偏左侧 1/3 处，方便完整观察该乐句
             viewportEndTime = max(visibleWindowSec, min(maxEnd, t + visibleWindowSec * 0.72))
+        }
+        .onChange(of: playbackTime) { _, pt in
+            guard let t = pt, dragStartEndTime == nil else { return }
+            let curStart = max(0.0, effectiveEndTime - visibleWindowSec)
+            // 当播放头接近窗口边缘时平滑自动翻页跟随
+            if t < curStart + 0.6 || t > effectiveEndTime - 1.2 {
+                let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
+                viewportEndTime = max(visibleWindowSec, min(maxEnd, t + visibleWindowSec * 0.72))
+            }
         }
     }
 
-    private func lowerBound(time: Double) -> Int {
-        var lo = 0, hi = frames.count
+    private func drawCurve(
+        in context: inout GraphicsContext,
+        source: [PitchFrame],
+        startT: Double,
+        endT: Double,
+        shiftSemitones: Double,
+        color: Color,
+        lineWidth: CGFloat,
+        xForTime: (Double) -> CGFloat,
+        yForMidi: (Double) -> CGFloat
+    ) {
+        let startIdx = lowerBound(in: source, time: startT - 0.15)
+        let endIdx = upperBound(in: source, time: endT + 0.15)
+        var prevPt: CGPoint?
+        var prevTime: Double = -10
+
+        guard startIdx < endIdx else { return }
+        for i in startIdx..<endIdx {
+            let fr = source[i]
+            guard fr.isVoiced && fr.midi > 0 else {
+                prevPt = nil
+                continue
+            }
+            let pt = CGPoint(x: xForTime(fr.time), y: yForMidi(fr.midi - shiftSemitones))
+            if let p0 = prevPt, (fr.time - prevTime) < 0.09 {
+                var seg = Path()
+                seg.move(to: p0)
+                seg.addLine(to: pt)
+                context.stroke(seg, with: .color(color), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+            }
+            prevPt = pt
+            prevTime = fr.time
+        }
+    }
+
+    private func nearestVoicedFrame(in source: [PitchFrame], around time: Double) -> PitchFrame? {
+        guard !source.isEmpty else { return nil }
+        let idx = lowerBound(in: source, time: time)
+        let candidates = [max(0, idx - 1), min(source.count - 1, idx)]
+        var best: PitchFrame?
+        var bestDist = 0.12
+        for c in candidates {
+            let fr = source[c]
+            let d = abs(fr.time - time)
+            if fr.isVoiced && fr.midi > 0 && d < bestDist {
+                bestDist = d
+                best = fr
+            }
+        }
+        return best
+    }
+
+    private func lowerBound(in source: [PitchFrame], time: Double) -> Int {
+        var lo = 0, hi = source.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if frames[mid].time < time { lo = mid + 1 } else { hi = mid }
+            if source[mid].time < time { lo = mid + 1 } else { hi = mid }
         }
         return lo
     }
 
-    private func upperBound(time: Double) -> Int {
-        var lo = 0, hi = frames.count
+    private func upperBound(in source: [PitchFrame], time: Double) -> Int {
+        var lo = 0, hi = source.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if frames[mid].time <= time { lo = mid + 1 } else { hi = mid }
+            if source[mid].time <= time { lo = mid + 1 } else { hi = mid }
         }
         return lo
     }

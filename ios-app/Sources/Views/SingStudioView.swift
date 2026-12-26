@@ -1,10 +1,11 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// KTV 实时跟唱工作台：
-/// - 实时滚动 60/120fps 音高卷帘（原唱参考音高条 + 用户实时音高轨迹）
-/// - 同步滚动 `.lrc` 歌词（未导入歌词时自动显示乐句编号与时间轴）
-/// - 单句完成即时弹出 Perfect/Great/Good/Miss 与 Combo 连击
-/// - 专业调音控制栏：原唱/伴奏切换、升降调 (±6 半音)、变速 (0.75x-1.25x)、耳机/外放 AEC 切换、跨八度自适应
+/// - 同步滚动歌词（支持自动读取 MP3 内嵌歌词 + 右上角随时一键导入/更换 `.lrc`）
+/// - 60/120fps 带左侧 Y 轴音高刻度 (C1~C6) 的实时音高卷帘 + 单句 Combo 动效
+/// - 独立调音台：「🎵 背景音乐：开/关」（+ 伴奏音量滑块）、「🎤 原唱引导：开/关」、升降调 (±6 半音)、语速
+/// - 支持唱一半「⏸ 暂停 / ▶ 继续」与「✨ 完成打分」双按钮
 struct SingStudioView: View {
     let song: SongPackage
 
@@ -15,13 +16,14 @@ struct SingStudioView: View {
     @State private var analysis: ReferenceAnalysis?
     @State private var lyrics: LRCLyrics?
     @State private var allowOctaveShift: Bool = true
-    @State private var isGuideVocalOn: Bool = false
+    @State private var showLRCImporter: Bool = false
 
     // 实时单句反馈与 Combo 状态
     @State private var lastScoredPhraseIndex: Int = -1
     @State private var livePhraseRating: String?
     @State private var livePhraseScore: Double = 0
     @State private var comboCount: Int = 0
+    @State private var tempReviewAudioURL: URL?
     @State private var finishedReport: VocalReport?
 
     var body: some View {
@@ -29,14 +31,14 @@ struct SingStudioView: View {
             ZStack {
                 KTVTheme.backgroundGradient.ignoresSafeArea()
 
-                VStack(spacing: 12) {
-                    // 1. 顶部歌曲信息与实时评级
+                VStack(spacing: 11) {
+                    // 1. 顶部歌曲信息、导入 LRC 与收音模式
                     topBar
 
-                    // 2. 同步 LRC 歌词显示区（或乐句进度条）
+                    // 2. 同步歌词显示区（MP3 内嵌歌词 / .lrc / 乐句提示）
                     lyricsPanel
 
-                    // 3. 60/120fps KTV 音高卷帘主画布 + 单句评级悬浮徽章
+                    // 3. 60/120fps KTV 音高卷帘（含左侧 Y 轴 C1~C6 刻度）+ 单句评级悬浮徽章
                     ZStack(alignment: .topTrailing) {
                         let allNotes = analysis?.phrases.flatMap(\.notes) ?? []
                         PitchRollCanvasView(
@@ -46,9 +48,17 @@ struct SingStudioView: View {
                             keyTransposeSemitones: Double(audio.pitchShiftSemitones),
                             allowOctaveShift: allowOctaveShift
                         )
-                        .frame(maxHeight: 240)
+                        .frame(maxHeight: 225)
 
-                        if let rating = livePhraseRating {
+                        if audio.isPaused {
+                            Text("已暂停 · 点击下方继续")
+                                .font(.caption.bold())
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(KTVTheme.neonAmber.opacity(0.9), in: Capsule())
+                                .foregroundStyle(.black)
+                                .padding(10)
+                        } else if let rating = livePhraseRating {
                             VStack(alignment: .trailing, spacing: 2) {
                                 Text(rating)
                                     .font(.title3.weight(.black))
@@ -73,12 +83,12 @@ struct SingStudioView: View {
                     // 4. 播放进度条
                     progressBar
 
-                    // 5. 调音台（原伴唱 / 升降调 / 变速 / 防串音 / 跨八度）
+                    // 5. 独立调音台（背景音乐开关 + 原唱引导开关 + 伴奏音量 + 升降调）
                     mixerConsole
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
 
-                    // 6. 底部主操作按钮
+                    // 6. 底部主操作按钮（开始 / 暂停继续 + 完成打分）
                     actionButtons
                 }
                 .padding()
@@ -88,47 +98,72 @@ struct SingStudioView: View {
                 lyrics = library.loadLyrics(for: song.id)
                 audio.pitchShiftSemitones = 0
                 audio.playbackRate = 1.0
-                audio.guideVocalVolume = 0
+                audio.isAccompanimentEnabled = true
+                audio.isGuideVocalEnabled = false
                 audio.accompanimentVolume = 0.85
+                audio.guideVocalVolume = 0.65
+                audio.updateVolumes()
             }
             .onDisappear {
                 if audio.isRunning {
                     audio.stop()
                 }
+                // 若未进入报告页直接退出，顺手清掉本次临时复盘录音
+                if finishedReport == nil {
+                    library.deleteTemporaryReviewFile(at: tempReviewAudioURL)
+                    tempReviewAudioURL = nil
+                }
             }
             .onChange(of: audio.currentTime) { _, newTime in
+                guard !audio.isPaused else { return }
                 checkPhraseCompletion(at: newTime)
-                // 曲终自动结算生成报告
                 if audio.isPlayingSong && audio.songDuration > 1.0 && newTime >= audio.songDuration - 0.15 {
                     finishAndGenerateReport()
                 }
             }
+            .fileImporter(
+                isPresented: $showLRCImporter,
+                allowedContentTypes: [.plainText, UTType(filenameExtension: "lrc") ?? .text],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    library.attachLRC(from: url, to: song)
+                    lyrics = library.loadLyrics(for: song.id)
+                    analysis = library.loadAnalysis(for: song.id)
+                }
+            }
             .navigationDestination(item: $finishedReport) { report in
-                VocalReportView(report: report, reference: analysis)
+                VocalReportView(
+                    report: report,
+                    reference: analysis,
+                    tempUserAudioURL: tempReviewAudioURL
+                )
             }
         }
     }
 
     private var topBar: some View {
         @Bindable var audioBinding = audio
-        return HStack {
+        return HStack(spacing: 8) {
             Button {
                 audio.stop()
+                library.deleteTemporaryReviewFile(at: tempReviewAudioURL)
+                tempReviewAudioURL = nil
                 dismiss()
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.title2)
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(.white.opacity(0.75))
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.title)
                     .font(.headline)
                     .lineLimit(1)
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text(song.estimatedKey)
                     Text("·")
-                    Text(audio.currentPitchFrame.isVoiced ? "当前音高 \(PitchMath.midiToNoteName(audio.currentPitchFrame.midi))" : "等待发声")
+                    Text(audio.currentPitchFrame.isVoiced ? "当前 \(PitchMath.midiToNoteName(audio.currentPitchFrame.midi))" : "等待发声")
                         .foregroundStyle(KTVTheme.neonCyan)
                 }
                 .font(.caption)
@@ -136,7 +171,18 @@ struct SingStudioView: View {
             }
             Spacer()
 
-            Picker("收音模式", selection: $audioBinding.routingMode) {
+            Button {
+                showLRCImporter = true
+            } label: {
+                Label(lyrics == nil ? "导入LRC" : "换LRC", systemImage: "text.quote")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(KTVTheme.neonCyan.opacity(0.20), in: Capsule())
+                    .foregroundStyle(KTVTheme.neonCyan)
+            }
+
+            Picker("收音", selection: $audioBinding.routingMode) {
                 ForEach(AudioRoutingMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
                 }
@@ -149,7 +195,7 @@ struct SingStudioView: View {
 
     private var lyricsPanel: some View {
         GlassCard {
-            VStack(spacing: 6) {
+            VStack(spacing: 5) {
                 if let lrc = lyrics, !lrc.lines.isEmpty {
                     let activeIdx = lrc.activeLineIndex(at: audio.currentTime)
                     let curLine = activeIdx.map { lrc.lines[$0].text } ?? "准备进唱..."
@@ -173,7 +219,7 @@ struct SingStudioView: View {
                     Text(activePhrase.map { "第 \($0.index + 1) / \(phrases.count) 乐句" } ?? "♪ 跟随下方蓝色音高条演唱 ♪")
                         .font(.headline)
                         .foregroundStyle(KTVTheme.neonCyan)
-                    Text("可在曲库页为本歌导入 .lrc 文件开启同步歌词")
+                    Text("未检测到 MP3 内嵌歌词 · 可点右上角「导入LRC」加载同步歌词")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else {
@@ -202,38 +248,55 @@ struct SingStudioView: View {
     private var mixerConsole: some View {
         @Bindable var audioBinding = audio
         return GlassCard {
-            VStack(spacing: 12) {
-                HStack(spacing: 10) {
-                    // 原唱/伴奏切换
+            VStack(spacing: 10) {
+                // 背景音乐开关 + 原唱引导开关（完全独立可任意组合）
+                HStack(spacing: 8) {
                     Button {
-                        isGuideVocalOn.toggle()
-                        audio.guideVocalVolume = isGuideVocalOn ? 0.65 : 0.0
-                        audio.updateVolumes()
+                        audio.isAccompanimentEnabled.toggle()
                     } label: {
-                        Label(isGuideVocalOn ? "原唱: 开" : "纯伴奏", systemImage: isGuideVocalOn ? "person.wave.2.fill" : "music.note")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(isGuideVocalOn ? KTVTheme.neonPink.opacity(0.28) : Color.white.opacity(0.08))
-                            .foregroundStyle(isGuideVocalOn ? KTVTheme.neonPink : .white)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        Label(
+                            audio.isAccompanimentEnabled ? "背景音乐：开" : "背景音乐：关",
+                            systemImage: audio.isAccompanimentEnabled ? "music.note" : "speaker.slash.fill"
+                        )
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(audio.isAccompanimentEnabled ? KTVTheme.neonGreen.opacity(0.24) : Color.white.opacity(0.08))
+                        .foregroundStyle(audio.isAccompanimentEnabled ? KTVTheme.neonGreen : Color.white.opacity(0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
-                    // 跨八度容错开关
                     Button {
-                        allowOctaveShift.toggle()
+                        audio.isGuideVocalEnabled.toggle()
                     } label: {
-                        Label(allowOctaveShift ? "八度适配: 开" : "原调挑战", systemImage: "arrow.up.arrow.down")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(allowOctaveShift ? KTVTheme.neonCyan.opacity(0.24) : Color.white.opacity(0.08))
-                            .foregroundStyle(allowOctaveShift ? KTVTheme.neonCyan : .white)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        Label(
+                            audio.isGuideVocalEnabled ? "原唱引导：开" : "原唱引导：关",
+                            systemImage: audio.isGuideVocalEnabled ? "person.wave.2.fill" : "person.slash"
+                        )
+                        .font(.caption.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(audio.isGuideVocalEnabled ? KTVTheme.neonPink.opacity(0.28) : Color.white.opacity(0.08))
+                        .foregroundStyle(audio.isGuideVocalEnabled ? KTVTheme.neonPink : Color.white.opacity(0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
                 }
 
-                // 升降调 (-6 ... +6 半音)
+                // 伴奏音量
+                HStack {
+                    Text("伴奏量")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, alignment: .leading)
+                    Slider(value: $audioBinding.accompanimentVolume, in: 0...1, step: 0.05)
+                        .tint(KTVTheme.neonGreen)
+                        .disabled(!audio.isAccompanimentEnabled)
+                    Text("\(Int((audio.isAccompanimentEnabled ? audio.accompanimentVolume : 0) * 100))%")
+                        .font(.caption.monospacedDigit().bold())
+                        .frame(width: 36, alignment: .trailing)
+                }
+
+                // 升降调 (-6 ... +6 半音) + 八度容错开关
                 HStack {
                     Text("升降调")
                         .font(.caption)
@@ -249,27 +312,32 @@ struct SingStudioView: View {
                     }
                     Text(String(format: "%+.0f", audio.pitchShiftSemitones))
                         .font(.caption.monospacedDigit().bold())
-                        .frame(width: 28, alignment: .trailing)
+                        .frame(width: 24, alignment: .trailing)
                 }
 
-                // 变速 (0.75x ... 1.25x)
                 HStack {
-                    Text("语速")
-                        .font(.caption)
+                    Text("语速 \(String(format: "%.2fx", audio.playbackRate))")
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, alignment: .leading)
                     Slider(value: $audioBinding.playbackRate, in: 0.75...1.25, step: 0.05)
                         .tint(KTVTheme.neonPink)
-                    Text(String(format: "%.2fx", audio.playbackRate))
-                        .font(.caption.monospacedDigit().bold())
-                        .frame(width: 42, alignment: .trailing)
+                    Button {
+                        allowOctaveShift.toggle()
+                    } label: {
+                        Text(allowOctaveShift ? "八度适配:开" : "原调挑战")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(allowOctaveShift ? KTVTheme.neonCyan.opacity(0.22) : Color.white.opacity(0.08), in: Capsule())
+                            .foregroundStyle(allowOctaveShift ? KTVTheme.neonCyan : Color.white)
+                    }
                 }
             }
         }
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             if !audio.isRunning {
                 Button {
                     startSinging()
@@ -277,19 +345,44 @@ struct SingStudioView: View {
                     Label("开始跟唱打分", systemImage: "mic.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 15)
+                        .padding(.vertical, 14)
                         .background(KTVTheme.accentGradient)
                         .foregroundStyle(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
             } else {
+                // 唱一半可随时暂停 / 继续
+                Button {
+                    if audio.isPaused {
+                        audio.resumeSingAlong()
+                    } else {
+                        audio.pauseSingAlong()
+                    }
+                } label: {
+                    Label(audio.isPaused ? "继续" : "暂停", systemImage: audio.isPaused ? "play.fill" : "pause.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(audio.isPaused ? KTVTheme.neonGreen.opacity(0.28) : KTVTheme.neonAmber.opacity(0.24))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .stroke(audio.isPaused ? KTVTheme.neonGreen : KTVTheme.neonAmber, lineWidth: 1.2)
+                                )
+                        )
+                        .foregroundStyle(audio.isPaused ? KTVTheme.neonGreen : KTVTheme.neonAmber)
+                }
+                .frame(maxWidth: 130)
+
+                // 完成并生成 6 维唱功报告
                 Button {
                     finishAndGenerateReport()
                 } label: {
-                    Label("完成并生成 6 维唱功报告", systemImage: "sparkles")
+                    Label("完成打分", systemImage: "sparkles")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 15)
+                        .padding(.vertical, 14)
                         .background(KTVTheme.accentGradient)
                         .foregroundStyle(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -303,13 +396,19 @@ struct SingStudioView: View {
         livePhraseRating = nil
         comboCount = 0
 
+        // 清理旧临时缓存并准备本次临时复盘干声路径（退出报告即销毁，不永久保存）
+        library.deleteTemporaryReviewFile(at: tempReviewAudioURL)
+        let tmpURL = library.temporaryReviewURL(takeId: UUID().uuidString)
+        tempReviewAudioURL = tmpURL
+
         let accURL = library.accompanimentURL(for: song.id)
         let vocURL = library.vocalsURL(for: song.id)
 
         Task {
             await audio.startSingAlong(
                 accompanimentURL: accURL,
-                vocalGuideURL: vocURL
+                vocalGuideURL: vocURL,
+                tempRecordingURL: tmpURL
             )
         }
     }

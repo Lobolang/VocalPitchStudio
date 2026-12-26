@@ -48,6 +48,16 @@ public final class SongLibraryStore {
         songDirectory(for: songId).appendingPathComponent("lyrics.lrc")
     }
 
+    /// 仅存系统临时目录的当次复盘干声路径（退出报告页立即物理删除，不永久保存）
+    public func temporaryReviewURL(takeId: String) -> URL {
+        fm.temporaryDirectory.appendingPathComponent("vps_review_\(takeId).m4a")
+    }
+
+    public func deleteTemporaryReviewFile(at url: URL?) {
+        guard let url else { return }
+        try? fm.removeItem(at: url)
+    }
+
     public func reloadAll() {
         loadSongs()
         loadReports()
@@ -108,7 +118,7 @@ public final class SongLibraryStore {
 
             // 后台线程执行高耗时 STFT/CoreML 人声分离与参考 F0 提取
             let service = separationService
-            let analysis = try await Task.detached(priority: .userInitiated) { [weak self] in
+            var analysis = try await Task.detached(priority: .userInitiated) { [weak self] in
                 let owner = self
                 return try await service.processImportedSong(
                     sourceURL: localCopy,
@@ -123,15 +133,35 @@ public final class SongLibraryStore {
                 }
             }.value
 
+            // 自动尝试解析 MP3/M4A 内嵌歌词（USLT / SYLT / ©lyr），若存在则自动保存为 lyrics.lrc 并绑定乐句
+            var hasEmbeddedLyrics = false
+            var artistName = "本地导入"
+            if let embedded = await LRCParser.extractEmbeddedLyrics(
+                from: localCopy,
+                phrases: analysis.phrases,
+                duration: analysis.duration
+            ) {
+                hasEmbeddedLyrics = true
+                if let ar = embedded.artist, !ar.isEmpty { artistName = ar }
+                let serialized = LRCParser.serialize(embedded)
+                try? serialized.write(to: lyricsURL(for: songId), atomically: true, encoding: .utf8)
+                for i in 0..<analysis.phrases.count {
+                    let ph = analysis.phrases[i]
+                    analysis.phrases[i].lyric = embedded.lyrics(inStart: ph.startTime, endTime: ph.endTime)
+                }
+                let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
+                try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
+            }
+
             let pkg = SongPackage(
                 id: songId,
                 title: title,
-                artist: "本地导入",
+                artist: artistName,
                 duration: analysis.duration,
                 estimatedBpm: analysis.estimatedBpm,
                 estimatedKey: analysis.estimatedKey,
                 separationMode: analysis.separationMode,
-                hasLyrics: false
+                hasLyrics: hasEmbeddedLyrics
             )
             let metaURL = destDir.appendingPathComponent("meta.json")
             try JSONEncoder().encode(pkg).write(to: metaURL, options: .atomic)

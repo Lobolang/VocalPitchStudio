@@ -169,7 +169,7 @@ struct LiveTunerView: View {
                     .padding()
                 }
             }
-            .navigationTitle("实时音高练声仪")
+            .navigationTitle("声乐小助手")
             .onChange(of: audio.currentPitchFrame) { _, newFrame in
                 guard newFrame.isVoiced && newFrame.midi > 0 else { return }
                 if let minM = sessionMinMidi { sessionMinMidi = min(minM, newFrame.midi) }
