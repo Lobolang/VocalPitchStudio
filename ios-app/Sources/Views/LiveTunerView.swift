@@ -86,20 +86,37 @@ struct LiveTunerView: View {
                             }
                         }
 
-                        // 2. 实时滚动音高轨迹图
+                        // 2. 可左右拖动的 X/Y 轴历史音高曲线（X轴时间线，Y轴 C1~C6）
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("实时歌唱音高曲线")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.85))
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("音高时间轴 (C1–C6)")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.9))
+                                    Text("不保存录音 · 仅内存分析 · 可左右拖动查看本次任意音高")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if !audio.isRunning && !audio.livePitchHistory.isEmpty {
+                                    Button("清空") {
+                                        audio.clearPitchHistory()
+                                        sessionMinMidi = nil
+                                        sessionMaxMidi = nil
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(KTVTheme.neonCyan)
+                                }
+                            }
 
-                            PitchRollCanvasView(
-                                notes: [],
-                                userFrames: audio.livePitchHistory,
-                                currentTime: audio.livePitchHistory.last?.time ?? 0,
-                                keyTransposeSemitones: 0,
-                                allowOctaveShift: false
+                            InteractivePitchTimelineView(
+                                frames: audio.livePitchHistory,
+                                referenceNotes: [],
+                                isLive: audio.isRunning,
+                                octaveShiftSemitones: 0,
+                                focusTime: nil
                             )
-                            .frame(height: 200)
+                            .frame(height: 240)
                         }
 
                         // 3. 本次练声音域统计（统一等高、防换行）

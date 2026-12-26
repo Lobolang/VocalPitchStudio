@@ -50,7 +50,6 @@ public final class AudioEngineManager {
 
     private var accompanimentFile: AVAudioFile?
     private var vocalGuideFile: AVAudioFile?
-    private var recordingFile: AVAudioFile?
 
     private let pitchTracker = RealtimePitchTracker(frameSize: 2048)
     private var ringBuffer: [Float] = []
@@ -140,7 +139,7 @@ public final class AudioEngineManager {
             totalCapturedSamples = 0
             sessionStartDate = Date()
 
-            installMicrophoneTap(recordingURL: nil)
+            installMicrophoneTap()
             engine.prepare()
             try engine.start()
             isRunning = true
@@ -150,11 +149,10 @@ public final class AudioEngineManager {
         }
     }
 
-    // MARK: - 2. KTV 跟唱模式（双轨播放 + 实时音高 + 干声录制）
+    // MARK: - 2. KTV 跟唱模式（双轨播放 + 实时音高，仅内存分析，不保存任何用户录音文件）
     public func startSingAlong(
         accompanimentURL: URL,
         vocalGuideURL: URL?,
-        recordingOutputURL: URL,
         onFrame: ((PitchFrame) -> Void)? = nil
     ) async {
         stop()
@@ -193,7 +191,7 @@ public final class AudioEngineManager {
                 engine.connect(vocalGuidePlayer, to: vocalTimePitch, format: vFile.processingFormat)
             }
 
-            installMicrophoneTap(recordingURL: recordingOutputURL)
+            installMicrophoneTap()
             updateVolumes()
             updateTimePitchNodes()
 
@@ -235,7 +233,6 @@ public final class AudioEngineManager {
         vocalGuidePlayer.stop()
         engine.stop()
 
-        recordingFile = nil
         isRunning = false
         isPlayingSong = false
         onPitchFrameCallback = nil
@@ -244,34 +241,22 @@ public final class AudioEngineManager {
         return captured
     }
 
-    private func installMicrophoneTap(recordingURL: URL?) {
+    public func clearPitchHistory() {
+        livePitchHistory.removeAll(keepingCapacity: false)
+        recordedFrames.removeAll(keepingCapacity: false)
+    }
+
+    private func installMicrophoneTap() {
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         let sampleRate = inputFormat.sampleRate > 0 ? inputFormat.sampleRate : 48_000
 
-        if let recURL = recordingURL {
-            try? FileManager.default.removeItem(at: recURL)
-            let settings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-            ]
-            recordingFile = try? AVAudioFile(forWriting: recURL, settings: settings)
-        }
-
-        let writerFile = recordingFile
         let sessionLatency = AVAudioSession.sharedInstance().inputLatency
             + AVAudioSession.sharedInstance().outputLatency
 
         inputNode.removeTap(onBus: 0)
-        // format 传 nil 让 AVAudioEngine 自动匹配真实硬件/蓝牙输入格式，避免 0 通道或采样率变化抛 NSException
+        // format 传 nil 让 AVAudioEngine 自动匹配真实硬件/蓝牙输入格式；仅实时采集分析，不写任何录音文件
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            // 写入干声录音（后台音频线程直接落盘，避免跨线程访问 @MainActor 属性）
-            if let file = writerFile {
-                try? file.write(from: buffer)
-            }
-
             guard let self, let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }
@@ -310,10 +295,8 @@ public final class AudioEngineManager {
 
             currentPitchFrame = frame
             recordedFrames.append(frame)
+            // 完整保留本次练声/跟唱的全部历史音高帧，支持自由左右拖动回看（不截断）
             livePitchHistory.append(frame)
-            if livePitchHistory.count > 600 {
-                livePitchHistory.removeFirst(livePitchHistory.count - 600)
-            }
             onPitchFrameCallback?(frame)
         }
     }

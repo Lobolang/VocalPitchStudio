@@ -1,18 +1,15 @@
-import AVFoundation
 import SwiftUI
 
 /// 魅 KTV 式多维唱功诊断报告页：
 /// - 综合评级 (SSS~C) + 声音画像标签 + 6 维能力雷达图
-/// - 音域跨度、颤音/滑音检出徽章、专业声乐改进建议
-/// - 逐句复盘与问题定位（支持点击任意乐句直接回听干声并查看该句偏差指标）
+/// - 双轨 X/Y 轴音高时间轴对比（支持左右拖动与点击乐句快速跳转，不保存任何用户录音）
+/// - 音域跨度、颤音/滑音检出徽章、专业声乐改进建议与逐句问题定位
 struct VocalReportView: View {
     let report: VocalReport
     let reference: ReferenceAnalysis?
 
-    @Environment(SongLibraryStore.self) private var library
-    @State private var reviewPlayer: AVAudioPlayer?
-    @State private var playingPhraseIndex: Int?
-    @State private var stopTimer: Timer?
+    @State private var focusedPhraseTime: Double?
+    @State private var selectedPhraseIndex: Int?
 
     var body: some View {
         ZStack {
@@ -150,18 +147,40 @@ struct VocalReportView: View {
                         }
                     }
 
-                    // 5. 逐句复盘与干声回放
+                    // 5. 双轨音高时间轴对比（不保存录音，可左右拖动查看任意时刻）
+                    if !report.userFrames.isEmpty {
+                        GlassCard {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Label("双轨音高时间轴 (C1–C6)", systemImage: "waveform.path")
+                                        .font(.headline)
+                                    Spacer()
+                                    Text("蓝=原唱 · 粉=你的音高")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                InteractivePitchTimelineView(
+                                    frames: report.userFrames,
+                                    referenceNotes: reference?.phrases.flatMap(\.notes) ?? [],
+                                    isLive: false,
+                                    octaveShiftSemitones: report.octaveShiftSemitones,
+                                    focusTime: focusedPhraseTime
+                                )
+                                .frame(height: 210)
+                            }
+                        }
+                    }
+
+                    // 6. 逐句复盘与时间轴定位
                     GlassCard {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
                                 Label("逐句复盘与问题定位", systemImage: "list.bullet.rectangle")
                                     .font(.headline)
                                 Spacer()
-                                if report.userRecordingFilename != nil {
-                                    Text("点击乐句回听干声")
-                                        .font(.caption2)
-                                        .foregroundStyle(KTVTheme.neonCyan)
-                                }
+                                Text("点击乐句定位曲线")
+                                    .font(.caption2)
+                                    .foregroundStyle(KTVTheme.neonCyan)
                             }
 
                             ForEach(report.phrases) { phrase in
@@ -176,9 +195,6 @@ struct VocalReportView: View {
         }
         .navigationTitle("唱功诊断")
         .navigationBarTitleDisplayMode(.inline)
-        .onDisappear {
-            stopSnippetPlayback()
-        }
     }
 
     private func metricBox(title: String, value: String) -> some View {
@@ -199,14 +215,15 @@ struct VocalReportView: View {
 
     @ViewBuilder
     private func phraseRow(_ phrase: PhraseEvaluation) -> some View {
-        let isPlaying = playingPhraseIndex == phrase.phraseIndex
+        let isSelected = selectedPhraseIndex == phrase.phraseIndex
         Button {
-            togglePlayback(for: phrase)
+            selectedPhraseIndex = phrase.phraseIndex
+            focusedPhraseTime = phrase.startTime
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
-                        .foregroundStyle(isPlaying ? KTVTheme.neonPink : KTVTheme.neonCyan)
+                    Image(systemName: isSelected ? "scope" : "waveform")
+                        .foregroundStyle(isSelected ? KTVTheme.neonPink : KTVTheme.neonCyan)
                     Text(phrase.lyric.isEmpty ? "第 \(phrase.phraseIndex + 1) 乐句" : phrase.lyric)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
@@ -240,47 +257,6 @@ struct VocalReportView: View {
             .padding(.vertical, 4)
         }
         .buttonStyle(.plain)
-    }
-
-    private func togglePlayback(for phrase: PhraseEvaluation) {
-        if playingPhraseIndex == phrase.phraseIndex {
-            stopSnippetPlayback()
-            return
-        }
-        stopSnippetPlayback()
-
-        guard let filename = report.userRecordingFilename else { return }
-        let fileURL = library.songDirectory(for: report.songId)
-            .appendingPathComponent("takes", isDirectory: true)
-            .appendingPathComponent(filename)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-            try AVAudioSession.sharedInstance().setActive(true)
-            let player = try AVAudioPlayer(contentsOf: fileURL)
-            player.currentTime = max(0, phrase.startTime)
-            player.play()
-            reviewPlayer = player
-            playingPhraseIndex = phrase.phraseIndex
-
-            let playLen = max(0.5, phrase.endTime - phrase.startTime + 0.3)
-            stopTimer = Timer.scheduledTimer(withTimeInterval: playLen, repeats: false) { _ in
-                Task { @MainActor in
-                    stopSnippetPlayback()
-                }
-            }
-        } catch {
-            stopSnippetPlayback()
-        }
-    }
-
-    private func stopSnippetPlayback() {
-        stopTimer?.invalidate()
-        stopTimer = nil
-        reviewPlayer?.stop()
-        reviewPlayer = nil
-        playingPhraseIndex = nil
     }
 
     private func techBadgeTitle(_ kind: String) -> String {

@@ -22,7 +22,6 @@ struct SingStudioView: View {
     @State private var livePhraseRating: String?
     @State private var livePhraseScore: Double = 0
     @State private var comboCount: Int = 0
-    @State private var currentTakeId: String = UUID().uuidString
     @State private var finishedReport: VocalReport?
 
     var body: some View {
@@ -303,17 +302,14 @@ struct SingStudioView: View {
         lastScoredPhraseIndex = -1
         livePhraseRating = nil
         comboCount = 0
-        currentTakeId = UUID().uuidString
 
         let accURL = library.accompanimentURL(for: song.id)
         let vocURL = library.vocalsURL(for: song.id)
-        let recURL = library.newRecordingURL(for: song.id, takeId: currentTakeId)
 
         Task {
             await audio.startSingAlong(
                 accompanimentURL: accURL,
-                vocalGuideURL: vocURL,
-                recordingOutputURL: recURL
+                vocalGuideURL: vocURL
             )
         }
     }
@@ -352,7 +348,7 @@ struct SingStudioView: View {
             reference: ref,
             userFrames: recordedFrames,
             config: config,
-            recordingFilename: "\(currentTakeId).m4a"
+            recordingFilename: nil
         )
         library.saveReport(report)
         finishedReport = report

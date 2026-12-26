@@ -48,12 +48,6 @@ public final class SongLibraryStore {
         songDirectory(for: songId).appendingPathComponent("lyrics.lrc")
     }
 
-    public func newRecordingURL(for songId: String, takeId: String) -> URL {
-        let takesDir = songDirectory(for: songId).appendingPathComponent("takes", isDirectory: true)
-        try? fm.createDirectory(at: takesDir, withIntermediateDirectories: true)
-        return takesDir.appendingPathComponent("\(takeId).m4a")
-    }
-
     public func reloadAll() {
         loadSongs()
         loadReports()
