@@ -116,6 +116,9 @@ public final class SongLibraryStore {
             let localCopy = destDir.appendingPathComponent("original.\(securityScopedURL.pathExtension.isEmpty ? "m4a" : securityScopedURL.pathExtension)")
             try fm.copyItem(at: securityScopedURL, to: localCopy)
 
+            // 先预解析 MP3 / FLAC / M4A 内嵌同步歌词，用于在制谱阶段直接过滤纯前奏/间奏背景音乐
+            let preEmbedded = await LRCParser.extractEmbeddedLyrics(from: localCopy)
+
             // 后台线程执行高耗时 STFT/CoreML 人声分离与参考 F0 提取
             let service = separationService
             var analysis = try await Task.detached(priority: .userInitiated) { [weak self] in
@@ -125,7 +128,7 @@ public final class SongLibraryStore {
                     songId: songId,
                     title: title,
                     outputDirectory: destDir,
-                    lrc: nil
+                    lrc: preEmbedded
                 ) { prog in
                     Task { @MainActor in
                         owner?.importProgress = prog
@@ -133,22 +136,26 @@ public final class SongLibraryStore {
                 }
             }.value
 
-            // 自动尝试解析 MP3/M4A 内嵌歌词（USLT / SYLT / ©lyr），若存在则自动保存为 lyrics.lrc 并绑定乐句
+            // 若内嵌歌词为纯文本，按切分出的乐句二次对齐；若自带时间戳则直接过滤纯前奏/间奏
             var hasEmbeddedLyrics = false
             var artistName = "本地导入"
-            if let embedded = await LRCParser.extractEmbeddedLyrics(
-                from: localCopy,
-                phrases: analysis.phrases,
-                duration: analysis.duration
-            ) {
+            let finalEmbedded: LRCLyrics?
+            if let pre = preEmbedded, !pre.lines.isEmpty {
+                finalEmbedded = pre
+            } else {
+                finalEmbedded = await LRCParser.extractEmbeddedLyrics(
+                    from: localCopy,
+                    phrases: analysis.phrases,
+                    duration: analysis.duration
+                )
+            }
+
+            if let embedded = finalEmbedded, !embedded.lines.isEmpty {
                 hasEmbeddedLyrics = true
                 if let ar = embedded.artist, !ar.isEmpty { artistName = ar }
                 let serialized = LRCParser.serialize(embedded)
                 try? serialized.write(to: lyricsURL(for: songId), atomically: true, encoding: .utf8)
-                for i in 0..<analysis.phrases.count {
-                    let ph = analysis.phrases[i]
-                    analysis.phrases[i].lyric = embedded.lyrics(inStart: ph.startTime, endTime: ph.endTime)
-                }
+                analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc: embedded)
                 let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
                 try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
             }
@@ -186,12 +193,9 @@ public final class SongLibraryStore {
             try? fm.removeItem(at: dest)
             try fm.copyItem(at: securityScopedURL, to: dest)
 
-            // 更新 reference_analysis.json 中的乐句歌词字段
+            // 更新 reference_analysis.json 中的乐句歌词字段并顺手剔除纯前奏/间奏
             if var analysis = loadAnalysis(for: song.id) {
-                for i in 0..<analysis.phrases.count {
-                    let ph = analysis.phrases[i]
-                    analysis.phrases[i].lyric = lrc.lyrics(inStart: ph.startTime, endTime: ph.endTime)
-                }
+                analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(analysis.phrases, lrc: lrc)
                 let jsonURL = songDirectory(for: song.id).appendingPathComponent("reference_analysis.json")
                 try JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
             }
@@ -230,5 +234,20 @@ public final class SongLibraryStore {
     public func deleteSong(_ song: SongPackage) {
         try? fm.removeItem(at: songDirectory(for: song.id))
         loadSongs()
+    }
+
+    public func deleteReport(_ report: VocalReport) {
+        let url = reportsRootURL.appendingPathComponent("\(report.id).json")
+        try? fm.removeItem(at: url)
+        loadReports()
+    }
+
+    public func deleteAllReports() {
+        if let files = try? fm.contentsOfDirectory(at: reportsRootURL, includingPropertiesForKeys: nil) {
+            for f in files where f.pathExtension == "json" {
+                try? fm.removeItem(at: f)
+            }
+        }
+        loadReports()
     }
 }

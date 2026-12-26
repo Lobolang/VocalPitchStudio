@@ -1,6 +1,9 @@
 import SwiftUI
 
-/// 首页：实时音高练声仪（即开即唱，实时显示音名、Hz、音分仪表盘、滚动音高曲线与本次音域统计）
+/// 首页：实时音高练声仪（v1.3）
+/// - 全音名 C/D/E/F/G/A/B 双向拖动音高时间轴
+/// - 支持当次临时录音即时回放（边听自己唱的边看黄色播放头沿曲线移动）
+/// - 绝不永久保存录音：点击「清空」、重新开始收音或离开页面时自动物理删除临时音频
 struct LiveTunerView: View {
     @Environment(AudioEngineManager.self) private var audio
     @State private var sessionMinMidi: Double?
@@ -12,17 +15,25 @@ struct LiveTunerView: View {
                 KTVTheme.backgroundGradient.ignoresSafeArea()
 
                 ScrollView {
-                    VStack(spacing: 18) {
+                    VStack(spacing: 16) {
                         // 1. 顶部实时音高仪表盘
                         GlassCard {
-                            VStack(spacing: 12) {
+                            VStack(spacing: 10) {
                                 HStack {
                                     Label(
-                                        audio.isRunning ? "实时监听中 · 10ms 低延迟" : "点击下方按钮开始识别音高",
-                                        systemImage: audio.isRunning ? "mic.fill" : "mic.slash"
+                                        audio.isRunning
+                                            ? "实时监听中 · 10ms 低延迟"
+                                            : (audio.isPlayingLiveRecording ? "正在回放本次录音 · 同步追踪音高" : "点击下方按钮开始识别音高"),
+                                        systemImage: audio.isRunning
+                                            ? "mic.fill"
+                                            : (audio.isPlayingLiveRecording ? "waveform" : "mic.slash")
                                     )
                                     .font(.caption.weight(.medium))
-                                    .foregroundStyle(audio.isRunning ? KTVTheme.neonGreen : Color.secondary)
+                                    .foregroundStyle(
+                                        audio.isRunning
+                                            ? KTVTheme.neonGreen
+                                            : (audio.isPlayingLiveRecording ? KTVTheme.neonAmber : Color.secondary)
+                                    )
                                     Spacer()
                                     if audio.currentPitchFrame.isVoiced {
                                         Text(String(format: "%.1f Hz", audio.currentPitchFrame.frequency))
@@ -36,7 +47,7 @@ struct LiveTunerView: View {
                                 let cents = frame.isVoiced ? PitchMath.centsFromNearestSemitone(frame.midi) : 0.0
 
                                 Text(noteName)
-                                    .font(.system(size: 74, weight: .black, design: .rounded))
+                                    .font(.system(size: 68, weight: .black, design: .rounded))
                                     .foregroundStyle(
                                         frame.isVoiced
                                             ? AnyShapeStyle(KTVTheme.accentGradient)
@@ -44,7 +55,7 @@ struct LiveTunerView: View {
                                     )
 
                                 // 音分偏高/偏低指针条 (-50¢ ... 0 ... +50¢)
-                                VStack(spacing: 6) {
+                                VStack(spacing: 5) {
                                     GeometryReader { geo in
                                         let w = geo.size.width
                                         let center = w / 2
@@ -55,7 +66,6 @@ struct LiveTunerView: View {
                                             Capsule()
                                                 .fill(Color.white.opacity(0.1))
                                                 .frame(height: 8)
-                                            // 绿色标准区 (±15 音分)
                                             Capsule()
                                                 .fill(KTVTheme.neonGreen.opacity(0.45))
                                                 .frame(width: w * 0.26, height: 8)
@@ -86,14 +96,14 @@ struct LiveTunerView: View {
                             }
                         }
 
-                        // 2. 可左右拖动的 X/Y 轴历史音高曲线（X轴时间线，Y轴 C1~C6）
+                        // 2. 全音名 (C D E F G A B) 双向可拖动历史音高曲线 + 回放同步播放头
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("音高时间轴 (C1–C6)")
+                                    Text("音高时间轴 (C–D–E–F–G–A–B)")
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.white.opacity(0.9))
-                                    Text("不保存录音 · 仅内存分析 · 可左右拖动查看本次任意音高")
+                                        .foregroundStyle(.white.opacity(0.92))
+                                    Text("支持上下拖音高 · 左右拖时间 · 临时回放离开即删不留存")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -105,7 +115,7 @@ struct LiveTunerView: View {
                                         sessionMaxMidi = nil
                                     }
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(KTVTheme.neonCyan)
+                                    .foregroundStyle(KTVTheme.neonRed)
                                 }
                             }
 
@@ -114,9 +124,10 @@ struct LiveTunerView: View {
                                 referenceNotes: [],
                                 isLive: audio.isRunning,
                                 octaveShiftSemitones: 0,
-                                focusTime: nil
+                                focusTime: nil,
+                                playbackTime: audio.livePlaybackTime
                             )
-                            .frame(height: 240)
+                            .frame(height: 255)
                         }
 
                         // 3. 本次练声音域统计（统一等高、防换行）
@@ -144,26 +155,51 @@ struct LiveTunerView: View {
                                 .foregroundStyle(KTVTheme.neonRed)
                         }
 
-                        // 4. 启动 / 停止按钮
-                        Button {
-                            if audio.isRunning {
-                                audio.stop()
-                            } else {
-                                sessionMinMidi = nil
-                                sessionMaxMidi = nil
-                                Task { await audio.startLiveTuner() }
+                        // 4. 底部操作区：开始/停止 + 当次录音即时回放
+                        HStack(spacing: 10) {
+                            if !audio.isRunning && audio.hasLiveRecording {
+                                Button {
+                                    audio.toggleLiveRecordingPlayback()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: audio.isPlayingLiveRecording ? "stop.fill" : "play.fill")
+                                        Text(audio.isPlayingLiveRecording ? "停止回放" : "回放本次")
+                                            .fontWeight(.bold)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 15)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .fill(audio.isPlayingLiveRecording ? KTVTheme.neonAmber.opacity(0.28) : KTVTheme.neonCyan.opacity(0.22))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                    .stroke(audio.isPlayingLiveRecording ? KTVTheme.neonAmber : KTVTheme.neonCyan, lineWidth: 1.2)
+                                            )
+                                    )
+                                    .foregroundStyle(audio.isPlayingLiveRecording ? KTVTheme.neonAmber : KTVTheme.neonCyan)
+                                }
                             }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: audio.isRunning ? "stop.fill" : "mic.fill")
-                                Text(audio.isRunning ? "停止收音" : "开始实时识音")
-                                    .fontWeight(.bold)
+
+                            Button {
+                                if audio.isRunning {
+                                    audio.stop()
+                                } else {
+                                    sessionMinMidi = nil
+                                    sessionMaxMidi = nil
+                                    Task { await audio.startLiveTuner() }
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: audio.isRunning ? "stop.fill" : "mic.fill")
+                                    Text(audio.isRunning ? "停止收音" : "开始实时识音")
+                                        .fontWeight(.bold)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 15)
+                                .background(audio.isRunning ? AnyShapeStyle(KTVTheme.neonRed) : AnyShapeStyle(KTVTheme.accentGradient))
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                            .background(audio.isRunning ? AnyShapeStyle(KTVTheme.neonRed) : AnyShapeStyle(KTVTheme.accentGradient))
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
                     }
                     .padding()
@@ -181,6 +217,7 @@ struct LiveTunerView: View {
                 if audio.isRunning && !audio.isPlayingSong {
                     audio.stop()
                 }
+                audio.stopLiveRecordingPlayback()
             }
         }
     }
@@ -199,7 +236,7 @@ struct LiveTunerView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
-            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
         }
     }
 }

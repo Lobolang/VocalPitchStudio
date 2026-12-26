@@ -1,5 +1,6 @@
 import Accelerate
 import AVFoundation
+import CoreMedia
 import CoreML
 import Foundation
 
@@ -67,21 +68,32 @@ public final class CoreMLSeparationService: Sendable {
 
         onProgress?(SeparationProgress(stage: "正在提取原唱参考音高曲线 (F0)...", fraction: 0.78))
         var monoVocal = [Float](repeating: 0, count: vocalL.count)
+        var monoAcc = [Float](repeating: 0, count: accL.count)
         for i in 0..<vocalL.count {
             monoVocal[i] = 0.5 * (vocalL[i] + vocalR[i])
+            monoAcc[i] = 0.5 * (accL[i] + accR[i])
         }
 
         let f0Hop = max(1, Int((sampleRate * 0.01).rounded())) // 10ms 步长
         let f0HopSec = Double(f0Hop) / sampleRate
         let adaptiveRmsDb = Self.computeAdaptiveVocalRmsThreshold(mono: monoVocal, sampleRate: sampleRate)
-        let frames: [PitchFrame]
+        var frames: [PitchFrame]
 
         if let f0Model = loadOptionalCoreMLModel(named: "PitchExtractor_SwiftF0") {
             frames = extractF0WithCoreML(mono: monoVocal, sampleRate: sampleRate, hopSamples: f0Hop, rmsDbThreshold: adaptiveRmsDb, model: f0Model)
         } else {
-            let tracker = RealtimePitchTracker(frameSize: 2048, clarityThreshold: 0.68, rmsDbThreshold: adaptiveRmsDb)
+            let tracker = RealtimePitchTracker(frameSize: 2048, clarityThreshold: 0.72, rmsDbThreshold: adaptiveRmsDb)
             frames = tracker.extractTrack(monoSamples: monoVocal, sampleRate: sampleRate, hopSize: f0Hop)
         }
+
+        // 过滤纯前奏/间奏/尾奏背景音乐（人声能量占比过低或明确落在非演唱间奏区时，置为不需跟唱）
+        frames = Self.filterInstrumentalFrames(
+            frames: frames,
+            monoVocal: monoVocal,
+            monoAcc: monoAcc,
+            sampleRate: sampleRate,
+            lrc: lrc
+        )
 
         onProgress?(SeparationProgress(stage: "正在切分乐句并生成 KTV 音高条...", fraction: 0.92))
         let phrases = Self.segmentPhrases(frames: frames, hopSeconds: f0HopSec, lrc: lrc)
@@ -135,8 +147,15 @@ public final class CoreMLSeparationService: Sendable {
         return nil
     }
 
-    // MARK: - 音频解码（自动统一转为 44.1kHz Float32 立体声）
+    /// 音频解码（自动统一转为 44.1kHz Float32 立体声；优先 AVAudioFile，FLAC/特殊封装自动回退 AVAssetReader）
     private func decodeAudioToStereoFloat(url: URL) throws -> ([Float], [Float], Double) {
+        if let fast = try? decodeWithAVAudioFile(url: url) {
+            return fast
+        }
+        return try decodeWithAVAssetReader(url: url)
+    }
+
+    private func decodeWithAVAudioFile(url: URL) throws -> ([Float], [Float], Double) {
         let inputFile = try AVAudioFile(forReading: url)
         let srcFormat = inputFile.processingFormat
         guard let targetFormat = AVAudioFormat(
@@ -151,7 +170,9 @@ public final class CoreMLSeparationService: Sendable {
         let ratio = targetSampleRate / srcFormat.sampleRate
         let estimatedFrames = AVAudioFrameCount(Double(inputFile.length) * ratio) + 4096
 
-        let srcBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: AVAudioFrameCount(inputFile.length))!
+        guard let srcBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: AVAudioFrameCount(inputFile.length)) else {
+            throw NSError(domain: "VocalPitchStudio", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法分配源音频缓冲"])
+        }
         try inputFile.read(into: srcBuffer)
 
         guard let converter = AVAudioConverter(from: srcFormat, to: targetFormat),
@@ -173,12 +194,60 @@ public final class CoreMLSeparationService: Sendable {
         if let convError { throw convError }
 
         let count = Int(dstBuffer.frameLength)
-        guard let channels = dstBuffer.floatChannelData else {
+        guard count > 0, let channels = dstBuffer.floatChannelData else {
             throw NSError(domain: "VocalPitchStudio", code: -3, userInfo: [NSLocalizedDescriptionKey: "解码通道数据为空"])
         }
 
         let left = Array(UnsafeBufferPointer(start: channels[0], count: count))
         let right = Array(UnsafeBufferPointer(start: channels[1], count: count))
+        return (left, right, targetSampleRate)
+    }
+
+    private func decodeWithAVAssetReader(url: URL) throws -> ([Float], [Float], Double) {
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .audio).first else {
+            throw NSError(domain: "VocalPitchStudio", code: -5, userInfo: [NSLocalizedDescriptionKey: "未找到有效音频轨"])
+        }
+        let reader = try AVAssetReader(asset: asset)
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: targetSampleRate,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+        reader.add(output)
+        guard reader.startReading() else {
+            throw reader.error ?? NSError(domain: "VocalPitchStudio", code: -6, userInfo: [NSLocalizedDescriptionKey: "AVAssetReader 启动失败"])
+        }
+
+        var left: [Float] = []
+        var right: [Float] = []
+        left.reserveCapacity(Int(targetSampleRate * 180))
+        right.reserveCapacity(Int(targetSampleRate * 180))
+
+        while reader.status == .reading, let sampleBuffer = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+            var length = 0
+            var dataPtr: UnsafeMutablePointer<Int8>?
+            CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPtr)
+            if let ptr = dataPtr, length >= 8 {
+                let floatCount = length / MemoryLayout<Float>.size
+                let fPtr = UnsafeRawPointer(ptr).bindMemory(to: Float.self, capacity: floatCount)
+                let frameCount = floatCount / 2
+                for i in 0..<frameCount {
+                    left.append(fPtr[i * 2])
+                    right.append(fPtr[i * 2 + 1])
+                }
+            }
+        }
+        guard !left.isEmpty else {
+            throw NSError(domain: "VocalPitchStudio", code: -7, userInfo: [NSLocalizedDescriptionKey: "音频解码结果为空"])
+        }
         return (left, right, targetSampleRate)
     }
 
@@ -240,14 +309,21 @@ public final class CoreMLSeparationService: Sendable {
         var outAccR = [Float](repeating: 0, count: totalSamples)
         var normWeights = [Float](repeating: 0, count: totalSamples)
 
-        // 预计算频点权重（DSP 模式人声频带 90Hz - 7500Hz）
+        // 预计算频点权重：
+        // - accompaniment 去人声权重：保留 <125Hz 低音鼓贝斯完整不删，160Hz-6800Hz 强力消除居中主唱
+        // - vocal 提取权重：130Hz-5800Hz 聚焦人声基频与核心泛音，减少伴奏乐器串扰
         let freqStep = sampleRate / Double(nFFT)
-        var bandWeight = [Float](repeating: 0, count: numBins)
+        var removeBandWeight = [Float](repeating: 0, count: numBins)
+        var vocalBandWeight = [Float](repeating: 0, count: numBins)
         for k in 0..<numBins {
             let f = Double(k) * freqStep
-            let inBand: Float = (f >= 90.0 && f <= 7500.0) ? 1.0 : 0.08
-            let lowTaper = Float(max(0.0, min(1.0, (f - 85.0) / 80.0)))
-            bandWeight[k] = inBand * lowTaper
+            let lowPass = Float(max(0.0, min(1.0, (f - 125.0) / 55.0)))
+            let highRollAcc = Float(max(0.0, min(1.0, (7800.0 - f) / 1400.0)))
+            removeBandWeight[k] = lowPass * highRollAcc
+
+            let vLow = Float(max(0.0, min(1.0, (f - 115.0) / 55.0)))
+            let vHigh = Float(max(0.0, min(1.0, (6200.0 - f) / 1200.0)))
+            vocalBandWeight[k] = vLow * vHigh
         }
 
         // 按 CoreML 块大小 (256 帧 ≈ 2.97s) 分批处理，严格控制内存峰值
@@ -274,9 +350,10 @@ public final class CoreMLSeparationService: Sendable {
                 }
             }
 
-            // 计算本块人声掩码（CoreML ANE 推理或 DSP 中置软掩码）
+            // 计算本块人声提取掩码与伴奏去人声抑制掩码
             var maskL = [Float](repeating: 0, count: chunkCount * numBins)
             var maskR = [Float](repeating: 0, count: chunkCount * numBins)
+            var accSupMask = [Float](repeating: 0, count: chunkCount * numBins)
 
             if let model = coreMLModel,
                let (mlL, mlR) = runCoreMLSeparatorChunk(
@@ -287,25 +364,54 @@ public final class CoreMLSeparationService: Sendable {
                 maskL = mlL
                 maskR = mlR
             } else {
-                // DSP 频域中置人声分离
+                // v1.3 强力二阶相干度 + L/R 平衡度 Wiener 人声消除与提取
+                var rawVocalM = [Float](repeating: 0, count: chunkCount * numBins)
+                var rawRemoveM = [Float](repeating: 0, count: chunkCount * numBins)
+
                 for idx in 0..<(chunkCount * numBins) {
                     let k = idx % numBins
-                    let midRe = 0.5 * (reL[idx] + reR[idx])
-                    let midIm = 0.5 * (imL[idx] + imR[idx])
-                    let sideRe = 0.5 * (reL[idx] - reR[idx])
-                    let sideIm = 0.5 * (imL[idx] - imR[idx])
+                    let lRe = reL[idx], lIm = imL[idx]
+                    let rRe = reR[idx], rIm = imR[idx]
+                    let magL = hypot(lRe, lIm)
+                    let magR = hypot(rRe, rIm)
+                    let midRe = 0.5 * (lRe + rRe)
+                    let midIm = 0.5 * (lIm + rIm)
+                    let sideRe = 0.5 * (lRe - rRe)
+                    let sideIm = 0.5 * (lIm - rIm)
                     let magMid = hypot(midRe, midIm)
                     let magSide = hypot(sideRe, sideIm)
+
                     let centerRatio = magMid / (magMid + magSide + 1e-8)
-                    // 单侧乐器 centerRatio = 0.50，阈值设为 0.58 以滤除硬声像乐器并完整保留居中主唱
-                    let rawMask = max(0.0, min(1.0, (centerRatio - 0.58) / 0.36))
-                    let m = (rawMask * rawMask) * bandWeight[k]
-                    maskL[idx] = m
-                    maskR[idx] = m
+                    let lrBalance = (2.0 * magL * magR) / (magL * magL + magR * magR + 1e-8)
+                    let centerScore = centerRatio * (0.42 + 0.58 * lrBalance)
+
+                    // 强力伴奏去人声（最高消除 96% 居中主唱，避免伴奏仍残留明显原唱）
+                    let remNorm = max(0.0, min(1.0, (centerScore - 0.50) / 0.25))
+                    rawRemoveM[idx] = powf(remNorm, 1.25) * 0.96 * removeBandWeight[k]
+
+                    // 干净人声提取（供 F0 识别与“听原唱”复盘）
+                    let vocNorm = max(0.0, min(1.0, (centerScore - 0.60) / 0.26))
+                    rawVocalM[idx] = powf(vocNorm, 1.55) * vocalBandWeight[k]
+                }
+
+                // 3 帧时间轴中值平滑，显著降低频域水声伪影
+                for fIdx in 0..<chunkCount {
+                    let fPrev = max(0, fIdx - 1)
+                    let fNext = min(chunkCount - 1, fIdx + 1)
+                    let base = fIdx * numBins
+                    let pBase = fPrev * numBins
+                    let nBase = fNext * numBins
+                    for k in 0..<numBins {
+                        let vMed = Self.median3(rawVocalM[pBase + k], rawVocalM[base + k], rawVocalM[nBase + k])
+                        let rMed = Self.median3(rawRemoveM[pBase + k], rawRemoveM[base + k], rawRemoveM[nBase + k])
+                        maskL[base + k] = vMed
+                        maskR[base + k] = vMed
+                        accSupMask[base + k] = rMed
+                    }
                 }
             }
 
-            // Overlap-Add 逆变换重建时域人声与伴奏
+            // Overlap-Add 逆变换重建时域人声与纯伴奏
             for fIdx in 0..<chunkCount {
                 let base = fIdx * numBins
                 var vReL = [Float](repeating: 0, count: numBins)
@@ -324,16 +430,24 @@ public final class CoreMLSeparationService: Sendable {
                         vImL[k] = imL[idx] * maskL[idx]
                         vReR[k] = reR[idx] * maskR[idx]
                         vImR[k] = imR[idx] * maskR[idx]
+                        aReL[k] = reL[idx] - vReL[k]
+                        aImL[k] = imL[idx] - vImL[k]
+                        aReR[k] = reR[idx] - vReR[k]
+                        aImR[k] = imR[idx] - vImR[k]
                     } else {
-                        let midRe = 0.5 * (reL[idx] + reR[idx]) * maskL[idx]
-                        let midIm = 0.5 * (imL[idx] + imR[idx]) * maskL[idx]
-                        vReL[k] = midRe; vImL[k] = midIm
-                        vReR[k] = midRe; vImR[k] = midIm
+                        let midRe = 0.5 * (reL[idx] + reR[idx])
+                        let midIm = 0.5 * (imL[idx] + imR[idx])
+                        // 提取人声轨
+                        let vm = maskL[idx]
+                        vReL[k] = midRe * vm; vImL[k] = midIm * vm
+                        vReR[k] = midRe * vm; vImR[k] = midIm * vm
+                        // 强力去人声伴奏轨（从左右声道中扣除强力居中主唱，同时保留宽声场伴奏与低频贝斯）
+                        let rm = accSupMask[idx]
+                        aReL[k] = reL[idx] - midRe * rm
+                        aImL[k] = imL[idx] - midIm * rm
+                        aReR[k] = reR[idx] - midRe * rm
+                        aImR[k] = imR[idx] - midIm * rm
                     }
-                    aReL[k] = reL[idx] - vReL[k]
-                    aImL[k] = imL[idx] - vImL[k]
-                    aReR[k] = reR[idx] - vReR[k]
-                    aImR[k] = imR[idx] - vImR[k]
                 }
 
                 let tVL = inverseRealFFT(re: vReL, im: vImL, window: window, fftSetup: fftSetup, log2n: log2n)
@@ -366,7 +480,39 @@ public final class CoreMLSeparationService: Sendable {
             outAccR[i] /= w
         }
 
+        // 响度归一化（解决分离后伴奏和原唱偏小声的问题，目标 RMS -12 dBFS，软限幅防削波）
+        Self.normalizeStereoLoudness(left: &outVocalL, right: &outVocalR, targetRms: 0.24, maxGain: 4.5)
+        Self.normalizeStereoLoudness(left: &outAccL, right: &outAccR, targetRms: 0.25, maxGain: 4.5)
+
         return (outVocalL, outVocalR, outAccL, outAccR)
+    }
+
+    private static func median3(_ a: Float, _ b: Float, _ c: Float) -> Float {
+        max(min(a, b), min(max(a, b), c))
+    }
+
+    /// 响度归一化 + 软限幅（让纯伴奏与纯人声均保持充沛、一致的 KTV 播放响度）
+    private static func normalizeStereoLoudness(
+        left: inout [Float],
+        right: inout [Float],
+        targetRms: Float,
+        maxGain: Float
+    ) {
+        let n = min(left.count, right.count)
+        guard n > 0 else { return }
+        var sumSq: Double = 0
+        for i in 0..<n {
+            let l = Double(left[i])
+            let r = Double(right[i])
+            sumSq += 0.5 * (l * l + r * r)
+        }
+        let rms = Float(sqrt(sumSq / Double(n) + 1e-12))
+        guard rms > 1e-4 else { return }
+        let gain = min(maxGain, max(1.0, targetRms / rms))
+        for i in 0..<n {
+            left[i] = tanhf(left[i] * gain * 0.92) / 0.92 * 0.92
+            right[i] = tanhf(right[i] * gain * 0.92) / 0.92 * 0.92
+        }
     }
 
     private func runCoreMLSeparatorChunk(
@@ -564,11 +710,11 @@ public final class CoreMLSeparationService: Sendable {
         return windowed
     }
 
-    /// 自适应静音门限：过滤去伴奏后静音间奏处比主唱低 >26dB 的残余伴奏泄漏
+    /// 自适应静音门限：过滤去伴奏后静音间奏处比主唱低 >22dB 的残余伴奏泄漏
     public static func computeAdaptiveVocalRmsThreshold(mono: [Float], sampleRate: Double) -> Double {
         let win = max(1, Int(sampleRate * 0.04))
         let numBlocks = mono.count / win
-        guard numBlocks >= 5 else { return -45.0 }
+        guard numBlocks >= 5 else { return -42.0 }
         var blockDbs = [Double](repeating: -90.0, count: numBlocks)
         for b in 0..<numBlocks {
             var sumSq = 0.0
@@ -581,7 +727,74 @@ public final class CoreMLSeparationService: Sendable {
         }
         blockDbs.sort()
         let p95 = blockDbs[min(blockDbs.count - 1, Int(Double(blockDbs.count) * 0.95))]
-        return max(-45.0, min(-22.0, p95 - 26.0))
+        return max(-42.0, min(-20.0, p95 - 22.0))
+    }
+
+    /// 过滤纯前奏/间奏/尾奏：当分离人声能量占比远低于伴奏，或明确落在同步歌词的纯间奏区时，不再生成跟唱音高条
+    public static func filterInstrumentalFrames(
+        frames: [PitchFrame],
+        monoVocal: [Float],
+        monoAcc: [Float],
+        sampleRate: Double,
+        lrc: LRCLyrics?
+    ) -> [PitchFrame] {
+        let halfWin = max(1, Int(sampleRate * 0.03))
+        let nSamples = min(monoVocal.count, monoAcc.count)
+        let syncedLines = lrc?.lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? []
+        let firstLyricTime = syncedLines.first?.time
+
+        return frames.map { fr in
+            guard fr.isVoiced && fr.midi > 0 else { return fr }
+            // 1. 歌词首句之前（纯前奏）直接静默不让跟唱
+            if let firstT = firstLyricTime, fr.time < max(0.0, firstT - 0.55) {
+                return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
+            }
+            // 2. 人声相对伴奏能量比门限（纯间奏/乐器 solo 时人声能量占比低）
+            let center = Int(fr.time * sampleRate)
+            let s = max(0, center - halfWin)
+            let e = min(nSamples, center + halfWin)
+            if e > s {
+                var vSq = 0.0, aSq = 0.0
+                for i in s..<e {
+                    let v = Double(monoVocal[i])
+                    let a = Double(monoAcc[i])
+                    vSq += v * v
+                    aSq += a * a
+                }
+                let ratio = vSq / (vSq + aSq + 1e-12)
+                if ratio < 0.24 {
+                    return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
+                }
+            }
+            return fr
+        }
+    }
+
+    /// 根据手动/自动导入的同步歌词，剔除前奏与纯间奏的误检乐句（不让用户跟唱背景音乐）
+    public static func filterPhrasesWithLyrics(_ phrases: [VocalPhrase], lrc: LRCLyrics?) -> [VocalPhrase] {
+        guard let lrc else { return phrases }
+        let nonEmpty = lrc.lines.filter {
+            let t = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty && !t.contains("纯音乐") && !t.contains("间奏")
+        }
+        guard let firstT = nonEmpty.first?.time else { return phrases }
+        let filtered = phrases.filter { ph in
+            // 剔除完全位于首句歌词之前的纯前奏
+            if ph.endTime < firstT - 0.45 { return false }
+            // 只要该乐句附近 1.5s 内有歌词，或本身命中歌词则保留
+            let hasNearbyLyric = nonEmpty.contains { ln in
+                let lnEnd = ln.endTime ?? (ln.time + 6.0)
+                return ph.endTime >= ln.time - 0.6 && ph.startTime <= min(lnEnd + 0.8, ln.time + 9.0)
+            }
+            return hasNearbyLyric
+        }
+        let result = filtered.isEmpty ? phrases : filtered
+        return result.enumerated().map { idx, ph in
+            var copy = ph
+            copy.index = idx
+            copy.lyric = lrc.lyrics(inStart: ph.startTime, endTime: ph.endTime)
+            return copy
+        }
     }
 
     // MARK: - 自动乐句切分、MIDI 音符块量化、调性与 BPM 估算

@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// 历史演唱记录与唱功进步页
+/// 历史演唱记录与唱功进步页（v1.3 支持左滑删除单条报告 & 一键清空全部历史）
 struct HistoryView: View {
     @Environment(SongLibraryStore.self) private var library
+    @State private var showClearAllConfirm = false
 
     var body: some View {
         NavigationStack {
@@ -35,6 +36,13 @@ struct HistoryView: View {
                             }
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    library.deleteReport(report)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                     .listStyle(.plain)
@@ -42,6 +50,24 @@ struct HistoryView: View {
                 }
             }
             .navigationTitle("历史唱功报告")
+            .toolbar {
+                if !library.reports.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("清空", role: .destructive) {
+                            showClearAllConfirm = true
+                        }
+                        .foregroundStyle(KTVTheme.neonRed)
+                    }
+                }
+            }
+            .alert("确认清空全部历史报告？", isPresented: $showClearAllConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("全部删除", role: .destructive) {
+                    library.deleteAllReports()
+                }
+            } message: {
+                Text("删除后将无法恢复已保存的评分报告（不会影响曲库歌曲）。")
+            }
         }
     }
 

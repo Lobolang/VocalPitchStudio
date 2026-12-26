@@ -27,8 +27,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: 声乐小助手
-        CFBundleShortVersionString: "1.2.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.3.0"
+        CFBundleVersion: "3"
         LSRequiresIPhoneOS: true
         NSMicrophoneUsageDescription: 需要使用麦克风实时识别你的歌唱音高，并在 K 歌结束后生成多维度唱功分析报告。
         UIApplicationSceneManifest:
@@ -48,14 +48,24 @@ targets:
             UTTypeTagSpecification:
               public.filename-extension:
                 - lrc
+          - UTTypeIdentifier: org.xiph.flac
+            UTTypeDescription: FLAC Lossless Audio
+            UTTypeConformsTo:
+              - public.audio
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - flac
+              public.mime-type:
+                - audio/flac
+                - audio/x-flac
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vocalpitchstudio.app
         INFOPLIST_FILE: Resources/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "1.2.0"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "1.3.0"
+        CURRENT_PROJECT_VERSION: "3"
         ENABLE_USER_SCRIPT_SANDBOXING: YES
 
   VocalPitchStudioTests:

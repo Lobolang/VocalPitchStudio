@@ -4,16 +4,16 @@ import Observation
 
 /// 音频收音防串音模式
 public enum AudioRoutingMode: String, CaseIterable, Identifiable {
-    case headphoneMeasurement = "耳机高保真"
+    case headphoneMeasurement = "标准大音量(自动切耳机)"
     case speakerAEC = "外放防串音(AEC)"
 
     public var id: String { rawValue }
 }
 
-/// 统一低延迟音频引擎：
-/// 1. 自由练声仪模式：低延迟麦克风采集 + 10ms 实时 MPM 音高推送；
-/// 2. KTV 跟唱模式：同步播放纯伴奏轨 + 可选原唱引导轨，支持升降调 (±6 半音)、变速 (0.75x-1.25x)、
-///    耳机高保真 / 外放硬件 AEC 防串音切换，并同步录制高质量干声文件供赛后逐句复盘。
+/// 统一低延迟音频引擎（v1.3 加固版）：
+/// 1. 自由练声仪模式：10ms 实时 MPM 音高识别 + 写入系统临时缓存供“当次即时回放”（不永久保存，清空/新录/退出即物理删除）；
+/// 2. KTV 跟唱模式：修复外放路由到听筒导致声音太小的问题、修复调度时钟过期偶发卡住进度条的问题；
+///    支持独立背景音乐开关 + 原唱引导开关 + 升降调 + 语速 + 暂停/继续。
 @MainActor
 @Observable
 public final class AudioEngineManager {
@@ -29,7 +29,12 @@ public final class AudioEngineManager {
     )
     public var livePitchHistory: [PitchFrame] = []
 
-    // KTV 调音台参数（背景音乐与原唱引导各自独立开关）
+    // 练声仪当次临时录音回放状态（绝不永久保存）
+    public var hasLiveRecording: Bool = false
+    public var isPlayingLiveRecording: Bool = false
+    public var livePlaybackTime: Double?
+
+    // KTV 调音台参数（满格清晰响度）
     public var routingMode: AudioRoutingMode = .headphoneMeasurement
     public var isAccompanimentEnabled: Bool = true {
         didSet { updateVolumes() }
@@ -37,16 +42,16 @@ public final class AudioEngineManager {
     public var isGuideVocalEnabled: Bool = false {
         didSet { updateVolumes() }
     }
-    public var guideVocalVolume: Float = 0.65 {
+    public var guideVocalVolume: Float = 0.95 {
         didSet { updateVolumes() }
     }
-    public var accompanimentVolume: Float = 0.85 {
+    public var accompanimentVolume: Float = 1.0 {
         didSet { updateVolumes() }
     }
-    public var pitchShiftSemitones: Float = 0.0 {   // -6 ... +6
+    public var pitchShiftSemitones: Float = 0.0 {
         didSet { updateTimePitchNodes() }
     }
-    public var playbackRate: Float = 1.0 {          // 0.75 ... 1.25
+    public var playbackRate: Float = 1.0 {
         didSet { updateTimePitchNodes() }
     }
     public var lastErrorMessage: String?
@@ -64,14 +69,22 @@ public final class AudioEngineManager {
     private var tempReviewFile: AVAudioFile?
     private let pauseFlag = AtomicPauseFlag()
 
+    // 练声仪临时回放播放器（仅存 tmp 目录，退出或新录自动物理删除）
+    private var liveTempRecordingURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("vps_live_tuner_session.m4a")
+    }
+    private var livePlaybackPlayer: AVAudioPlayer?
+    private var livePlaybackTimer: Timer?
+
     private let pitchTracker = RealtimePitchTracker(frameSize: 2048)
     private var ringBuffer: [Float] = []
     private let hopSize: Int = 512
     private var totalCapturedSamples: Int64 = 0
     private var recordedFrames: [PitchFrame] = []
-    private var playStartTimeOffset: Double = 0.0
     private var progressTimer: Timer?
-    private var sessionStartDate: Date?
+    private var playbackWallStart: Date?
+    private var pausedAccumulatedSec: Double = 0.0
+    private var pauseBeganDate: Date?
     private var onPitchFrameCallback: ((PitchFrame) -> Void)?
 
     public init() {
@@ -90,11 +103,14 @@ public final class AudioEngineManager {
         engine.connect(accompanimentTimePitch, to: playbackMixer, format: nil)
         engine.connect(vocalTimePitch, to: playbackMixer, format: nil)
         engine.connect(playbackMixer, to: engine.mainMixerNode, format: nil)
+        playbackMixer.outputVolume = 1.0
+        engine.mainMixerNode.outputVolume = 1.0
     }
 
     public func updateVolumes() {
         accompanimentPlayer.volume = isAccompanimentEnabled ? accompanimentVolume : 0.0
         vocalGuidePlayer.volume = isGuideVocalEnabled ? guideVocalVolume : 0.0
+        playbackMixer.outputVolume = 1.0
     }
 
     private func updateTimePitchNodes() {
@@ -105,28 +121,24 @@ public final class AudioEngineManager {
         vocalTimePitch.rate = playbackRate
     }
 
-    /// 配置 iOS AVAudioSession（自动区分耳机高保真测量模式与外放硬件回声消除模式）
-    private func configureAudioSession() throws {
+    /// 配置 iOS AVAudioSession：始终带 .defaultToSpeaker，彻底杜绝未插耳机时路由到小声听筒
+    private func configureAudioSession(forPlayback: Bool) throws {
         let session = AVAudioSession.sharedInstance()
-        let mode: AVAudioSession.Mode = (routingMode == .speakerAEC) ? .voiceChat : .measurement
-        var options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
-        if routingMode == .headphoneMeasurement {
-            options.remove(.defaultToSpeaker)
-        }
+        // 仅在开启外放 AEC 时用 .voiceChat，其余统一用 .default 以获得完整扬声器响度
+        let mode: AVAudioSession.Mode = (routingMode == .speakerAEC && forPlayback) ? .voiceChat : .default
+        let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
 
         try session.setCategory(.playAndRecord, mode: mode, options: options)
-        try session.setPreferredIOBufferDuration(0.0058) // ~256 samples @ 44.1kHz 低延迟
+        try session.setPreferredIOBufferDuration(0.0058)
         try session.setPreferredSampleRate(48_000)
         try session.setActive(true)
 
-        // 仅在状态变化时切换 VoiceProcessing 硬件回声消除，避免触发音频会话重置
-        let wantAEC = (routingMode == .speakerAEC)
+        let wantAEC = (routingMode == .speakerAEC && forPlayback)
         if engine.inputNode.isVoiceProcessingEnabled != wantAEC {
             try? engine.inputNode.setVoiceProcessingEnabled(wantAEC)
         }
     }
 
-    /// 请求麦克风权限
     public func requestMicrophonePermission() async -> Bool {
         await withCheckedContinuation { continuation in
             AVAudioApplication.requestRecordPermission { granted in
@@ -135,8 +147,9 @@ public final class AudioEngineManager {
         }
     }
 
-    // MARK: - 1. 自由练声仪模式（仅实时测音高，不播伴奏）
+    // MARK: - 1. 自由练声仪模式（支持当次临时录音即时回放，清空/重录/退出即删）
     public func startLiveTuner() async {
+        stopLiveRecordingPlayback()
         stop()
         guard await requestMicrophonePermission() else {
             lastErrorMessage = "请在系统设置中允许访问麦克风以识别音高。"
@@ -144,15 +157,16 @@ public final class AudioEngineManager {
         }
 
         do {
-            try configureAudioSession()
+            try configureAudioSession(forPlayback: false)
             pitchTracker.resetState()
             ringBuffer.removeAll(keepingCapacity: true)
             livePitchHistory.removeAll(keepingCapacity: true)
             recordedFrames.removeAll(keepingCapacity: true)
             totalCapturedSamples = 0
-            sessionStartDate = Date()
+            hasLiveRecording = false
+            livePlaybackTime = nil
 
-            installMicrophoneTap(tempRecordingURL: nil)
+            installMicrophoneTap(tempRecordingURL: liveTempRecordingURL)
             engine.prepare()
             try engine.start()
             isRunning = true
@@ -162,13 +176,72 @@ public final class AudioEngineManager {
         }
     }
 
-    // MARK: - 2. KTV 跟唱模式（双轨播放 + 独立背景音乐/原唱开关 + 暂停续唱 + 临时复盘缓存，离开报告即删）
+    /// 回放/停止练声仪本次临时录音（同步驱动曲线黄色播放头）
+    public func toggleLiveRecordingPlayback() {
+        if isPlayingLiveRecording {
+            stopLiveRecordingPlayback()
+            return
+        }
+        guard !isRunning, FileManager.default.fileExists(atPath: liveTempRecordingURL.path) else {
+            hasLiveRecording = false
+            return
+        }
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+
+            let player = try AVAudioPlayer(contentsOf: liveTempRecordingURL)
+            player.volume = 1.0
+            player.currentTime = 0
+            player.prepareToPlay()
+            guard player.play() else { return }
+
+            livePlaybackPlayer = player
+            isPlayingLiveRecording = true
+            livePlaybackTime = 0.0
+
+            livePlaybackTimer?.invalidate()
+            livePlaybackTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let p = self.livePlaybackPlayer else { return }
+                    if !p.isPlaying {
+                        self.stopLiveRecordingPlayback()
+                    } else {
+                        self.livePlaybackTime = p.currentTime
+                    }
+                }
+            }
+        } catch {
+            lastErrorMessage = "回放失败：\(error.localizedDescription)"
+            stopLiveRecordingPlayback()
+        }
+    }
+
+    public func stopLiveRecordingPlayback() {
+        livePlaybackTimer?.invalidate()
+        livePlaybackTimer = nil
+        livePlaybackPlayer?.stop()
+        livePlaybackPlayer = nil
+        isPlayingLiveRecording = false
+        livePlaybackTime = nil
+    }
+
+    public func deleteLiveTempRecording() {
+        stopLiveRecordingPlayback()
+        try? FileManager.default.removeItem(at: liveTempRecordingURL)
+        hasLiveRecording = false
+    }
+
+    // MARK: - 2. KTV 跟唱模式（修复起播卡住进度条不动 & 放大响度）
     public func startSingAlong(
         accompanimentURL: URL,
         vocalGuideURL: URL?,
         tempRecordingURL: URL?,
         onFrame: ((PitchFrame) -> Void)? = nil
     ) async {
+        stopLiveRecordingPlayback()
         stop()
         guard await requestMicrophonePermission() else {
             lastErrorMessage = "请在系统设置中允许访问麦克风以进行 K 歌打分。"
@@ -176,7 +249,7 @@ public final class AudioEngineManager {
         }
 
         do {
-            try configureAudioSession()
+            try configureAudioSession(forPlayback: true)
 
             let accFile = try AVAudioFile(forReading: accompanimentURL)
             self.accompanimentFile = accFile
@@ -194,18 +267,23 @@ public final class AudioEngineManager {
             recordedFrames.removeAll(keepingCapacity: true)
             totalCapturedSamples = 0
             currentTime = 0
-            playStartTimeOffset = 0
+            pausedAccumulatedSec = 0
+            pauseBeganDate = nil
             isPaused = false
             pauseFlag.set(false)
             onPitchFrameCallback = onFrame
 
-            // 重新连接匹配采样率的伴奏/原唱轨
+            // 彻底重连音频图，确保上次切换 AEC 或文件格式差异不会卡死渲染图
+            engine.stop()
             engine.disconnectNodeOutput(accompanimentPlayer)
             engine.disconnectNodeOutput(vocalGuidePlayer)
             engine.connect(accompanimentPlayer, to: accompanimentTimePitch, format: accFile.processingFormat)
             if let vFile = vocalGuideFile {
                 engine.connect(vocalGuidePlayer, to: vocalTimePitch, format: vFile.processingFormat)
             }
+            engine.connect(accompanimentTimePitch, to: playbackMixer, format: nil)
+            engine.connect(vocalTimePitch, to: playbackMixer, format: nil)
+            engine.connect(playbackMixer, to: engine.mainMixerNode, format: nil)
 
             installMicrophoneTap(tempRecordingURL: tempRecordingURL)
             updateVolumes()
@@ -214,40 +292,45 @@ public final class AudioEngineManager {
             engine.prepare()
             try engine.start()
 
+            accompanimentPlayer.stop()
+            vocalGuidePlayer.stop()
             accompanimentPlayer.scheduleFile(accFile, at: nil, completionHandler: nil)
             if let vFile = vocalGuideFile {
                 vocalGuidePlayer.scheduleFile(vFile, at: nil, completionHandler: nil)
             }
 
-            // 同一个渲染时刻同步起播双轨，保证原唱与伴奏 0 采样偏移
-            let startSampleTime = AVAudioTime(hostTime: mach_absolute_time() + 2_000_000)
-            accompanimentPlayer.play(at: startSampleTime)
+            // 直接安全起播，不再使用易在 Apple Silicon 过期的裸 mach_absolute_time 偏移
+            accompanimentPlayer.play()
             if vocalGuideFile != nil {
-                vocalGuidePlayer.play(at: startSampleTime)
+                vocalGuidePlayer.play()
             }
 
-            sessionStartDate = Date()
+            playbackWallStart = Date()
             isRunning = true
             isPlayingSong = true
             lastErrorMessage = nil
             startProgressTimer()
         } catch {
             lastErrorMessage = "启动 K 歌跟唱失败：\(error.localizedDescription)"
+            stop()
         }
     }
 
-    /// 暂停跟唱（同步暂停伴奏、原唱与实时收音，保留当前进度与已唱音高）
     public func pauseSingAlong() {
         guard isPlayingSong && !isPaused else { return }
         isPaused = true
         pauseFlag.set(true)
+        pauseBeganDate = Date()
         accompanimentPlayer.pause()
         vocalGuidePlayer.pause()
     }
 
-    /// 继续跟唱（无缝从暂停时刻恢复伴奏、原唱与实时收音）
     public func resumeSingAlong() {
         guard isPlayingSong && isPaused else { return }
+        if let began = pauseBeganDate {
+            pausedAccumulatedSec += Date().timeIntervalSince(began)
+            pauseBeganDate = nil
+        }
         isPaused = false
         pauseFlag.set(false)
         accompanimentPlayer.play()
@@ -256,9 +339,9 @@ public final class AudioEngineManager {
         }
     }
 
-    /// 停止采集与播放，并返回本次跟唱录制的全部用户音高帧
     @discardableResult
     public func stop() -> [PitchFrame] {
+        let wasLiveTuner = isRunning && !isPlayingSong
         progressTimer?.invalidate()
         progressTimer = nil
 
@@ -274,13 +357,20 @@ public final class AudioEngineManager {
         isPlayingSong = false
         isPaused = false
         pauseFlag.set(false)
+        playbackWallStart = nil
+        pauseBeganDate = nil
         onPitchFrameCallback = nil
 
-        let captured = recordedFrames
-        return captured
+        if wasLiveTuner {
+            hasLiveRecording = FileManager.default.fileExists(atPath: liveTempRecordingURL.path)
+                && !livePitchHistory.isEmpty
+        }
+
+        return recordedFrames
     }
 
     public func clearPitchHistory() {
+        deleteLiveTempRecording()
         livePitchHistory.removeAll(keepingCapacity: false)
         recordedFrames.removeAll(keepingCapacity: false)
     }
@@ -290,7 +380,6 @@ public final class AudioEngineManager {
         let inputFormat = inputNode.outputFormat(forBus: 0)
         let sampleRate = inputFormat.sampleRate > 0 ? inputFormat.sampleRate : 48_000
 
-        // 仅在 KTV 复盘对比时写入系统临时目录（退出报告页立即销毁，绝不持久化保存）
         tempReviewFile = nil
         if let tmpURL = tempRecordingURL {
             try? FileManager.default.removeItem(at: tmpURL)
@@ -309,7 +398,6 @@ public final class AudioEngineManager {
             + AVAudioSession.sharedInstance().outputLatency
 
         inputNode.removeTap(onBus: 0)
-        // format 传 nil 让 AVAudioEngine 自动匹配真实硬件/蓝牙输入格式
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             if pauseState.get() { return }
             if let file = writerFile {
@@ -338,7 +426,6 @@ public final class AudioEngineManager {
             ringBuffer.removeFirst(hopSize)
             totalCapturedSamples += Int64(hopSize)
 
-            // 使用伴奏时钟或采样时钟并扣除硬件 IO 延迟
             let rawTime: Double
             if isPlayingSong {
                 rawTime = max(0.0, currentTime - ioLatency)
@@ -354,7 +441,6 @@ public final class AudioEngineManager {
 
             currentPitchFrame = frame
             recordedFrames.append(frame)
-            // 完整保留本次练声/跟唱的全部历史音高帧，支持自由左右拖动回看（不截断）
             livePitchHistory.append(frame)
             onPitchFrameCallback?(frame)
         }
@@ -366,16 +452,22 @@ public final class AudioEngineManager {
             Task { @MainActor [weak self] in
                 guard let self, self.isPlayingSong, !self.isPaused else { return }
                 if let nodeTime = self.accompanimentPlayer.lastRenderTime,
-                   let playerTime = self.accompanimentPlayer.playerTime(forNodeTime: nodeTime) {
-                    let t = self.playStartTimeOffset + Double(playerTime.sampleTime) / playerTime.sampleRate
+                   nodeTime.isSampleTimeValid,
+                   let playerTime = self.accompanimentPlayer.playerTime(forNodeTime: nodeTime),
+                   playerTime.sampleRate > 0,
+                   playerTime.sampleTime >= 0 {
+                    let t = Double(playerTime.sampleTime) / playerTime.sampleRate
                     self.currentTime = max(0, min(self.songDuration, t))
+                } else if let start = self.playbackWallStart {
+                    // 音频节点预热兜底时钟，保证进度条绝不会卡死在 0:00
+                    let elapsed = (Date().timeIntervalSince(start) - self.pausedAccumulatedSec) * Double(self.playbackRate)
+                    self.currentTime = max(0, min(self.songDuration, elapsed))
                 }
             }
         }
     }
 }
 
-/// 线程安全暂停标志（供音频后台回调线程与主线程无锁竞争共享）
 private final class AtomicPauseFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var paused: Bool = false

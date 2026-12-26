@@ -86,6 +86,13 @@ struct SingStudioView: View {
                     // 5. 独立调音台（背景音乐开关 + 原唱引导开关 + 伴奏音量 + 升降调）
                     mixerConsole
 
+                    if let err = audio.lastErrorMessage {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(KTVTheme.neonRed)
+                            .lineLimit(2)
+                    }
+
                     Spacer(minLength: 2)
 
                     // 6. 底部主操作按钮（开始 / 暂停继续 + 完成打分）
@@ -100,8 +107,8 @@ struct SingStudioView: View {
                 audio.playbackRate = 1.0
                 audio.isAccompanimentEnabled = true
                 audio.isGuideVocalEnabled = false
-                audio.accompanimentVolume = 0.85
-                audio.guideVocalVolume = 0.65
+                audio.accompanimentVolume = 1.0
+                audio.guideVocalVolume = 0.95
                 audio.updateVolumes()
             }
             .onDisappear {
@@ -196,30 +203,52 @@ struct SingStudioView: View {
     private var lyricsPanel: some View {
         GlassCard {
             VStack(spacing: 5) {
+                let phrases = analysis?.phrases ?? []
+                let inVocalPhrase = phrases.contains { audio.currentTime >= $0.startTime - 0.5 && audio.currentTime <= $0.endTime + 0.4 }
+                let nextPhrase = phrases.first { $0.startTime > audio.currentTime + 0.5 }
+
                 if let lrc = lyrics, !lrc.lines.isEmpty {
                     let activeIdx = lrc.activeLineIndex(at: audio.currentTime)
-                    let curLine = activeIdx.map { lrc.lines[$0].text } ?? "准备进唱..."
+                    let curLine = activeIdx.map { lrc.lines[$0].text } ?? ""
                     let nextLine = activeIdx.flatMap { idx in
                         (idx + 1 < lrc.lines.count) ? lrc.lines[idx + 1].text : ""
                     } ?? (lrc.lines.first?.text ?? "")
 
-                    Text(curLine.isEmpty ? "♪ 间奏 ♪" : curLine)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(KTVTheme.accentGradient)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .animation(.easeInOut(duration: 0.2), value: curLine)
+                    if !inVocalPhrase && audio.isRunning {
+                        let waitSec = nextPhrase.map { max(1, Int(ceil($0.startTime - audio.currentTime))) }
+                        Text(waitSec.map { "♪ 背景音乐间奏 · 无需跟唱 (\($0)s 后进唱) ♪" } ?? "♪ 间奏 / 尾奏 · 无需跟唱 ♪")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(KTVTheme.neonCyan)
+                            .multilineTextAlignment(.center)
+                    } else {
+                        Text(curLine.isEmpty ? "♪ 准备进唱 ♪" : curLine)
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(KTVTheme.accentGradient)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .animation(.easeInOut(duration: 0.2), value: curLine)
+                    }
 
-                    Text(nextLine)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.5))
+                    Text(nextLine.isEmpty ? "" : "下一句：\(nextLine)")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.55))
                         .lineLimit(1)
-                } else if let phrases = analysis?.phrases, !phrases.isEmpty {
+                } else if !phrases.isEmpty {
                     let activePhrase = phrases.first { audio.currentTime >= $0.startTime && audio.currentTime <= $0.endTime }
-                    Text(activePhrase.map { "第 \($0.index + 1) / \(phrases.count) 乐句" } ?? "♪ 跟随下方蓝色音高条演唱 ♪")
-                        .font(.headline)
-                        .foregroundStyle(KTVTheme.neonCyan)
-                    Text("未检测到 MP3 内嵌歌词 · 可点右上角「导入LRC」加载同步歌词")
+                    if let ap = activePhrase {
+                        Text("第 \(ap.index + 1) / \(phrases.count) 乐句 · 跟随蓝条演唱")
+                            .font(.headline)
+                            .foregroundStyle(KTVTheme.neonCyan)
+                    } else if let np = nextPhrase, audio.isRunning {
+                        Text("♪ 背景音乐间奏 · 无需跟唱 (\(max(1, Int(ceil(np.startTime - audio.currentTime))))s 后进唱) ♪")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(KTVTheme.neonCyan)
+                    } else {
+                        Text("♪ 跟随下方蓝色音高条演唱 ♪")
+                            .font(.headline)
+                            .foregroundStyle(KTVTheme.neonCyan)
+                    }
+                    Text("未检测到文件内嵌歌词 · 可点右上角「导入LRC」加载同步歌词")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else {

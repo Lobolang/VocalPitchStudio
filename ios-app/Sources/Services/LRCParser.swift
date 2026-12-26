@@ -1,9 +1,10 @@
 import AVFoundation
+import CoreFoundation
 import Foundation
 
-/// 标准 .lrc 歌词解析器 + MP3/M4A 内嵌歌词自动提取器：
-/// - 支持单行多时间标签、[mm:ss.xx]/[mm:ss.xxx]、[offset:ms] 及元数据
-/// - 支持自动解析 MP3 (ID3 USLT/SYLT) 与 M4A (©lyr) 内嵌歌词；无时间戳纯文本歌词自动按检测到的乐句对齐分布
+/// 标准 .lrc 歌词解析器 + 全格式内嵌歌词自动提取器：
+/// - 支持 .lrc UTF-8 / UTF-16 / GB18030(GBK) 编码、单行多时间标签、[offset:ms]
+/// - 支持自动从 MP3 (ID3v2 USLT / SYLT / TXXX)、FLAC (Vorbis Comment LYRICS / UNSYNCEDLYRICS) 与 M4A (©lyr) 中解析内嵌歌词
 public enum LRCParser {
     private static let timeTagPattern = #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#
     private static let metaTagPattern = #"^\[([a-zA-Z]+):(.*)\]$"#
@@ -90,44 +91,75 @@ public enum LRCParser {
 
     public static func load(from url: URL) throws -> LRCLyrics {
         let data = try Data(contentsOf: url)
-        let text = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .utf16)
-            ?? String(decoding: data, as: UTF8.self)
+        let text = decodeSmartText(data)
         return parse(text)
     }
 
-    /// 自动从导入的 MP3 / M4A / FLAC 音频元数据中解析内嵌歌词（支持带时间戳 LRC 或纯文本歌词）
+    /// 智能解码中文文本（UTF-8 -> UTF-16 -> GB18030/GBK -> ISO-Latin-1）
+    private static func decodeSmartText(_ data: Data) -> String {
+        if let s = String(data: data, encoding: .utf8) { return s }
+        if let s = String(data: data, encoding: .utf16) { return s }
+        let gbEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        ))
+        if let s = String(data: data, encoding: gbEncoding) { return s }
+        return String(data: data, encoding: .isoLatin1) ?? String(decoding: data, as: UTF8.self)
+    }
+
+    /// 自动从导入的 MP3 / FLAC / M4A 音频元数据中解析内嵌歌词（同步 LRC、SYLT 或纯文本）
     public static func extractEmbeddedLyrics(
         from audioURL: URL,
-        phrases: [VocalPhrase],
-        duration: Double
+        phrases: [VocalPhrase] = [],
+        duration: Double = 0
     ) async -> LRCLyrics? {
-        let asset = AVURLAsset(url: audioURL)
         var rawText: String?
+        var syltLines: [LRCLine]?
 
-        // 1. 尝试直接读取 AVAsset.lyrics（iOS 官方快捷属性，覆盖多数 MP3 USLT 与 M4A ©lyr）
-        if let direct = try? await asset.load(.lyrics),
-           !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            rawText = direct
+        // 1. 优先用全格式二进制标签解析器（覆盖 MP3 ID3v2 USLT/SYLT/TXXX 与 FLAC Vorbis Comment，兼容 GBK/UTF-8/UTF-16）
+        if let fileData = try? Data(contentsOf: audioURL, options: .mappedIfSafe) {
+            if let flacText = extractFlacVorbisLyrics(data: fileData) {
+                rawText = flacText
+            } else if let (id3Text, id3Sylt) = extractId3v2Lyrics(data: fileData) {
+                rawText = id3Text
+                syltLines = id3Sylt
+            }
         }
 
-        // 2. 回退遍历所有 metadata 项（涵盖 ID3 USLT / SYLT / iTunes ©lyr / Vorbis LYRICS）
-        if rawText == nil, let items = try? await asset.load(.metadata) {
-            for item in items {
-                let idStr = (item.identifier?.rawValue ?? "").lowercased()
-                let keyStr = (item.key as? String ?? "").lowercased()
-                if idStr.contains("lyric") || idStr.contains("uslt") || idStr.contains("sylt")
-                    || keyStr.contains("lyric") || keyStr.contains("uslt") || keyStr.contains("lyr") {
-                    if let val = try? await item.load(.stringValue),
-                       !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        rawText = val
-                        break
+        // 2. 补充尝试 iOS AVAsset 元数据（主要覆盖 M4A ©lyr 及标准 MP3）
+        if rawText == nil && syltLines == nil {
+            let asset = AVURLAsset(url: audioURL)
+            if let direct = try? await asset.load(.lyrics),
+               !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rawText = direct
+            }
+            if rawText == nil, let items = try? await asset.load(.metadata) {
+                for item in items {
+                    let idStr = (item.identifier?.rawValue ?? "").lowercased()
+                    let keyStr = (item.key as? String ?? "").lowercased()
+                    if idStr.contains("lyric") || idStr.contains("uslt") || idStr.contains("sylt")
+                        || keyStr.contains("lyric") || keyStr.contains("uslt") || keyStr.contains("lyr") {
+                        if let val = try? await item.load(.stringValue),
+                           !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            rawText = val
+                            break
+                        }
                     }
                 }
             }
         }
 
-        guard let text = rawText else { return nil }
+        // 优先使用 SYLT 毫秒级同步歌词
+        if let synced = syltLines, !synced.isEmpty {
+            var sorted = synced.sorted { $0.time < $1.time }
+            for i in 0..<max(0, sorted.count - 1) {
+                sorted[i].endTime = sorted[i + 1].time
+            }
+            return LRCLyrics(lines: sorted)
+        }
+
+        guard let text = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            return nil
+        }
 
         // 若内嵌歌词自带 [mm:ss] 时间标签，直接走标准 LRC 解析
         let parsed = parse(text)
@@ -146,9 +178,7 @@ public enum LRCParser {
         if !phrases.isEmpty {
             for (idx, line) in plainLines.enumerated() {
                 let pIdx = min(phrases.count - 1, Int(Double(idx) * Double(phrases.count) / Double(plainLines.count)))
-                let startT = phrases[pIdx].startTime
-                let endT = phrases[pIdx].endTime
-                synced.append(LRCLine(time: startT, endTime: endT, text: line))
+                synced.append(LRCLine(time: phrases[pIdx].startTime, endTime: phrases[pIdx].endTime, text: line))
             }
         } else {
             let safeDur = max(duration, Double(plainLines.count) * 3.0)
@@ -158,11 +188,195 @@ public enum LRCParser {
                 synced.append(LRCLine(time: t, endTime: t + step, text: line))
             }
         }
-
         return LRCLyrics(lines: synced)
     }
 
-    /// 将 LRCLyrics 序列化为标准 .lrc 文本，用于持久化保存自动解析出的 MP3 内嵌歌词
+    // MARK: - FLAC Vorbis Comment (Block Type 4) 解析器
+    private static func extractFlacVorbisLyrics(data: Data) -> String? {
+        let bytes = [UInt8](data.prefix(min(data.count, 4 * 1024 * 1024)))
+        guard bytes.count >= 8,
+              bytes[0] == 0x66, bytes[1] == 0x4C, bytes[2] == 0x61, bytes[3] == 0x43 else { // "fLaC"
+            return nil
+        }
+        var pos = 4
+        while pos + 4 <= bytes.count {
+            let header = bytes[pos]
+            let isLast = (header & 0x80) != 0
+            let blockType = header & 0x7F
+            let blockLen = (Int(bytes[pos + 1]) << 16) | (Int(bytes[pos + 2]) << 8) | Int(bytes[pos + 3])
+            pos += 4
+            guard pos + blockLen <= bytes.count else { break }
+
+            if blockType == 4 { // VORBIS_COMMENT
+                var c = pos
+                guard c + 4 <= pos + blockLen else { break }
+                let vendorLen = readUInt32LE(bytes, at: c)
+                c += 4 + vendorLen
+                guard c + 4 <= pos + blockLen else { break }
+                let commentCount = readUInt32LE(bytes, at: c)
+                c += 4
+
+                var fallbackLyrics: String?
+                for _ in 0..<min(commentCount, 512) {
+                    guard c + 4 <= pos + blockLen else { break }
+                    let entryLen = readUInt32LE(bytes, at: c)
+                    c += 4
+                    guard entryLen > 0, c + entryLen <= pos + blockLen else { break }
+                    let slice = Data(bytes[c..<(c + entryLen)])
+                    c += entryLen
+                    let entry = decodeSmartText(slice)
+                    if let eq = entry.firstIndex(of: "=") {
+                        let key = entry[..<eq].uppercased()
+                        let val = String(entry[entry.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !val.isEmpty {
+                            if key == "LYRICS" || key == "SYNCEDLYRICS" || key == "UNSYNCEDLYRICS" || key == "LRC" {
+                                if val.contains("[") && val.contains(":") { return val }
+                                fallbackLyrics = fallbackLyrics ?? val
+                            }
+                        }
+                    }
+                }
+                if let fb = fallbackLyrics { return fb }
+            }
+            pos += blockLen
+            if isLast { break }
+        }
+        return nil
+    }
+
+    // MARK: - MP3 ID3v2 (v2.3 / v2.4) USLT / SYLT / TXXX 解析器
+    private static func extractId3v2Lyrics(data: Data) -> (String?, [LRCLine]?)? {
+        guard data.count >= 10 else { return nil }
+        let header = [UInt8](data.prefix(10))
+        guard header[0] == 0x49, header[1] == 0x44, header[2] == 0x33 else { return nil } // "ID3"
+
+        let majorVer = Int(header[3])
+        let flags = header[5]
+        let tagSize = ((Int(header[6]) & 0x7F) << 21)
+            | ((Int(header[7]) & 0x7F) << 14)
+            | ((Int(header[8]) & 0x7F) << 7)
+            | (Int(header[9]) & 0x7F)
+        guard tagSize > 0, tagSize <= 16 * 1024 * 1024, 10 + tagSize <= data.count else { return nil }
+
+        let bytes = [UInt8](data[10..<(10 + tagSize)])
+        var pos = 0
+
+        // 跳过可选 Extended Header
+        if (flags & 0x40) != 0, pos + 4 <= bytes.count {
+            let extSize = majorVer >= 4 ? readSyncSafe32(bytes, at: pos) : readUInt32BE(bytes, at: pos)
+            pos += (majorVer >= 4) ? extSize : (extSize + 4)
+        }
+
+        var foundText: String?
+        var foundSylt: [LRCLine]?
+
+        while pos + 10 <= bytes.count {
+            let idBytes = bytes[pos..<(pos + 4)]
+            if idBytes.allSatisfy({ $0 == 0 }) { break }
+            let id = String(bytes: idBytes, encoding: .isoLatin1) ?? ""
+            let frameSize = majorVer >= 4 ? readSyncSafe32(bytes, at: pos + 4) : readUInt32BE(bytes, at: pos + 4)
+            pos += 10
+            guard frameSize > 0, pos + frameSize <= bytes.count else { break }
+
+            if id == "USLT" && frameSize > 5 {
+                let enc = bytes[pos]
+                let contentStart = pos + 4 // enc(1) + lang(3)
+                let contentEnd = pos + frameSize
+                let textStart = skipNullTerminatedString(bytes, from: contentStart, end: contentEnd, encodingByte: enc)
+                if textStart < contentEnd {
+                    let text = decodeId3String(bytes, start: textStart, end: contentEnd, encodingByte: enc)
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if text.contains("[") && text.contains(":") { return (text, nil) }
+                        foundText = foundText ?? text
+                    }
+                }
+            } else if id == "TXXX" && frameSize > 3 {
+                let enc = bytes[pos]
+                let descStart = pos + 1
+                let contentEnd = pos + frameSize
+                let valStart = skipNullTerminatedString(bytes, from: descStart, end: contentEnd, encodingByte: enc)
+                let descEnd = max(descStart, valStart - ((enc == 1 || enc == 2) ? 2 : 1))
+                let desc = decodeId3String(bytes, start: descStart, end: descEnd, encodingByte: enc).uppercased()
+                if (desc.contains("LYRIC") || desc.contains("LRC")) && valStart < contentEnd {
+                    let val = decodeId3String(bytes, start: valStart, end: contentEnd, encodingByte: enc)
+                    if !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if val.contains("[") && val.contains(":") { return (val, nil) }
+                        foundText = foundText ?? val
+                    }
+                }
+            } else if id == "SYLT" && frameSize > 8 {
+                let enc = bytes[pos]
+                let timeFormat = bytes[pos + 4] // 2 = milliseconds
+                let contentEnd = pos + frameSize
+                var cur = skipNullTerminatedString(bytes, from: pos + 6, end: contentEnd, encodingByte: enc)
+                if timeFormat == 2 {
+                    var lines: [LRCLine] = []
+                    while cur < contentEnd {
+                        let nextStart = skipNullTerminatedString(bytes, from: cur, end: contentEnd, encodingByte: enc)
+                        let strEnd = max(cur, nextStart - ((enc == 1 || enc == 2) ? 2 : 1))
+                        guard nextStart + 4 <= contentEnd else { break }
+                        let lineText = decodeId3String(bytes, start: cur, end: strEnd, encodingByte: enc)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let ms = readUInt32BE(bytes, at: nextStart)
+                        if !lineText.isEmpty {
+                            lines.append(LRCLine(time: Double(ms) / 1000.0, text: lineText))
+                        }
+                        cur = nextStart + 4
+                    }
+                    if !lines.isEmpty { foundSylt = lines }
+                }
+            }
+            pos += frameSize
+        }
+
+        if foundText == nil && foundSylt == nil { return nil }
+        return (foundText, foundSylt)
+    }
+
+    private static func skipNullTerminatedString(_ bytes: [UInt8], from start: Int, end: Int, encodingByte: UInt8) -> Int {
+        var idx = start
+        if encodingByte == 1 || encodingByte == 2 {
+            while idx + 1 < end && !(bytes[idx] == 0 && bytes[idx + 1] == 0) {
+                idx += 2
+            }
+            return min(end, idx + 2)
+        } else {
+            while idx < end && bytes[idx] != 0 {
+                idx += 1
+            }
+            return min(end, idx + 1)
+        }
+    }
+
+    private static func decodeId3String(_ bytes: [UInt8], start: Int, end: Int, encodingByte: UInt8) -> String {
+        guard start < end else { return "" }
+        let data = Data(bytes[start..<end])
+        switch encodingByte {
+        case 1:
+            return String(data: data, encoding: .utf16) ?? decodeSmartText(data)
+        case 2:
+            return String(data: data, encoding: .utf16BigEndian) ?? decodeSmartText(data)
+        case 3:
+            return String(data: data, encoding: .utf8) ?? decodeSmartText(data)
+        default:
+            // 国内 MP3 工具常将 UTF-8 或 GBK/GB18030 标记为 enc=0 (ISO-8859-1)
+            return decodeSmartText(data)
+        }
+    }
+
+    private static func readUInt32LE(_ b: [UInt8], at i: Int) -> Int {
+        Int(b[i]) | (Int(b[i + 1]) << 8) | (Int(b[i + 2]) << 16) | (Int(b[i + 3]) << 24)
+    }
+
+    private static func readUInt32BE(_ b: [UInt8], at i: Int) -> Int {
+        (Int(b[i]) << 24) | (Int(b[i + 1]) << 16) | (Int(b[i + 2]) << 8) | Int(b[i + 3])
+    }
+
+    private static func readSyncSafe32(_ b: [UInt8], at i: Int) -> Int {
+        ((Int(b[i]) & 0x7F) << 21) | ((Int(b[i + 1]) & 0x7F) << 14) | ((Int(b[i + 2]) & 0x7F) << 7) | (Int(b[i + 3]) & 0x7F)
+    }
+
+    /// 将 LRCLyrics 序列化为标准 .lrc 文本
     public static func serialize(_ lyrics: LRCLyrics) -> String {
         var out: [String] = []
         if let ti = lyrics.title, !ti.isEmpty { out.append("[ti:\(ti)]") }

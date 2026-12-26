@@ -107,7 +107,15 @@ struct SongLibraryView: View {
             }
             .fileImporter(
                 isPresented: $showAudioImporter,
-                allowedContentTypes: [.audio, .mp3, .wav, .mpeg4Audio, .aiff],
+                allowedContentTypes: [
+                    .audio,
+                    .mp3,
+                    .wav,
+                    .mpeg4Audio,
+                    .aiff,
+                    UTType(filenameExtension: "flac") ?? .audio,
+                    UTType("org.xiph.flac") ?? .audio
+                ],
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let url = urls.first {
@@ -174,11 +182,11 @@ struct SongLibraryView: View {
 
                 HStack(spacing: 8) {
                     badge(
-                        text: song.separationMode == "coreml_mdx" ? "CoreML AI 分离" : "DSP 预览分离",
-                        color: song.separationMode == "coreml_mdx" ? KTVTheme.neonGreen : KTVTheme.neonAmber
+                        text: song.separationMode == "coreml_mdx" ? "CoreML AI 分离" : "强力纯伴奏 v2",
+                        color: KTVTheme.neonGreen
                     )
                     badge(
-                        text: song.hasLyrics ? "已绑 LRC 歌词" : "未导入 LRC",
+                        text: song.hasLyrics ? "✓ 同步歌词就绪" : "无内嵌歌词",
                         color: song.hasLyrics ? KTVTheme.neonCyan : .gray
                     )
                     Spacer()
