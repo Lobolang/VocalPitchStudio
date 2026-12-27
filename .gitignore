@@ -28,3 +28,4 @@ android-app/*.log
 # Local Seed-VC runtime files
 tools/seedvc_server/.venv/
 tools/seedvc_server/seed-vc-repo/
+tools/seedvc_server/server.log

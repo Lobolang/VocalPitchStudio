@@ -3,6 +3,7 @@ package com.vocalpitchstudio.app.audio
 import android.content.Context
 import com.vocalpitchstudio.app.model.PitchFrame
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.DataOutputStream
 import java.io.File
@@ -69,7 +70,14 @@ object VoiceDemoLabService {
                 val obj = runCatching { com.google.gson.JsonParser.parseString(body).asJsonObject }.getOrNull()
                 val gpu = obj?.get("gpu")?.takeIf { !it.isJsonNull }?.asString ?: "GPU"
                 val ready = obj?.get("seed_vc_ready")?.takeIf { !it.isJsonNull }?.asBoolean ?: true
-                if (ready) "✓ 已连通电脑服务（$gpu）" else "⚠ 已连上服务，但 Seed-VC 权重未初始化"
+                if (!ready) return@withContext "⚠ 已连上服务，但 Seed-VC 权重未初始化"
+                val loadedEl = obj?.get("models_loaded")?.takeIf { !it.isJsonNull }
+                if (loadedEl != null) {
+                    val stateStr = if (loadedEl.asBoolean) "显存已就绪" else "正在预加载模型…"
+                    "✓ 已连通电脑服务（$gpu · $stateStr）"
+                } else {
+                    "✓ 已连通电脑服务（$gpu）"
+                }
             } else {
                 "服务响应异常 (HTTP $code)"
             }
@@ -95,52 +103,120 @@ object VoiceDemoLabService {
         }
         base = base.trimEnd('/')
 
-        onStatus("上传音色样本与原唱干声至 Seed-VC…")
-        val boundary = "Boundary-${UUID.randomUUID()}"
-        val conn = (URL("$base/convert").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 300_000
-            doOutput = true
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        }
-
-        DataOutputStream(conn.outputStream).use { out ->
-            fun writeFilePart(fieldName: String, file: File, mime: String) {
-                out.writeBytes("--$boundary\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"$fieldName\"; filename=\"${file.name}\"\r\n")
-                out.writeBytes("Content-Type: $mime\r\n\r\n")
-                FileInputStream(file).use { it.copyTo(out) }
-                out.writeBytes("\r\n")
+        onStatus("上传音色样本与原唱干声至电脑 Seed-VC…")
+        fun uploadMultipart(urlStr: String, readTimeoutMs: Int): Pair<Int, HttpURLConnection> {
+            val boundary = "Boundary-${UUID.randomUUID()}"
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15_000
+                readTimeout = readTimeoutMs
+                doOutput = true
+                setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             }
-            fun writeTextPart(name: String, value: String) {
-                out.writeBytes("--$boundary\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
-                out.writeBytes("$value\r\n")
+            DataOutputStream(conn.outputStream).use { out ->
+                fun writeFilePart(fieldName: String, file: File, mime: String) {
+                    out.writeBytes("--$boundary\r\n")
+                    out.writeBytes("Content-Disposition: form-data; name=\"$fieldName\"; filename=\"${file.name}\"\r\n")
+                    out.writeBytes("Content-Type: $mime\r\n\r\n")
+                    FileInputStream(file).use { it.copyTo(out) }
+                    out.writeBytes("\r\n")
+                }
+                fun writeTextPart(name: String, value: String) {
+                    out.writeBytes("--$boundary\r\n")
+                    out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
+                    out.writeBytes("$value\r\n")
+                }
+                writeFilePart("ref_audio", userVoiceFile, "audio/wav")
+                writeFilePart("source_audio", originalVocalsFile, "audio/wav")
+                writeTextPart("f0_condition", "true")
+                writeTextPart("auto_f0_adjust", "false")
+                writeTextPart("diffusion_steps", "20")
+                out.writeBytes("--$boundary--\r\n")
+                out.flush()
             }
-
-            writeFilePart("ref_audio", userVoiceFile, "audio/wav")
-            writeFilePart("source_audio", originalVocalsFile, "audio/wav")
-            writeTextPart("f0_condition", "true")
-            writeTextPart("auto_f0_adjust", "false")
-            writeTextPart("diffusion_steps", "25")
-            out.writeBytes("--$boundary--\r\n")
-            out.flush()
-        }
-
-        onStatus("RTX GPU 正在用你的音色重唱原曲（约 15–45 秒）…")
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            val err = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(220) }.getOrNull() ?: "HTTP $code"
-            conn.disconnect()
-            throw RuntimeException("Seed-VC 转换失败：$err")
+            return Pair(conn.responseCode, conn)
         }
 
         val vocalOut = File(cacheDir, "vps_lab_svc_vocal_${UUID.randomUUID()}.wav")
-        conn.inputStream.use { input ->
-            FileOutputStream(vocalOut).use { output -> input.copyTo(output) }
+        val (submitCode, submitConn) = uploadMultipart("$base/convert_async", 120_000)
+        if (submitCode in 200..299) {
+            val submitBody = runCatching { submitConn.inputStream.bufferedReader().readText() }.getOrDefault("")
+            submitConn.disconnect()
+            val jobId = runCatching {
+                com.google.gson.JsonParser.parseString(submitBody).asJsonObject.get("job_id")?.asString
+            }.getOrNull() ?: throw RuntimeException("服务端未返回有效 job_id")
+
+            onStatus("已提交 RTX GPU，正在实时跟踪进度…")
+            var pollErrors = 0
+            val deadlineMs = System.currentTimeMillis() + 600_000L
+            while (true) {
+                if (System.currentTimeMillis() > deadlineMs) {
+                    throw RuntimeException("GPU 转换超过 10 分钟仍未结束，请查看电脑终端日志")
+                }
+                delay(1_200L)
+                val pollRes = runCatching {
+                    val pConn = (URL("$base/jobs/$jobId").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8_000
+                        readTimeout = 10_000
+                    }
+                    val pCode = pConn.responseCode
+                    val pText = if (pCode in 200..299) pConn.inputStream.bufferedReader().readText() else ""
+                    pConn.disconnect()
+                    Pair(pCode, pText)
+                }.getOrNull()
+
+                if (pollRes == null || pollRes.first !in 200..299) {
+                    pollErrors += 1
+                    if (pollErrors >= 6) throw RuntimeException("查询电脑进度失败，请确认 Seed-VC 服务仍在运行")
+                    continue
+                }
+                pollErrors = 0
+                val obj = runCatching { com.google.gson.JsonParser.parseString(pollRes.second).asJsonObject }.getOrNull()
+                val st = obj?.get("status")?.takeIf { !it.isJsonNull }?.asString ?: "running"
+                val msg = obj?.get("message")?.takeIf { !it.isJsonNull }?.asString ?: "RTX GPU 正在处理中…"
+                onStatus(msg)
+                if (st == "done") break
+                if (st == "error") {
+                    val errDetail = obj?.get("error")?.takeIf { !it.isJsonNull }?.asString ?: msg
+                    throw RuntimeException("Seed-VC 转换失败：$errDetail")
+                }
+            }
+
+            onStatus("GPU 已算完，正在拉取成品人声 WAV…")
+            val rConn = (URL("$base/jobs/$jobId/result").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 120_000
+            }
+            val rCode = rConn.responseCode
+            if (rCode !in 200..299) {
+                rConn.disconnect()
+                throw RuntimeException("下载成品 WAV 失败 (HTTP $rCode)")
+            }
+            rConn.inputStream.use { input ->
+                FileOutputStream(vocalOut).use { output -> input.copyTo(output) }
+            }
+            rConn.disconnect()
+        } else if (submitCode == 404) {
+            submitConn.disconnect()
+            onStatus("RTX GPU 正在用你的音色重唱原曲（约 25–60 秒）…")
+            val (code, conn) = uploadMultipart("$base/convert", 600_000)
+            if (code !in 200..299) {
+                val err = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(220) }.getOrNull() ?: "HTTP $code"
+                conn.disconnect()
+                throw RuntimeException("Seed-VC 转换失败：$err")
+            }
+            conn.inputStream.use { input ->
+                FileOutputStream(vocalOut).use { output -> input.copyTo(output) }
+            }
+            conn.disconnect()
+        } else {
+            val err = runCatching { submitConn.errorStream?.bufferedReader()?.readText()?.take(220) }.getOrNull() ?: "HTTP $submitCode"
+            submitConn.disconnect()
+            throw RuntimeException("Seed-VC 提交失败：$err")
         }
-        conn.disconnect()
+
         if (vocalOut.length() <= 1024) {
             throw RuntimeException("服务端未返回有效 WAV 音频")
         }

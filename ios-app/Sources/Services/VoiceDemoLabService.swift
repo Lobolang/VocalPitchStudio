@@ -9,6 +9,15 @@ import Foundation
 public enum VoiceDemoLabService {
     private static let serverURLKey = "vps_seedvc_server_url_v1"
 
+    /// 独立高超时 URLSession（摆脱 URLSession.shared 默认 60 秒请求超时限制）
+    private static let labURLSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 600
+        cfg.timeoutIntervalForResource = 900
+        cfg.waitsForConnectivity = true
+        return URLSession(configuration: cfg)
+    }()
+
     public static var savedServerURL: String {
         get { UserDefaults.standard.string(forKey: serverURLKey) ?? "" }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: serverURLKey) }
@@ -27,15 +36,20 @@ public enum VoiceDemoLabService {
         if !base.hasPrefix("http://") && !base.hasPrefix("https://") { base = "http://" + base }
         while base.hasSuffix("/") { base.removeLast() }
         guard let url = URL(string: "\(base)/health") else { return "地址格式无效" }
-        var req = URLRequest(url: url, timeoutInterval: 5)
+        var req = URLRequest(url: url, timeoutInterval: 6)
         req.httpMethod = "GET"
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await labURLSession.data(for: req)
             if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 let gpu = (obj["gpu"] as? String) ?? "GPU"
                 let ready = (obj["seed_vc_ready"] as? Bool) ?? true
-                return ready ? "✓ 已连通电脑服务（\(gpu)）" : "⚠ 已连上服务，但 Seed-VC 权重未初始化"
+                if !ready { return "⚠ 已连上服务，但 Seed-VC 权重未初始化" }
+                if let loaded = obj["models_loaded"] as? Bool {
+                    let stateStr = loaded ? "显存已就绪" : "正在预加载模型…"
+                    return "✓ 已连通电脑服务（\(gpu) · \(stateStr)）"
+                }
+                return "✓ 已连通电脑服务（\(gpu)）"
             }
             return "服务已响应但状态异常，请检查端口 7865"
         } catch {
@@ -43,7 +57,7 @@ public enum VoiceDemoLabService {
         }
     }
 
-    /// 1. 真·100%原唱六维还原（Seed-VC AI 音色替换 + 原曲 BGM）
+    /// 1. 真·100%原唱六维还原（Seed-VC AI 音色替换 + 原曲 BGM，优先异步进度轮询彻底防超时）
     public static func generateWithSeedVC(
         serverBaseURL: String,
         userVoiceURL: URL,
@@ -53,23 +67,19 @@ public enum VoiceDemoLabService {
     ) async throws -> GeneratedDemo {
         var base = serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if base.isEmpty {
-            throw NSError(domain: "VoiceDemoLab", code: -1, userInfo: [NSLocalizedDescriptionKey: "请先填入电脑 Seed-VC 地址（如 http://192.168.1.8:7865），或直接点右侧「手机离线修音+BGM」"])
+            throw NSError(domain: "VoiceDemoLab", code: -1, userInfo: [NSLocalizedDescriptionKey: "请先填入电脑 Seed-VC 地址（如 http://192.168.0.47:7865），或直接点右侧「离线修音+BGM」"])
         }
         if !base.hasPrefix("http://") && !base.hasPrefix("https://") {
             base = "http://" + base
         }
         while base.hasSuffix("/") { base.removeLast() }
-        guard let endpoint = URL(string: "\(base)/convert") else {
+        guard let asyncEndpoint = URL(string: "\(base)/convert_async"),
+              let legacyEndpoint = URL(string: "\(base)/convert") else {
             throw NSError(domain: "VoiceDemoLab", code: -2, userInfo: [NSLocalizedDescriptionKey: "服务地址格式无效"])
         }
 
-        onStatus("上传音色样本与原唱干声至 Seed-VC…")
+        onStatus("上传音色样本与原唱干声至电脑 Seed-VC…")
         let boundary = "Boundary-\(UUID().uuidString)"
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 300
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-
         let refData = try Data(contentsOf: userVoiceURL)
         let srcData = try Data(contentsOf: originalVocalsURL)
 
@@ -91,14 +101,88 @@ public enum VoiceDemoLabService {
         appendFileField(name: "source_audio", filename: originalVocalsURL.lastPathComponent, mime: "audio/wav", data: srcData)
         appendTextField(name: "f0_condition", value: "true")
         appendTextField(name: "auto_f0_adjust", value: "false")
-        appendTextField(name: "diffusion_steps", value: "25")
+        appendTextField(name: "diffusion_steps", value: "20")
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
 
-        onStatus("RTX GPU 正在用你的音色重唱原曲（约 15–45 秒）…")
-        let (respData, response) = try await URLSession.shared.upload(for: request, from: body)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), respData.count > 1024 else {
-            let msg = String(data: respData.prefix(240), encoding: .utf8) ?? "服务端未返回有效音频"
-            throw NSError(domain: "VoiceDemoLab", code: -3, userInfo: [NSLocalizedDescriptionKey: "Seed-VC 转换失败：\(msg)"])
+        var asyncReq = URLRequest(url: asyncEndpoint)
+        asyncReq.httpMethod = "POST"
+        asyncReq.timeoutInterval = 120
+        asyncReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        let respData: Data
+        let (submitData, submitResp) = try await labURLSession.upload(for: asyncReq, from: body)
+        let submitStatus = (submitResp as? HTTPURLResponse)?.statusCode ?? 0
+
+        if (200..<300).contains(submitStatus),
+           let obj = try? JSONSerialization.jsonObject(with: submitData) as? [String: Any],
+           let jobId = obj["job_id"] as? String {
+            // 新版异步轮询模式：每 1.2s 拉一次实时进度，彻底告别 HTTP 超时！
+            guard let statusURL = URL(string: "\(base)/jobs/\(jobId)"),
+                  let resultURL = URL(string: "\(base)/jobs/\(jobId)/result") else {
+                throw NSError(domain: "VoiceDemoLab", code: -2, userInfo: [NSLocalizedDescriptionKey: "任务地址无效"])
+            }
+            onStatus("已提交 RTX GPU，正在实时跟踪进度…")
+            var pollErrors = 0
+            let deadline = Date().addingTimeInterval(600)
+            while true {
+                if Date() > deadline {
+                    throw NSError(domain: "VoiceDemoLab", code: -4, userInfo: [NSLocalizedDescriptionKey: "GPU 转换超过 10 分钟仍未结束，请查看电脑终端日志"])
+                }
+                try await Task.sleep(nanoseconds: 1_200_000_000)
+                var pollReq = URLRequest(url: statusURL, timeoutInterval: 10)
+                pollReq.httpMethod = "GET"
+                do {
+                    let (pData, pResp) = try await labURLSession.data(for: pollReq)
+                    guard let pHttp = pResp as? HTTPURLResponse, (200..<300).contains(pHttp.statusCode),
+                          let pObj = try? JSONSerialization.jsonObject(with: pData) as? [String: Any] else {
+                        pollErrors += 1
+                        if pollErrors >= 6 {
+                            throw NSError(domain: "VoiceDemoLab", code: -5, userInfo: [NSLocalizedDescriptionKey: "查询电脑进度失败，请确认 Seed-VC 服务仍在运行"])
+                        }
+                        continue
+                    }
+                    pollErrors = 0
+                    let st = (pObj["status"] as? String) ?? "running"
+                    let msg = (pObj["message"] as? String) ?? "RTX GPU 正在处理中…"
+                    onStatus(msg)
+                    if st == "done" {
+                        break
+                    } else if st == "error" {
+                        let errDetail = (pObj["error"] as? String) ?? msg
+                        throw NSError(domain: "VoiceDemoLab", code: -6, userInfo: [NSLocalizedDescriptionKey: "Seed-VC 转换失败：\(errDetail)"])
+                    }
+                } catch let e as NSError where e.domain == "VoiceDemoLab" {
+                    throw e
+                } catch {
+                    pollErrors += 1
+                    if pollErrors >= 6 { throw error }
+                }
+            }
+
+            onStatus("GPU 已算完，正在拉取成品人声 WAV…")
+            var resReq = URLRequest(url: resultURL, timeoutInterval: 120)
+            resReq.httpMethod = "GET"
+            let (wavData, wavResp) = try await labURLSession.data(for: resReq)
+            guard let wHttp = wavResp as? HTTPURLResponse, (200..<300).contains(wHttp.statusCode), wavData.count > 1024 else {
+                throw NSError(domain: "VoiceDemoLab", code: -7, userInfo: [NSLocalizedDescriptionKey: "下载成品 WAV 失败"])
+            }
+            respData = wavData
+        } else if submitStatus == 404 {
+            // 兼容旧版未重启的 server.py：回退同步 /convert（使用 600s 高超时 Session）
+            onStatus("RTX GPU 正在用你的音色重唱原曲（约 25–60 秒）…")
+            var legacyReq = URLRequest(url: legacyEndpoint)
+            legacyReq.httpMethod = "POST"
+            legacyReq.timeoutInterval = 600
+            legacyReq.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            let (d, r) = try await labURLSession.upload(for: legacyReq, from: body)
+            guard let http = r as? HTTPURLResponse, (200..<300).contains(http.statusCode), d.count > 1024 else {
+                let msg = String(data: d.prefix(240), encoding: .utf8) ?? "服务端未返回有效音频"
+                throw NSError(domain: "VoiceDemoLab", code: -3, userInfo: [NSLocalizedDescriptionKey: "Seed-VC 转换失败：\(msg)"])
+            }
+            respData = d
+        } else {
+            let msg = String(data: submitData.prefix(240), encoding: .utf8) ?? "HTTP \(submitStatus)"
+            throw NSError(domain: "VoiceDemoLab", code: -3, userInfo: [NSLocalizedDescriptionKey: "Seed-VC 提交失败：\(msg)"])
         }
 
         let tmpDir = FileManager.default.temporaryDirectory
