@@ -102,4 +102,26 @@ class VocalCueAnalyzerTest {
         assertTrue(peak > 0.1f)
         assertTrue(outL.all { it.isFinite() })
     }
+
+    @Test
+    fun kuwoSearchAndLyricParsingFiltersShortRingtones() {
+        val rawSearch = """
+            {'abslist':[{'DC_TARGETID':'40614186','DURATION':'11','NAME':'告白气球(铃声)','ARTIST':'周杰伦','ALBUM':'周杰伦的床边故事'},{'DC_TARGETID':'51685512','DURATION':'269','NAME':'晴天&nbsp;(Live)','ARTIST':'周杰伦','ALBUM':'叶惠美'}]}
+        """.trimIndent()
+        val items = com.vocalpitchstudio.app.audio.OnlineMusicService.parseKuwoSearchText(rawSearch)
+        assertEquals(1, items.size)
+        assertEquals("51685512", items[0].urlId)
+        assertEquals("晴天 (Live)", items[0].name)
+        assertEquals("周杰伦", items[0].artist)
+        assertEquals("kuwo", items[0].source)
+
+        val lrcJson = """
+            {"code":200,"data":{"lrclist":[{"lineLyric":"故事的小黄花","time":"29.26"},{"lineLyric":"从出生那年就飘着","time":"32.66"}]}}
+        """.trimIndent()
+        val parsed = com.vocalpitchstudio.app.audio.OnlineMusicService.parseKuwoLyricJson(lrcJson)
+        assertNotNull(parsed)
+        assertEquals(2, parsed!!.lines.size)
+        assertEquals("故事的小黄花", parsed.lines.first().text)
+        assertEquals(29.26, parsed.lines.first().time, 0.01)
+    }
 }

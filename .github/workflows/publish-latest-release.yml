@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：新增扒唱精练(A-B区间慢放循环)、原唱气口/假声/强弱波浪/颤音/滑音转音自动标注、唱功报告低调实验室(Seed-VC音色替换+BGM回放)，并保留全屏与魅K 1000分制复盘。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：新增酷我国内直连音源(含周杰伦完整版320kbps+官方同步歌词)、扒唱精练(A-B区间慢放循环)、原唱气口/假声/强弱波浪/颤音/滑音转音自动标注，以及报告底部双引擎实验室(离线修音+Seed-VC音色替换含BGM)。",
                               "minOSVersion": min_os
                           }
                       ],

@@ -2,6 +2,7 @@ package com.vocalpitchstudio.app.audio
 
 import android.content.Context
 import com.google.gson.JsonParser
+import com.vocalpitchstudio.app.model.LRCLine
 import com.vocalpitchstudio.app.model.LRCLyrics
 import java.io.File
 import java.net.HttpURLConnection
@@ -20,8 +21,9 @@ data class OnlineSongItem(
 )
 
 enum class OnlineMusicSource(val apiValue: String, val displayName: String) {
-    NETEASE("netease", "网易云(国内直连)"),
-    JOOX("joox", "JOOX(海外源)")
+    NETEASE("netease", "网易云"),
+    KUWO("kuwo", "酷我(周杰伦)"),
+    JOOX("joox", "JOOX")
 }
 
 /**
@@ -78,13 +80,21 @@ object OnlineMusicService {
         if (q.isEmpty()) return emptyList()
         val enc = URLEncoder.encode(q, "UTF-8")
 
-        // 1. 网易云默认优先直连国内官方 music.163.com，零 TLS 报错
+        // 1. 网易云 / 酷我默认优先直连国内官方接口，零 TLS 报错
         if (source == OnlineMusicSource.NETEASE && !useCustomApi) {
             val direct = runCatching {
                 val body = httpGetString("https://music.163.com/api/cloudsearch/pc?s=$enc&type=1&limit=$count", 10_000)
                 parseNeteaseCloudSearchJson(body)
             }.getOrDefault(emptyList())
             if (direct.isNotEmpty()) return direct
+        }
+        if (source == OnlineMusicSource.KUWO && !useCustomApi) {
+            val kuwo = runCatching {
+                val rn = maxOf(count + 8, 20)
+                val body = httpGetString("https://search.kuwo.cn/r.s?all=$enc&ft=music&rformat=json&encoding=utf8&rn=$rn&pn=0", 10_000)
+                parseKuwoSearchText(body).take(count)
+            }.getOrDefault(emptyList())
+            if (kuwo.isNotEmpty()) return kuwo
         }
 
         // 2. 自定义接口优先
@@ -132,6 +142,119 @@ object OnlineMusicService {
         }
     }
 
+    /** 解析酷我单引号 JSON 搜索结果，并自动过滤 <60s 彩铃片段与 HTML 实体 */
+    fun parseKuwoSearchText(text: String): List<OnlineSongItem> {
+        val markerIdx = text.indexOf("'abslist':[").takeIf { it >= 0 }
+            ?: text.indexOf("\"abslist\":[").takeIf { it >= 0 }
+            ?: return emptyList()
+        val body = text.substring(markerIdx + 11)
+        val items = ArrayList<OnlineSongItem>()
+        var depth = 0
+        var inSingleQuote = false
+        var objStart = -1
+
+        for (i in body.indices) {
+            val ch = body[i]
+            if (ch == '\'' && (i == 0 || body[i - 1] != '\\')) {
+                inSingleQuote = !inSingleQuote
+            } else if (!inSingleQuote) {
+                when (ch) {
+                    '{' -> {
+                        if (depth == 0) objStart = i
+                        depth++
+                    }
+                    '}' -> {
+                        depth--
+                        if (depth == 0 && objStart >= 0) {
+                            val block = body.substring(objStart, i + 1)
+                            parseKuwoItemBlock(block, items.size)?.let { items.add(it) }
+                            objStart = -1
+                        }
+                    }
+                    ']' -> if (depth == 0) break
+                }
+            }
+        }
+        return items
+    }
+
+    private fun parseKuwoItemBlock(block: String, index: Int): OnlineSongItem? {
+        fun extractField(key: String): String {
+            val token = "'$key':'"
+            val start = block.indexOf(token)
+            if (start < 0) return ""
+            val valStart = start + token.length
+            val sb = StringBuilder()
+            var i = valStart
+            while (i < block.length && block[i] != '\'') {
+                sb.append(block[i])
+                i++
+            }
+            return decodeHtmlEntities(sb.toString()).trim()
+        }
+
+        val name = extractField("NAME")
+        if (name.isEmpty()) return null
+        var rid = extractField("DC_TARGETID")
+        if (rid.isEmpty()) rid = extractField("MUSICRID").removePrefix("MUSIC_")
+        if (rid.isEmpty()) return null
+
+        val dur = extractField("DURATION").toIntOrNull()
+        if (dur != null && dur in 1..59) return null
+
+        val artist = extractField("ARTIST").ifEmpty { "未知歌手" }
+        val album = extractField("ALBUM")
+        return OnlineSongItem("kuwo-$rid-$index", name, artist, album, rid, rid, "kuwo", null)
+    }
+
+    private fun decodeHtmlEntities(s: String): String =
+        s.replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+
+    private fun resolveKuwoAudioUrls(rid: String): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        for (br in listOf("320kmp3", "128kmp3")) {
+            val req = "https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&from=pc&type=convert_url_with_sign&br=$br&rid=$rid"
+            runCatching {
+                val body = httpGetString(req, 8_000)
+                val dataObj = JsonParser.parseString(body).asJsonObject.getAsJsonObject("data")
+                val u = dataObj?.get("url")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                val dur = dataObj?.get("duration")?.takeIf { !it.isJsonNull }?.asInt ?: 120
+                if (u.startsWith("http") && dur >= 45) {
+                    out.add(u to inferExtension(u))
+                }
+            }
+        }
+        runCatching {
+            val anti = "http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=MUSIC_$rid&format=mp3&response=url"
+            val u = httpGetString(anti, 8_000).trim()
+            if (u.startsWith("http")) {
+                out.add(u to inferExtension(u))
+            }
+        }
+        return out
+    }
+
+    fun parseKuwoLyricJson(jsonStr: String): LRCLyrics? {
+        return try {
+            val list = JsonParser.parseString(jsonStr).asJsonObject
+                .getAsJsonObject("data")?.getAsJsonArray("lrclist") ?: return null
+            val lines = ArrayList<LRCLine>(list.size())
+            for (elem in list) {
+                val obj = elem.asJsonObject
+                val t = obj.get("time")?.takeIf { !it.isJsonNull }?.asString?.toDoubleOrNull() ?: continue
+                val txt = decodeHtmlEntities(obj.get("lineLyric")?.takeIf { !it.isJsonNull }?.asString ?: "").trim()
+                if (txt.isNotEmpty()) lines.add(LRCLine(t, txt))
+            }
+            if (lines.isEmpty()) null else LRCLyrics(lines = lines.sortedBy { it.time })
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** 多节点容灾下载高清完整音频（国内 .cn 320kbps 优先，自动跳过 HTML 404 或试听短片） */
     fun downloadBestAudio(apiBase: String, useCustomApi: Boolean, item: OnlineSongItem, dir: File): File {
         val candidates = ArrayList<Pair<String, String>>()
@@ -150,8 +273,10 @@ object OnlineMusicService {
         if (item.source == "netease") {
             candidates.add("${DEFAULT_API_BASE_URL}?server=netease&type=url&id=$encId" to "mp3")
             candidates.add("${FALLBACK_METING_URL}?server=netease&type=url&id=$encId" to "mp3")
+        } else if (item.source == "kuwo") {
+            candidates.addAll(resolveKuwoAudioUrls(item.urlId))
         }
-        if (item.source != "netease" || candidates.isEmpty()) {
+        if ((item.source != "netease" && item.source != "kuwo") || candidates.isEmpty()) {
             resolveGDStudioUrl(GDSTUDIO_API_URL, item)?.let { candidates.add(it) }
         }
 
@@ -221,6 +346,13 @@ object OnlineMusicService {
     }
 
     fun fetchLyrics(apiBase: String, useCustomApi: Boolean, item: OnlineSongItem): LRCLyrics? {
+        if (item.source == "kuwo") {
+            val kw = runCatching {
+                val body = httpGetString("https://kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=${URLEncoder.encode(item.lyricId, "UTF-8")}", 8_000)
+                parseKuwoLyricJson(body)
+            }.getOrNull()
+            if (kw != null) return kw
+        }
         if (item.source == "netease") {
             val direct = runCatching {
                 val body = httpGetString("https://music.163.com/api/song/lyric?id=${URLEncoder.encode(item.lyricId, "UTF-8")}&lv=1&tv=-1", 8_000)

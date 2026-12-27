@@ -397,7 +397,7 @@ private fun OnlineSongSearchDialog(
                 }
                 results = list
                 if (list.isEmpty()) {
-                    errorText = "未找到「$q」，可切换「网易云 / JOOX华语」音源重试。"
+                    errorText = "未找到「$q」，可切换「网易云 / 酷我(周杰伦)」音源重试。"
                 }
             } catch (e: Throwable) {
                 errorText = e.message ?: "搜索失败"
@@ -441,7 +441,7 @@ private fun OnlineSongSearchDialog(
                 OutlinedTextField(
                     value = keyword,
                     onValueChange = { keyword = it },
-                    placeholder = { Text("输入歌名或歌手（如：王力宏 爱错）", fontSize = 12.sp, color = KTVColors.TextSecondary) },
+                    placeholder = { Text("输入歌名或歌手（如：周杰伦 晴天）", fontSize = 12.sp, color = KTVColors.TextSecondary) },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                     colors = OutlinedTextFieldDefaults.colors(

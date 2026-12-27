@@ -34,13 +34,15 @@ public struct OnlineSongItem: Identifiable, Sendable, Hashable {
 
 public enum OnlineMusicSource: String, CaseIterable, Identifiable, Sendable {
     case netease = "netease"
+    case kuwo = "kuwo"
     case joox = "joox"
 
     public var id: String { rawValue }
     public var displayName: String {
         switch self {
-        case .netease: return "网易云(国内直连)"
-        case .joox: return "JOOX(海外源)"
+        case .netease: return "网易云"
+        case .kuwo: return "酷我(周杰伦)"
+        case .joox: return "JOOX"
         }
     }
 }
@@ -117,10 +119,15 @@ public enum OnlineMusicService {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        // 1. 网易云默认优先走国内官方直连搜索（无需代理、零 TLS 故障、响应极快）
+        // 1. 网易云 / 酷我默认优先走国内官方直连搜索（无需代理、零 TLS 故障、响应极快）
         if source == .netease && !hasCustomApiURL {
             if let direct = try? await searchNeteaseDirect(keyword: trimmed, limit: count), !direct.isEmpty {
                 return direct
+            }
+        }
+        if source == .kuwo && !hasCustomApiURL {
+            if let kuwo = try? await searchKuwoDirect(keyword: trimmed, limit: count), !kuwo.isEmpty {
+                return kuwo
             }
         }
 
@@ -218,6 +225,169 @@ public enum OnlineMusicService {
         return items
     }
 
+    /// 酷我官方国内直连搜歌（https://search.kuwo.cn，支持周杰伦等腾讯/酷我版权曲库，自动过滤 <60s 彩铃）
+    private static func searchKuwoDirect(keyword: String, limit: Int) async throws -> [OnlineSongItem] {
+        var comps = URLComponents(string: "https://search.kuwo.cn/r.s")
+        comps?.queryItems = [
+            URLQueryItem(name: "all", value: keyword),
+            URLQueryItem(name: "ft", value: "music"),
+            URLQueryItem(name: "rformat", value: "json"),
+            URLQueryItem(name: "encoding", value: "utf8"),
+            URLQueryItem(name: "rn", value: "\(max(limit + 8, 20))"),
+            URLQueryItem(name: "pn", value: "0"),
+        ]
+        guard let url = comps?.url else { return [] }
+        let data = try await fetchData(from: url, timeout: 10)
+        guard let raw = String(data: data, encoding: .utf8) else { return [] }
+        return Array(parseKuwoSearchText(raw).prefix(limit))
+    }
+
+    /// 解析酷我单引号 JSON 搜索响应，并自动过滤彩铃短片段与解码 HTML 实体
+    public static func parseKuwoSearchText(_ text: String) -> [OnlineSongItem] {
+        guard let absRange = text.range(of: "'abslist':[") ?? text.range(of: "\"abslist\":[") else {
+            return []
+        }
+        let body = text[absRange.upperBound...]
+        var items: [OnlineSongItem] = []
+        var depth = 0
+        var inSingleQuote = false
+        var objStart: String.Index?
+
+        var idx = body.startIndex
+        while idx < body.endIndex {
+            let ch = body[idx]
+            if ch == "'" && (idx == body.startIndex || body[body.index(before: idx)] != "\\") {
+                inSingleQuote.toggle()
+            } else if !inSingleQuote {
+                if ch == "{" {
+                    if depth == 0 { objStart = idx }
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0, let s = objStart {
+                        let block = String(body[s...idx])
+                        if let item = parseKuwoItemBlock(block, index: items.count) {
+                            items.append(item)
+                        }
+                        objStart = nil
+                    }
+                } else if ch == "]" && depth == 0 {
+                    break
+                }
+            }
+            idx = body.index(after: idx)
+        }
+        return items
+    }
+
+    private static func parseKuwoItemBlock(_ block: String, index: Int) -> OnlineSongItem? {
+        func extractField(_ key: String) -> String {
+            let token = "'\(key)':'"
+            guard let r = block.range(of: token) else { return "" }
+            var cur = r.upperBound
+            var out = ""
+            while cur < block.endIndex {
+                let c = block[cur]
+                if c == "'" { break }
+                out.append(c)
+                cur = block.index(after: cur)
+            }
+            return decodeHtmlEntities(out).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let name = extractField("NAME")
+        guard !name.isEmpty else { return nil }
+        var rid = extractField("DC_TARGETID")
+        if rid.isEmpty {
+            rid = extractField("MUSICRID").replacingOccurrences(of: "MUSIC_", with: "")
+        }
+        guard !rid.isEmpty else { return nil }
+
+        // 自动过滤掉 <60 秒的铃声/短片段
+        if let dur = Int(extractField("DURATION")), dur > 0 && dur < 60 {
+            return nil
+        }
+
+        let artist = extractField("ARTIST").isEmpty ? "未知歌手" : extractField("ARTIST")
+        let album = extractField("ALBUM")
+        return OnlineSongItem(
+            id: "kuwo-\(rid)-\(index)",
+            name: name,
+            artist: artist,
+            album: album,
+            urlId: rid,
+            lyricId: rid,
+            source: "kuwo",
+            directAudioURL: nil
+        )
+    }
+
+    private static func decodeHtmlEntities(_ s: String) -> String {
+        s.replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+    }
+
+    /// 酷我官方多档音质直链解析（320kbps 优先 → 128kbps HTTPS 兜底）
+    private static func resolveKuwoAudioURLs(rid: String) async -> [(url: URL, ext: String)] {
+        var out: [(url: URL, ext: String)] = []
+        for br in ["320kmp3", "128kmp3"] {
+            var comps = URLComponents(string: "https://mobi.kuwo.cn/mobi.s")
+            comps?.queryItems = [
+                URLQueryItem(name: "f", value: "web"),
+                URLQueryItem(name: "source", value: "kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk"),
+                URLQueryItem(name: "from", value: "pc"),
+                URLQueryItem(name: "type", value: "convert_url_with_sign"),
+                URLQueryItem(name: "br", value: br),
+                URLQueryItem(name: "rid", value: rid),
+            ]
+            if let reqURL = comps?.url,
+               let data = try? await fetchData(from: reqURL, timeout: 8),
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let d = root["data"] as? [String: Any],
+               let urlStr = d["url"] as? String,
+               let audioURL = URL(string: urlStr) {
+                let dur = (d["duration"] as? NSNumber)?.intValue ?? 120
+                if dur >= 45 {
+                    out.append((audioURL, inferExtension(from: audioURL)))
+                }
+            }
+        }
+        // 备用 antiserver HTTPS 音频直链
+        if let antiURL = URL(string: "http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=MUSIC_\(rid)&format=mp3&response=url"),
+           let data = try? await fetchData(from: antiURL, timeout: 8),
+           let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           raw.hasPrefix("http"),
+           let audioURL = URL(string: raw) {
+            out.append((audioURL, inferExtension(from: audioURL)))
+        }
+        return out
+    }
+
+    /// 解析酷我官方 OpenAPI 同步歌词 JSON
+    public static func parseKuwoLyricJSON(_ data: Data) -> LRCLyrics? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = root["data"] as? [String: Any],
+              let list = d["lrclist"] as? [[String: Any]] else {
+            return nil
+        }
+        var lines: [LRCLine] = []
+        lines.reserveCapacity(list.count)
+        for item in list {
+            guard let tStr = stringValue(item["time"]), let t = Double(tStr),
+                  let lyric = item["lineLyric"] as? String else { continue }
+            let clean = decodeHtmlEntities(lyric).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                lines.append(LRCLine(time: t, text: clean))
+            }
+        }
+        guard !lines.isEmpty else { return nil }
+        lines.sort { $0.time < $1.time }
+        return LRCLyrics(lines: lines)
+    }
+
     /// 生成多节点容灾音频候选直链（国内 .cn 320kbps 节点优先，自动顺延兜底）
     public static func candidateAudioURLs(for item: OnlineSongItem) async -> [(url: URL, ext: String)] {
         var candidates: [(url: URL, ext: String)] = []
@@ -242,7 +412,7 @@ public enum OnlineMusicService {
             }
         }
 
-        // 2. 网易云：国内直连高音质 Meting 节点（实测 302 直出 10MB 320kbps 完整 MP3，免翻墙！）
+        // 2. 网易云 / 酷我：国内直连高音质节点（免翻墙！）
         if item.source == "netease" {
             for metingBase in [defaultApiBaseURL, fallbackMetingURL] {
                 var comps = URLComponents(string: metingBase)
@@ -253,10 +423,13 @@ public enum OnlineMusicService {
                 ]
                 if let u = comps?.url { candidates.append((u, "mp3")) }
             }
+        } else if item.source == "kuwo" {
+            let kuwoURLs = await resolveKuwoAudioURLs(rid: item.urlId)
+            candidates.append(contentsOf: kuwoURLs)
         }
 
-        // 3. GD音乐台（海外/代理环境下可用，作为 JOOX 主节点或网易云最终兜底）
-        if item.source != "netease" || candidates.isEmpty {
+        // 3. GD音乐台（海外/代理环境下可用，作为 JOOX 主节点或兜底）
+        if (item.source != "netease" && item.source != "kuwo") || candidates.isEmpty {
             if let gd = await resolveGDStudioStyleURL(apiBase: gdstudioApiURL, item: item) {
                 candidates.append(gd)
             }
@@ -375,8 +548,15 @@ public enum OnlineMusicService {
         return nil
     }
 
-    /// 拉取歌曲对应的官方同步 LRC 歌词（网易云优先直连国内官方 music.163.com）
+    /// 拉取歌曲对应的官方同步 LRC 歌词（网易云 / 酷我均直连国内官方 HTTPS 接口）
     public static func fetchLyrics(for item: OnlineSongItem) async -> LRCLyrics? {
+        if item.source == "kuwo" {
+            if let url = URL(string: "https://kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=\(item.lyricId)"),
+               let data = try? await fetchData(from: url, timeout: 8),
+               let parsed = parseKuwoLyricJSON(data) {
+                return parsed
+            }
+        }
         if item.source == "netease" {
             var comps = URLComponents(string: "https://music.163.com/api/song/lyric")
             comps?.queryItems = [

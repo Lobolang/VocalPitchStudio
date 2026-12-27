@@ -101,4 +101,24 @@ final class VocalCueAnalyzerTests: XCTestCase {
         XCTAssertGreaterThan(peak, 0.1)
         XCTAssertTrue(outL.allSatisfy { $0.isFinite })
     }
+
+    func testKuwoSearchAndLyricParsingFiltersShortRingtones() {
+        let rawSearch = """
+        {'abslist':[{'DC_TARGETID':'40614186','DURATION':'11','NAME':'告白气球(铃声)','ARTIST':'周杰伦','ALBUM':'周杰伦的床边故事'},{'DC_TARGETID':'51685512','DURATION':'269','NAME':'晴天&nbsp;(Live)','ARTIST':'周杰伦','ALBUM':'叶惠美'}]}
+        """
+        let items = OnlineMusicService.parseKuwoSearchText(rawSearch)
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items[0].urlId, "51685512")
+        XCTAssertEqual(items[0].name, "晴天 (Live)")
+        XCTAssertEqual(items[0].artist, "周杰伦")
+        XCTAssertEqual(items[0].source, "kuwo")
+
+        let lrcJson = """
+        {"code":200,"data":{"lrclist":[{"lineLyric":"故事的小黄花","time":"29.26"},{"lineLyric":"从出生那年就飘着","time":"32.66"}]}}
+        """.data(using: .utf8)!
+        let parsed = OnlineMusicService.parseKuwoLyricJSON(lrcJson)
+        XCTAssertEqual(parsed?.lines.count, 2)
+        XCTAssertEqual(parsed?.lines.first?.text, "故事的小黄花")
+        XCTAssertEqual(parsed?.lines.first?.time ?? 0, 29.26, accuracy: 0.01)
+    }
 }

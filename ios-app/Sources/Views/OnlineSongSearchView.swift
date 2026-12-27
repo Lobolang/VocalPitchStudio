@@ -31,7 +31,7 @@ struct OnlineSongSearchView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "magnifyingglass")
                                     .foregroundStyle(.secondary)
-                                TextField("输入歌名或歌手（如：王力宏 爱错）", text: $keyword)
+                                TextField("输入歌名或歌手（如：周杰伦 晴天）", text: $keyword)
                                     .submitLabel(.search)
                                     .onSubmit { triggerSearch() }
                                 if !keyword.isEmpty {
@@ -125,7 +125,7 @@ struct OnlineSongSearchView: View {
                                 .foregroundStyle(KTVTheme.accentGradient)
                             Text("搜歌后一键下载 + 自动歌词 + AI 分离")
                                 .font(.subheadline.bold())
-                            Text("支持切换「网易云 / JOOX华语」双源，也可点右上角「音源/直链」直接粘贴 MP3/FLAC 网址或更换自定义 Meting 接口。")
+                            Text("支持切换「网易云 / 酷我(周杰伦) / JOOX」三源（网易云与酷我均国内免翻墙直连），也可点右上角「音源/直链」粘贴音频网址。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -271,7 +271,7 @@ struct OnlineSongSearchView: View {
                 let items = try await OnlineMusicService.searchSongs(keyword: q, source: selectedSource)
                 results = items
                 if items.isEmpty {
-                    searchError = "未找到「\(q)」，可尝试切换「网易云 / JOOX华语」音源重试。"
+                    searchError = "未找到「\(q)」，可尝试切换「网易云 / 酷我(周杰伦)」音源重试。"
                 }
             } catch {
                 searchError = error.localizedDescription
