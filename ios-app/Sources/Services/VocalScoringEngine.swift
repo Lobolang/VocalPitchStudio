@@ -1540,25 +1540,26 @@ public enum VocalScoringEngine {
         return num / (sqrt(da * db) + 1e-12)
     }
 
+    private static func computeRanks(_ vals: [Double], count n: Int) -> [Double] {
+        let indexed = vals.prefix(n).enumerated().sorted { $0.element < $1.element }
+        var out = [Double](repeating: 0, count: n)
+        var i = 0
+        while i < n {
+            var j = i
+            while j + 1 < n && abs(indexed[j + 1].element - indexed[i].element) < 1e-9 {
+                j += 1
+            }
+            let avgRank = 0.5 * Double(i + j) + 1.0
+            for k in i...j { out[indexed[k].offset] = avgRank }
+            i = j + 1
+        }
+        return out
+    }
+
     private static func spearmanCorrelation(_ a: [Double], _ b: [Double]) -> Double {
         let n = min(a.count, b.count)
         guard n > 2 else { return 0 }
-        func ranks(_ vals: [Double]) -> [Double] {
-            let indexed = vals.prefix(n).enumerated().sorted { $0.element < $1.element }
-            var out = [Double](repeating: 0, count: n)
-            var i = 0
-            while i < n {
-                var j = i
-                while j + 1 < n && abs(indexed[j + 1].element - indexed[i].element) < 1e-9 {
-                    j += 1
-                }
-                let avgRank = 0.5 * Double(i + j) + 1.0
-                for k in i...j { out[indexed[k].offset] = avgRank }
-                i = j + 1
-            }
-            return out
-        }
-        return pearsonCorrelation(ranks(a), ranks(b))
+        return pearsonCorrelation(computeRanks(a, count: n), computeRanks(b, count: n))
     }
 
     private static func round1(_ v: Double) -> Double {

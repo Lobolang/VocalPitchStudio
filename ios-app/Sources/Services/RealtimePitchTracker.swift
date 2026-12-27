@@ -282,70 +282,6 @@ public final class RealtimePitchTracker {
         // 既靠 3f0/5f0 奇次谐波拦住手机外放弱基频触发的 +12 二次谐波，
         // 又靠整数倍谐波能量压制合唱和声/撕裂音/贝斯触发的 -12/-19/-24 次谐波暴跌！
         let binHz = sampleRate / Double(fftLength)
-        let maxSpecBin = ampSpec.count - 1
-        func peakAmp(_ freqHz: Double) -> Double {
-            guard freqHz > 0 && freqHz < 4800.0 && maxSpecBin >= 1 else { return 0.0 }
-            let center = freqHz / binHz
-            let tolBins = max(1.5, (freqHz * 0.042) / binHz)
-            let lo = max(1, Int(floor(center - tolBins)))
-            let hi = min(maxSpecBin, Int(ceil(center + tolBins)))
-            guard lo <= hi else { return 0.0 }
-            var best = 0.0
-            for b in lo...hi where ampSpec[b] > best {
-                best = ampSpec[b]
-            }
-            return best / maxSpecAmp
-        }
-
-        let hWeights: [Double] = [1.00, 0.68, 0.52, 0.42, 0.35, 0.30]
-        let hhWeights: [Double] = [0.95, 0.65, 0.48]
-        func swipeScore(_ f: Double) -> Double {
-            var numH = 0.0, denH = 0.0
-            var hAmps = [Double](repeating: 0.0, count: 6)
-            for (idx, w) in hWeights.enumerated() {
-                let hf = Double(idx + 1) * f
-                if hf >= 4600.0 { break }
-                let a = peakAmp(hf)
-                hAmps[idx] = a
-                numH += w * a
-                denH += w
-            }
-            let harm = numH / max(1e-9, denH)
-
-            // 剔除和声拍频/次谐波伪峰（如三度/五度和声生成的 2*tau / 4*tau）：
-            // 若 >75% 能量集中在偶次谐波且基频极弱、又无完整 3f/5f 奇次泛音序列，说明真实基频在 2*f！
-            let a1 = hAmps[0], a2 = hAmps[1], a3 = hAmps[2], a4 = hAmps[3], a5 = hAmps[4], a6 = hAmps[5]
-            let oddSum = a1 + a3 + a5
-            let evenSum = a2 + a4 + a6
-            var phantomPenalty = 0.0
-            if evenSum > 0.35 && a1 < 0.26 * max(a2, 1e-6) {
-                let oddEvenRatio = oddSum / max(evenSum, 1e-6)
-                if oddEvenRatio < 0.32 && !(a3 >= 0.15 && a5 >= 0.10) {
-                    phantomPenalty = 0.28 + (0.32 - oddEvenRatio) * 0.85
-                }
-            } else if a1 < 0.06 && !(a3 >= 0.12 && a5 >= 0.10) {
-                phantomPenalty = 0.25
-            }
-
-            // 半整数谐波扣分（拦截弱基频 +12 二次谐波），但要求 0.5f 或完整 1.5f+2.5f 存在，避免单一五度和声误伤主唱
-            var hhVals = [Double](repeating: 0.0, count: 3)
-            var numHH = 0.0, denHH = 0.0
-            for (idx, w) in hhWeights.enumerated() {
-                let hhf = (Double(idx) + 0.5) * f
-                if hhf < minFrequency * 0.6 || hhf >= 4600.0 { continue }
-                let a = peakAmp(hhf)
-                hhVals[idx] = a
-                numHH += w * a
-                denHH += w
-            }
-            var halfHarm = denHH > 0 ? (numHH / denHH) : 0.0
-            let hasOddSeries = (hhVals[1] >= 0.15 && hhVals[2] >= 0.10)
-            if hhVals[0] < 0.18 * max(a1, 0.5) && !hasOddSeries {
-                halfHarm *= 0.20
-            }
-            return harm - 0.55 * halfHarm - phantomPenalty
-        }
-
         let anchor = keyMaxima.first(where: { $0.val >= 0.84 * maxPeakVal }) ?? keyMaxima[0]
         let bestPeak = keyMaxima.max(by: { $0.val < $1.val }) ?? anchor
         var candByTau: [Int: (tau: Int, val: Double)] = [anchor.tau: anchor]
@@ -383,7 +319,13 @@ public final class RealtimePitchTracker {
             let f = sampleRate / Double(cand.tau)
             guard f >= minFrequency && f <= maxFrequency else { continue }
             let nsdfNorm = cand.val / maxPeakVal
-            let specS = swipeScore(f)
+            let specS = Self.computeSwipeScore(
+                freq: f,
+                ampSpec: ampSpec,
+                binHz: binHz,
+                maxSpecAmp: maxSpecAmp,
+                minFrequency: minFrequency
+            )
             let m = PitchMath.freqToMidi(f)
             let hintBonus = (hintMidi != nil && abs(m - hintMidi!) <= 3.0) ? 0.04 : 0.0
             let total = 0.42 * nsdfNorm + 0.58 * specS + hintBonus
@@ -533,6 +475,79 @@ public final class RealtimePitchTracker {
             return (scaled, clarityScore, ampSpec, maxSpecAmp)
         }
         return (Array(result.prefix(x.count)), clarityScore, ampSpec, maxSpecAmp)
+    }
+
+    private static func peakSpecAmp(
+        freqHz: Double,
+        ampSpec: [Double],
+        binHz: Double,
+        maxSpecAmp: Double
+    ) -> Double {
+        let maxSpecBin = ampSpec.count - 1
+        guard freqHz > 0 && freqHz < 4800.0 && maxSpecBin >= 1 else { return 0.0 }
+        let center = freqHz / binHz
+        let tolBins = max(1.5, (freqHz * 0.042) / binHz)
+        let lo = max(1, Int(floor(center - tolBins)))
+        let hi = min(maxSpecBin, Int(ceil(center + tolBins)))
+        guard lo <= hi else { return 0.0 }
+        var best = 0.0
+        for b in lo...hi where ampSpec[b] > best {
+            best = ampSpec[b]
+        }
+        return best / maxSpecAmp
+    }
+
+    private static func computeSwipeScore(
+        freq f: Double,
+        ampSpec: [Double],
+        binHz: Double,
+        maxSpecAmp: Double,
+        minFrequency: Double
+    ) -> Double {
+        let hWeights: [Double] = [1.00, 0.68, 0.52, 0.42, 0.35, 0.30]
+        let hhWeights: [Double] = [0.95, 0.65, 0.48]
+
+        var numH = 0.0, denH = 0.0
+        var hAmps = [Double](repeating: 0.0, count: 6)
+        for idx in 0..<hWeights.count {
+            let hf = Double(idx + 1) * f
+            if hf >= 4600.0 { break }
+            let a = peakSpecAmp(freqHz: hf, ampSpec: ampSpec, binHz: binHz, maxSpecAmp: maxSpecAmp)
+            hAmps[idx] = a
+            numH += hWeights[idx] * a
+            denH += hWeights[idx]
+        }
+        let harm = numH / max(1e-9, denH)
+
+        let a1 = hAmps[0], a2 = hAmps[1], a3 = hAmps[2], a4 = hAmps[3], a5 = hAmps[4], a6 = hAmps[5]
+        let oddSum = a1 + a3 + a5
+        let evenSum = a2 + a4 + a6
+        var phantomPenalty = 0.0
+        if evenSum > 0.35 && a1 < 0.26 * max(a2, 1e-6) {
+            let oddEvenRatio = oddSum / max(evenSum, 1e-6)
+            if oddEvenRatio < 0.32 && !(a3 >= 0.15 && a5 >= 0.10) {
+                phantomPenalty = 0.28 + (0.32 - oddEvenRatio) * 0.85
+            }
+        } else if a1 < 0.06 && !(a3 >= 0.12 && a5 >= 0.10) {
+            phantomPenalty = 0.25
+        }
+
+        var hhVals = [Double](repeating: 0.0, count: 3)
+        var numHH = 0.0, denHH = 0.0
+        for idx in 0..<hhWeights.count {
+            let hhf = (Double(idx) + 0.5) * f
+            if hhf < minFrequency * 0.6 || hhf >= 4600.0 { continue }
+            let a = peakSpecAmp(freqHz: hhf, ampSpec: ampSpec, binHz: binHz, maxSpecAmp: maxSpecAmp)
+            hhVals[idx] = a
+            numHH += hhWeights[idx] * a
+            denHH += hhWeights[idx]
+        }
+        var halfHarm = denHH > 0 ? (numHH / denHH) : 0.0
+        let hasOddSeries = (hhVals[1] >= 0.15 && hhVals[2] >= 0.10)
+        if hhVals[0] < 0.18 * max(a1, 0.5) && !hasOddSeries {
+            halfHarm *= 0.20
+        }
+        return harm - 0.55 * halfHarm - phantomPenalty
     }
 
     private func parabolicInterpolation(_ array: [Double], index: Int) -> (Double, Double) {
