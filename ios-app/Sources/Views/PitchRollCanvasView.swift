@@ -508,6 +508,7 @@ struct PitchRollCanvasView: View {
                         if cue?.isFalsetto == true { return Color(red: 0.49, green: 0.13, blue: 0.81).opacity(0.90) }
                         if cue?.isPeakNote == true { return Color(red: 0.86, green: 0.15, blue: 0.46).opacity(0.90) }
                         if cue?.hasVibrato == true || cue?.slideKind != .none { return Color(red: 0.06, green: 0.46, blue: 0.60).opacity(0.90) }
+                        if cue?.dynamicLevel == .soft { return Color(red: 0.01, green: 0.41, blue: 0.63).opacity(0.90) }
                         return Color(red: 0.76, green: 0.25, blue: 0.05).opacity(0.90)
                     }()
                     context.fill(Path(roundedRect: bRect, cornerRadius: 7.5), with: .color(bgCol))

@@ -124,4 +124,30 @@ class VocalCueAnalyzerTest {
         assertEquals("故事的小黄花", parsed.lines.first().text)
         assertEquals(29.26, parsed.lines.first().time, 0.01)
     }
+
+    @Test
+    fun wordLevelLyricCueMappingMarksFalsettoStrongAndBreath() {
+        val n1 = NoteBlock(1.0, 2.0, 64.0)
+        val n2 = NoteBlock(2.6, 3.8, 74.0)
+        val sheet = VocalCueSheet(
+            breathPoints = listOf(com.vocalpitchstudio.app.audio.BreathCue(2.3, 0.6, true)),
+            noteCues = mapOf(
+                VocalCueSheet.noteKey(n1) to com.vocalpitchstudio.app.audio.NoteVocalCue(VocalDynamicLevel.STRONG, false, false, VocalSlideKind.NONE, false),
+                VocalCueSheet.noteKey(n2) to com.vocalpitchstudio.app.audio.NoteVocalCue(VocalDynamicLevel.SOFT, true, false, VocalSlideKind.NONE, false, true)
+            ),
+            envelopeStepSec = 0.1,
+            envelope = FloatArray(0),
+            peakMidi = 74.0
+        )
+        val segs = VocalCueAnalyzer.buildStyledLyricSegments(
+            text = "看着尘埃 掉下来世界",
+            lineStart = 1.0,
+            lineEnd = 3.8,
+            notes = listOf(n1, n2),
+            cueSheet = sheet
+        )
+        assertTrue(segs.any { it.cue == com.vocalpitchstudio.app.audio.LyricSegmentCue.FALSETTO })
+        assertTrue(segs.any { it.cue == com.vocalpitchstudio.app.audio.LyricSegmentCue.STRONG })
+        assertTrue(segs.any { it.cue == com.vocalpitchstudio.app.audio.LyricSegmentCue.BREATH })
+    }
 }

@@ -307,61 +307,8 @@ struct SingStudioView: View {
 
     private var lyricsPanel: some View {
         GlassCard {
-            VStack(spacing: 5) {
-                let phrases = analysis?.phrases ?? []
-                let inVocalPhrase = phrases.contains { audio.currentTime >= $0.startTime - 0.5 && audio.currentTime <= $0.endTime + 0.4 }
-                let nextPhrase = phrases.first { $0.startTime > audio.currentTime + 0.5 }
-
-                if let lrc = lyrics, !lrc.lines.isEmpty {
-                    let activeIdx = lrc.activeLineIndex(at: audio.currentTime)
-                    let curLine = activeIdx.map { lrc.lines[$0].text } ?? ""
-                    let nextLine = activeIdx.flatMap { idx in
-                        (idx + 1 < lrc.lines.count) ? lrc.lines[idx + 1].text : ""
-                    } ?? (lrc.lines.first?.text ?? "")
-
-                    if !inVocalPhrase && audio.isRunning {
-                        let waitSec = nextPhrase.map { max(1, Int(ceil($0.startTime - audio.currentTime))) }
-                        Text(waitSec.map { "♪ 背景音乐间奏 · 无需跟唱 (\($0)s 后进唱) ♪" } ?? "♪ 间奏 / 尾奏 · 无需跟唱 ♪")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(KTVTheme.neonCyan)
-                            .multilineTextAlignment(.center)
-                    } else {
-                        Text(curLine.isEmpty ? "♪ 准备进唱 ♪" : curLine)
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(KTVTheme.accentGradient)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .animation(.easeInOut(duration: 0.2), value: curLine)
-                    }
-
-                    Text(nextLine.isEmpty ? "" : "下一句：\(nextLine)")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.55))
-                        .lineLimit(1)
-                } else if !phrases.isEmpty {
-                    let activePhrase = phrases.first { audio.currentTime >= $0.startTime && audio.currentTime <= $0.endTime }
-                    if let ap = activePhrase {
-                        Text("第 \(ap.index + 1) / \(phrases.count) 乐句 · 跟随蓝条演唱")
-                            .font(.headline)
-                            .foregroundStyle(KTVTheme.neonCyan)
-                    } else if let np = nextPhrase, audio.isRunning {
-                        Text("♪ 背景音乐间奏 · 无需跟唱 (\(max(1, Int(ceil(np.startTime - audio.currentTime))))s 后进唱) ♪")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(KTVTheme.neonCyan)
-                    } else {
-                        Text("♪ 跟随下方蓝色音高条演唱 ♪")
-                            .font(.headline)
-                            .foregroundStyle(KTVTheme.neonCyan)
-                    }
-                    Text(lyricsNotice ?? "点右上角「歌词」可自动联网搜同步歌词或导入 .lrc")
-                        .font(.caption2)
-                        .foregroundStyle(lyricsNotice != nil ? KTVTheme.neonGreen : .secondary)
-                } else {
-                    Text("准备开始 K 歌跟唱")
-                        .font(.headline)
-                }
-            }
-            .frame(maxWidth: .infinity)
+            compactCenteredLyricsContent(isFullscreen: false)
+                .frame(maxWidth: .infinity)
         }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -369,6 +316,173 @@ struct SingStudioView: View {
                 showLyricJumpSheet = true
             }
         }
+    }
+
+    @ViewBuilder
+    private func compactCenteredLyricsContent(isFullscreen: Bool) -> some View {
+        let now = isDraggingSlider ? sliderTime : audio.currentTime
+        let phrases = analysis?.phrases ?? []
+        let allNotes = phrases.flatMap(\.notes)
+        let inVocalPhrase = phrases.contains { now >= $0.startTime - 0.5 && now <= $0.endTime + 0.4 }
+        let nextPhrase = phrases.first { $0.startTime > now + 0.5 }
+
+        VStack(spacing: 4) {
+            if let lrc = lyrics, !lrc.lines.isEmpty {
+                let activeIdx = lrc.activeLineIndex(at: now)
+                let firstUpcomingIdx = lrc.lines.firstIndex(where: { $0.time > now })
+                let showingIntro = !inVocalPhrase && audio.isRunning && (activeIdx == nil || (nextPhrase != nil && (nextPhrase!.startTime - now) > 1.2))
+
+                if showingIntro, let upIdx = firstUpcomingIdx {
+                    let upLine = lrc.lines[upIdx]
+                    let afterLine = (upIdx + 1 < lrc.lines.count) ? lrc.lines[upIdx + 1].text : ""
+                    let rem = max(0.0, upLine.time - now)
+                    HStack(spacing: 6) {
+                        if rem <= 3.2 {
+                            let lit = Int(ceil(rem))
+                            HStack(spacing: 3) {
+                                ForEach(0..<3, id: \.self) { i in
+                                    Circle()
+                                        .fill((3 - i) <= lit ? Color(red: 0.98, green: 0.80, blue: 0.08) : Color.white.opacity(0.22))
+                                        .frame(width: 6, height: 6)
+                                }
+                            }
+                        }
+                        Text(upLine.text)
+                            .font(.system(size: isFullscreen ? 18 : 16, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                    }
+                    if !afterLine.isEmpty {
+                        Text(afterLine)
+                            .font(.system(size: isFullscreen ? 14 : 12.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.38))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                } else {
+                    let idx = activeIdx ?? 0
+                    let line = lrc.lines[idx]
+                    let lineStart = line.time
+                    let lineEnd = line.endTime ?? (idx + 1 < lrc.lines.count ? lrc.lines[idx + 1].time : (lineStart + 4.0))
+                    let nextLine = (idx + 1 < lrc.lines.count) ? lrc.lines[idx + 1].text : ""
+
+                    styledLyricText(
+                        text: line.text.isEmpty ? "♪" : line.text,
+                        lineStart: lineStart,
+                        lineEnd: lineEnd,
+                        notes: allNotes,
+                        fontSize: isFullscreen ? 19 : 17
+                    )
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.68)
+
+                    if !nextLine.isEmpty {
+                        Text(nextLine)
+                            .font(.system(size: isFullscreen ? 14 : 12.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.38))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                    }
+                }
+            } else if !phrases.isEmpty {
+                let activePhrase = phrases.first { now >= $0.startTime && now <= $0.endTime }
+                if let ap = activePhrase {
+                    Text("第 \(ap.index + 1) / \(phrases.count) 乐句")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(KTVTheme.neonCyan)
+                } else if let np = nextPhrase, audio.isRunning {
+                    Text("♪ 间奏 · \(max(1, Int(ceil(np.startTime - now))))s 后进唱 ♪")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(KTVTheme.neonCyan)
+                } else {
+                    Text("♪ 跟随音高条演唱 ♪")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(KTVTheme.neonCyan)
+                }
+                if let notice = lyricsNotice {
+                    Text(notice)
+                        .font(.caption2)
+                        .foregroundStyle(KTVTheme.neonGreen)
+                        .lineLimit(1)
+                }
+            } else {
+                Text("准备开始 K 歌跟唱")
+                    .font(.subheadline.bold())
+            }
+        }
+    }
+
+    private func styledLyricText(
+        text: String,
+        lineStart: Double,
+        lineEnd: Double,
+        notes: [NoteBlock],
+        fontSize: CGFloat
+    ) -> Text {
+        guard showExpressionCues || showBreathCues else {
+            return Text(text)
+                .font(.system(size: fontSize, weight: .bold))
+                .foregroundColor(.white)
+        }
+        let segments = VocalCueAnalyzer.buildStyledLyricSegments(
+            text: text,
+            lineStart: lineStart,
+            lineEnd: lineEnd,
+            notes: notes,
+            cueSheet: cueSheet
+        )
+        guard !segments.isEmpty else {
+            return Text(text).font(.system(size: fontSize, weight: .bold)).foregroundColor(.white)
+        }
+        var combined = Text("")
+        let purple = Color(red: 0.85, green: 0.71, blue: 1.0)
+        let warmOrange = Color(red: 0.99, green: 0.73, blue: 0.45)
+        let softCyan = Color(red: 0.73, green: 0.90, blue: 0.99)
+        for seg in segments {
+            switch seg.cue {
+            case .breath:
+                if showBreathCues {
+                    combined = combined + Text("💨")
+                        .font(.system(size: fontSize - 4, weight: .bold))
+                        .foregroundColor(KTVTheme.neonCyan)
+                } else {
+                    combined = combined + Text(" ")
+                }
+            case .falsetto:
+                if showExpressionCues {
+                    combined = combined + Text("\(seg.text)☁️")
+                        .font(.system(size: fontSize, weight: .bold))
+                        .foregroundColor(purple)
+                        .underline(true, color: purple.opacity(0.85))
+                } else {
+                    combined = combined + Text(seg.text).font(.system(size: fontSize, weight: .bold)).foregroundColor(.white)
+                }
+            case .strong:
+                if showExpressionCues {
+                    combined = combined + Text(seg.text)
+                        .font(.system(size: fontSize, weight: .black))
+                        .foregroundColor(warmOrange)
+                } else {
+                    combined = combined + Text(seg.text).font(.system(size: fontSize, weight: .bold)).foregroundColor(.white)
+                }
+            case .soft:
+                if showExpressionCues {
+                    combined = combined + Text("\(seg.text)💧")
+                        .font(.system(size: fontSize, weight: .semibold))
+                        .foregroundColor(softCyan)
+                } else {
+                    combined = combined + Text(seg.text).font(.system(size: fontSize, weight: .bold)).foregroundColor(.white)
+                }
+            case .normal:
+                combined = combined + Text(seg.text)
+                    .font(.system(size: fontSize, weight: .bold))
+                    .foregroundColor(.white)
+            }
+        }
+        return combined
     }
 
     private var progressBar: some View {
@@ -934,13 +1048,8 @@ struct SingStudioView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
 
-                if let lrc = lyrics, !lrc.lines.isEmpty {
-                    let activeIdx = lrc.activeLineIndex(at: audio.currentTime)
-                    let curLine = activeIdx.map { lrc.lines[$0].text } ?? "♪ 准备进唱 ♪"
-                    Text(curLine)
-                        .font(.title3.bold())
-                        .foregroundStyle(KTVTheme.accentGradient)
-                        .lineLimit(1)
+                if lyrics?.lines.isEmpty == false {
+                    compactCenteredLyricsContent(isFullscreen: true)
                         .padding(.horizontal, 14)
                 }
 

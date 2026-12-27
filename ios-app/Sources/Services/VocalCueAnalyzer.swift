@@ -34,6 +34,23 @@ public struct NoteVocalCue: Sendable, Hashable {
     public var hasVibrato: Bool
     public var slideKind: VocalSlideKind
     public var isPeakNote: Bool
+    public var isLongSoft: Bool
+
+    public init(
+        dynamicLevel: VocalDynamicLevel,
+        isFalsetto: Bool,
+        hasVibrato: Bool,
+        slideKind: VocalSlideKind,
+        isPeakNote: Bool,
+        isLongSoft: Bool = false
+    ) {
+        self.dynamicLevel = dynamicLevel
+        self.isFalsetto = isFalsetto
+        self.hasVibrato = hasVibrato
+        self.slideKind = slideKind
+        self.isPeakNote = isPeakNote
+        self.isLongSoft = isLongSoft
+    }
 
     /// 返回最核心的单个微标（避免画面杂乱重叠）
     public var primaryBadge: String? {
@@ -47,7 +64,27 @@ public struct NoteVocalCue: Sendable, Hashable {
         case .none: break
         }
         if dynamicLevel == .strong { return "🔥 强推" }
+        if dynamicLevel == .soft && isLongSoft { return "💧 柔唱" }
         return nil
+    }
+}
+
+/// 歌词行内词级唱法分段（用于居中歌词行直接标出具体哪个词是假声/强推/柔唱/气口）
+public enum LyricSegmentCue: Sendable, Hashable {
+    case normal
+    case falsetto
+    case strong
+    case soft
+    case breath
+}
+
+public struct StyledLyricSegment: Sendable, Hashable {
+    public let text: String
+    public let cue: LyricSegmentCue
+
+    public init(text: String, cue: LyricSegmentCue) {
+        self.text = text
+        self.cue = cue
     }
 }
 
@@ -98,8 +135,10 @@ public enum VocalCueAnalyzer {
         let softRms = percentile(sortedRms, 0.25)
 
         let sortedMidis = allNotes.map(\.midiPitch).sorted()
-        let highPitchThreshold = max(63.0, percentile(sortedMidis, 0.74))
+        let highPitchThreshold = max(62.0, percentile(sortedMidis, 0.70))
         let peakMidi = percentile(sortedMidis, 0.98)
+        let rmsSpread = max(4.0, strongRms - softRms)
+        let falsettoRmsCeiling = strongRms - max(2.8, rmsSpread * 0.42)
 
         // 2. 构建 10Hz 底部原唱强弱包络（直接映射 -54dB ... strongRms+4dB 到 0...1）
         let stepSec = 0.1
@@ -197,16 +236,16 @@ public enum VocalCueAnalyzer {
             }()
 
             let dyn: VocalDynamicLevel
-            if noteRms >= max(medianRms + 2.4, strongRms - 0.8) {
+            if noteRms >= max(medianRms + 2.0, strongRms - 0.8) {
                 dyn = .strong
-            } else if noteRms <= min(medianRms - 3.2, softRms + 0.6) {
+            } else if noteRms <= min(medianRms - 2.4, softRms + 0.8) {
                 dyn = .soft
             } else {
                 dyn = .mid
             }
 
             let isFalsetto = note.midiPitch >= highPitchThreshold &&
-                (noteRms <= strongRms - 5.0 || (dyn == .soft && noteRms <= medianRms - 2.2))
+                (noteRms <= falsettoRmsCeiling || (dyn == .soft && noteRms <= medianRms - 1.5))
 
             let hasVibrato = detectVibrato(in: seg, duration: note.endTime - note.startTime)
 
@@ -228,7 +267,8 @@ public enum VocalCueAnalyzer {
                 isFalsetto: isFalsetto,
                 hasVibrato: hasVibrato,
                 slideKind: slideKind,
-                isPeakNote: isPeak
+                isPeakNote: isPeak,
+                isLongSoft: (note.endTime - note.startTime) >= 0.22
             )
         }
 
@@ -302,6 +342,87 @@ public enum VocalCueAnalyzer {
         }
         guard s < hi else { return [] }
         return Array(frames[s..<hi])
+    }
+
+    /// 将该句歌词时间窗口内的 假声/强推/柔唱音符与句中气口 按时间比例精确映射到具体字词上
+    public static func buildStyledLyricSegments(
+        text: String,
+        lineStart: Double,
+        lineEnd: Double,
+        notes: [NoteBlock],
+        cueSheet: VocalCueSheet
+    ) -> [StyledLyricSegment] {
+        let chars = Array(text)
+        let n = chars.count
+        guard n > 0 else { return [] }
+        let span = max(0.35, lineEnd - lineStart)
+
+        var charCues = [LyricSegmentCue](repeating: .normal, count: n)
+        let lineNotes = notes.filter { $0.endTime > lineStart && $0.startTime < lineEnd }
+        for note in lineNotes {
+            guard let cue = cueSheet.noteCues[note.id] else { continue }
+            let mapped: LyricSegmentCue
+            if cue.isFalsetto {
+                mapped = .falsetto
+            } else if cue.dynamicLevel == .strong {
+                mapped = .strong
+            } else if cue.dynamicLevel == .soft && cue.isLongSoft {
+                mapped = .soft
+            } else {
+                continue
+            }
+            let f0 = max(0.0, min(1.0, (note.startTime - lineStart) / span))
+            let f1 = max(f0, min(1.0, (note.endTime - lineStart) / span))
+            let i0 = max(0, min(n - 1, Int(floor(f0 * Double(n)))))
+            let i1 = max(i0, min(n - 1, Int(ceil(f1 * Double(n))) - 1))
+            for idx in i0...i1 {
+                // 优先级：假声 > 强推 > 柔唱
+                if mapped == .falsetto || (mapped == .strong && charCues[idx] != .falsetto) || (mapped == .soft && charCues[idx] == .normal) {
+                    charCues[idx] = mapped
+                }
+            }
+        }
+
+        // 查找句中换气点（排除句首和句尾），优先吸附到附近空格处
+        var breathInsertIndices = Set<Int>()
+        for b in cueSheet.breathPoints {
+            guard b.time > lineStart + 0.35 && b.time < lineEnd - 0.35 else { continue }
+            let frac = (b.time - lineStart) / span
+            var idx = max(1, min(n - 1, Int((frac * Double(n)).rounded())))
+            for offset in [-1, 0, 1, -2, 2] {
+                let c = idx + offset
+                if c > 0 && c < n && (chars[c] == " " || chars[c] == "，" || chars[c] == ",") {
+                    idx = c
+                    break
+                }
+            }
+            breathInsertIndices.insert(idx)
+        }
+
+        var segments: [StyledLyricSegment] = []
+        var curText = ""
+        var curCue = charCues[0]
+        for i in 0..<n {
+            if breathInsertIndices.contains(i) {
+                if !curText.isEmpty {
+                    segments.append(StyledLyricSegment(text: curText, cue: curCue))
+                    curText = ""
+                }
+                segments.append(StyledLyricSegment(text: " 💨 ", cue: .breath))
+                if chars[i] == " " { continue }
+                curCue = charCues[i]
+            }
+            if charCues[i] != curCue && !curText.isEmpty {
+                segments.append(StyledLyricSegment(text: curText, cue: curCue))
+                curText = ""
+                curCue = charCues[i]
+            }
+            curText.append(chars[i])
+        }
+        if !curText.isEmpty {
+            segments.append(StyledLyricSegment(text: curText, cue: curCue))
+        }
+        return segments
     }
 
     private static func percentile(_ sorted: [Double], _ p: Double) -> Double {

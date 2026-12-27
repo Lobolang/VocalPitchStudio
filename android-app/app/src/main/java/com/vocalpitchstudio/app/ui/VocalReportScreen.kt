@@ -856,7 +856,24 @@ fun VocalReportScreen(
                                         VoiceDemoLabService.saveServerUrl(context, seedVcUrl)
                                         labStatus = "✓ 已保存服务地址"
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .padding(horizontal = 9.dp, vertical = 8.dp)
+                            )
+                            Text(
+                                "测试",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KTVColors.NeonGreen,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(KTVColors.NeonGreen.copy(alpha = 0.2f))
+                                    .clickable {
+                                        VoiceDemoLabService.saveServerUrl(context, seedVcUrl)
+                                        labStatus = "正在探测电脑服务…"
+                                        scope.launch {
+                                            labStatus = VoiceDemoLabService.pingServer(seedVcUrl)
+                                        }
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 8.dp)
                             )
                         }
 

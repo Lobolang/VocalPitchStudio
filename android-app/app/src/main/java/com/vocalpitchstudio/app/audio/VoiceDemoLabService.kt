@@ -51,6 +51,33 @@ object VoiceDemoLabService {
             .apply()
     }
 
+    suspend fun pingServer(serverBaseUrl: String): String = withContext(Dispatchers.IO) {
+        var base = serverBaseUrl.trim()
+        if (base.isEmpty()) return@withContext "请先填写电脑局域网地址（如 http://192.168.0.47:7865）"
+        if (!base.startsWith("http://") && !base.startsWith("https://")) base = "http://$base"
+        base = base.trimEnd('/')
+        try {
+            val conn = (URL("$base/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 5_000
+            }
+            val code = conn.responseCode
+            val body = runCatching { conn.inputStream.bufferedReader().readText() }.getOrDefault("")
+            conn.disconnect()
+            if (code in 200..299) {
+                val obj = runCatching { com.google.gson.JsonParser.parseString(body).asJsonObject }.getOrNull()
+                val gpu = obj?.get("gpu")?.takeIf { !it.isJsonNull }?.asString ?: "GPU"
+                val ready = obj?.get("seed_vc_ready")?.takeIf { !it.isJsonNull }?.asBoolean ?: true
+                if (ready) "✓ 已连通电脑服务（$gpu）" else "⚠ 已连上服务，但 Seed-VC 权重未初始化"
+            } else {
+                "服务响应异常 (HTTP $code)"
+            }
+        } catch (e: Exception) {
+            "未连上电脑：请确认已运行 start_seedvc_windows.bat 且手机与电脑在同一 Wi-Fi（${e.message ?: "连接超时"}）"
+        }
+    }
+
     suspend fun generateWithSeedVC(
         cacheDir: File,
         serverBaseUrl: String,

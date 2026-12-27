@@ -39,13 +39,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vocalpitchstudio.app.audio.AndroidRoutingMode
 import com.vocalpitchstudio.app.audio.AudioEngineController
+import com.vocalpitchstudio.app.audio.LyricSegmentCue
 import com.vocalpitchstudio.app.audio.ScoringConfig
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
 import com.vocalpitchstudio.app.audio.VocalCueAnalyzer
@@ -356,7 +361,7 @@ fun SingStudioScreen(
             }
         }
 
-        // 2. 同步滚动歌词卡（点击可弹出选句跳转进度）
+        // 2. 紧凑居中双行歌词卡（上行当前唱+词级假声/柔唱/强推/气口标注，下行居中半透明下一句，高度不变）
         GlassCard(
             modifier = Modifier
                 .fillMaxWidth()
@@ -366,56 +371,16 @@ fun SingStudioScreen(
                     }
                 }
         ) {
-            Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                val phrases = analysis?.phrases.orEmpty()
-                val inVocalPhrase = phrases.any { currentTime in (it.startTime - 0.5)..(it.endTime + 0.4) }
-                val nextPhrase = phrases.firstOrNull { it.startTime > currentTime + 0.5 }
-                val lrc = lyrics
-
-                if (lrc != null && lrc.lines.isNotEmpty()) {
-                    val activeIdx = lrc.activeLineIndex(currentTime)
-                    val cur = activeIdx?.let { lrc.lines[it].text } ?: ""
-                    val nxt = activeIdx?.let { lrc.lines.getOrNull(it + 1)?.text } ?: (lrc.lines.firstOrNull()?.text ?: "")
-
-                    if (!inVocalPhrase && isRunning) {
-                        val waitSec = nextPhrase?.let { kotlin.math.ceil(it.startTime - currentTime).toInt().coerceAtLeast(1) }
-                        Text(
-                            if (waitSec != null) "♪ 背景音乐间奏 · 无需跟唱 (${waitSec}s 后进唱) ♪" else "♪ 间奏 / 尾奏 · 无需跟唱 ♪",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = KTVColors.NeonCyan,
-                            textAlign = TextAlign.Center
-                        )
-                    } else {
-                        Text(
-                            if (cur.isBlank()) "♪ 准备进唱 ♪" else cur,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Black,
-                            color = KTVColors.NeonPink,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2
-                        )
-                    }
-                    if (nxt.isNotBlank()) {
-                        Text("下一句：$nxt", fontSize = 11.5.sp, color = Color.White.copy(alpha = 0.55f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                } else {
-                    val activePh = phrases.firstOrNull { currentTime in it.startTime..it.endTime }
-                    val waitSec = nextPhrase?.let { kotlin.math.ceil(it.startTime - currentTime).toInt().coerceAtLeast(1) }
-                    Text(
-                        when {
-                            activePh != null -> "第 ${activePh.index + 1} / ${phrases.size} 乐句 · 跟随蓝条演唱"
-                            isRunning && waitSec != null -> "♪ 背景音乐间奏 · 无需跟唱 (${waitSec}s 后进唱) ♪"
-                            else -> "♪ 跟随下方蓝色音高条演唱 ♪"
-                        },
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = KTVColors.NeonCyan,
-                        textAlign = TextAlign.Center
-                    )
-                    Text("未检测到文件内嵌歌词 · 可点右上角导入 .lrc", fontSize = 10.sp, color = KTVColors.TextSecondary)
-                }
-            }
+            CompactCenteredLyrics(
+                now = if (isDraggingProgress) dragProgressTime else currentTime,
+                isRunning = isRunning,
+                lyrics = lyrics,
+                analysis = analysis,
+                cueSheet = cueSheet,
+                showBreathCues = showBreathCues,
+                showExpressionCues = showExpressionCues,
+                isFullscreen = false
+            )
         }
 
         // 3. KTV 实时音高卷帘（高亮当前 Key + 自动追音 + 左右滑进度 + 一键全屏）
@@ -803,20 +768,19 @@ fun SingStudioScreen(
                     )
                 }
 
-                val lrc = lyrics
-                if (lrc != null && lrc.lines.isNotEmpty()) {
-                    val activeIdx = lrc.activeLineIndex(currentTime)
-                    val cur = activeIdx?.let { lrc.lines[it].text } ?: "♪ 准备进唱 ♪"
-                    Text(
-                        cur,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = KTVColors.NeonPink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
-                        textAlign = TextAlign.Center
-                    )
+                if (lyrics?.lines?.isNotEmpty() == true) {
+                    Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp)) {
+                        CompactCenteredLyrics(
+                            now = shownTimeFS,
+                            isRunning = isRunning,
+                            lyrics = lyrics,
+                            analysis = analysis,
+                            cueSheet = cueSheet,
+                            showBreathCues = showBreathCues,
+                            showExpressionCues = showExpressionCues,
+                            isFullscreen = true
+                        )
+                    }
                 }
 
                 PitchRollCanvas(
@@ -987,6 +951,162 @@ private fun ToggleChip(
             fontWeight = FontWeight.Bold,
             color = if (active) activeColor else Color.White.copy(alpha = 0.7f)
         )
+    }
+}
+
+@Composable
+private fun CompactCenteredLyrics(
+    now: Double,
+    isRunning: Boolean,
+    lyrics: LRCLyrics?,
+    analysis: ReferenceAnalysis?,
+    cueSheet: VocalCueSheet,
+    showBreathCues: Boolean,
+    showExpressionCues: Boolean,
+    isFullscreen: Boolean
+) {
+    val phrases = analysis?.phrases.orEmpty()
+    val allNotes = remember(analysis) { phrases.flatMap { it.notes } }
+    val inVocalPhrase = phrases.any { now in (it.startTime - 0.5)..(it.endTime + 0.4) }
+    val nextPhrase = phrases.firstOrNull { it.startTime > now + 0.5 }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        if (lyrics != null && lyrics.lines.isNotEmpty()) {
+            val activeIdx = lyrics.activeLineIndex(now)
+            val upIdx = lyrics.lines.indexOfFirst { it.time > now }
+            val showingIntro = !inVocalPhrase && isRunning && (activeIdx == null || (nextPhrase != null && (nextPhrase.startTime - now) > 1.2))
+
+            if (showingIntro && upIdx >= 0) {
+                val upLine = lyrics.lines[upIdx]
+                val afterLine = lyrics.lines.getOrNull(upIdx + 1)?.text.orEmpty()
+                val rem = (upLine.time - now).coerceAtLeast(0.0)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (rem <= 3.2) {
+                        val lit = kotlin.math.ceil(rem).toInt()
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            for (i in 0 until 3) {
+                                Box(
+                                    modifier = Modifier
+                                        .height(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if ((3 - i) <= lit) Color(0xFFFACC15) else Color.White.copy(alpha = 0.22f))
+                                        .padding(horizontal = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        upLine.text,
+                        fontSize = if (isFullscreen) 17.sp else 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White.copy(alpha = 0.92f),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (afterLine.isNotBlank()) {
+                    Text(
+                        afterLine,
+                        fontSize = if (isFullscreen) 13.5.sp else 12.sp,
+                        color = Color.White.copy(alpha = 0.38f),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                val idx = activeIdx ?: 0
+                val line = lyrics.lines[idx]
+                val lineStart = line.time
+                val lineEnd = line.endTime ?: lyrics.lines.getOrNull(idx + 1)?.time ?: (lineStart + 4.0)
+                val nextText = lyrics.lines.getOrNull(idx + 1)?.text.orEmpty()
+
+                val styled = remember(line.text, lineStart, lineEnd, showBreathCues, showExpressionCues, cueSheet) {
+                    val segs = VocalCueAnalyzer.buildStyledLyricSegments(
+                        text = line.text.ifBlank { "♪" },
+                        lineStart = lineStart,
+                        lineEnd = lineEnd,
+                        notes = allNotes,
+                        cueSheet = cueSheet
+                    )
+                    buildAnnotatedString {
+                        for (s in segs) {
+                            when (s.cue) {
+                                LyricSegmentCue.BREATH -> {
+                                    if (showBreathCues) {
+                                        withStyle(SpanStyle(color = KTVColors.NeonCyan, fontSize = 12.sp)) { append("💨") }
+                                    } else append(" ")
+                                }
+                                LyricSegmentCue.FALSETTO -> {
+                                    if (showExpressionCues) {
+                                        withStyle(SpanStyle(color = Color(0xFFD8B4FE), textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Bold)) {
+                                            append("${s.text}☁️")
+                                        }
+                                    } else append(s.text)
+                                }
+                                LyricSegmentCue.STRONG -> {
+                                    if (showExpressionCues) {
+                                        withStyle(SpanStyle(color = Color(0xFFFDBA74), fontWeight = FontWeight.Black)) { append(s.text) }
+                                    } else append(s.text)
+                                }
+                                LyricSegmentCue.SOFT -> {
+                                    if (showExpressionCues) {
+                                        withStyle(SpanStyle(color = Color(0xFFBAE6FD), fontWeight = FontWeight.SemiBold)) { append("${s.text}💧") }
+                                    } else append(s.text)
+                                }
+                                LyricSegmentCue.NORMAL -> append(s.text)
+                            }
+                        }
+                    }
+                }
+                val mainSize = when {
+                    line.text.length > 16 -> if (isFullscreen) 15.sp else 13.5.sp
+                    line.text.length > 12 -> if (isFullscreen) 16.5.sp else 15.sp
+                    else -> if (isFullscreen) 18.sp else 16.5.sp
+                }
+                Text(
+                    styled,
+                    fontSize = mainSize,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (nextText.isNotBlank()) {
+                    Text(
+                        nextText,
+                        fontSize = if (isFullscreen) 13.5.sp else 12.sp,
+                        color = Color.White.copy(alpha = 0.38f),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        } else {
+            val activePh = phrases.firstOrNull { now in it.startTime..it.endTime }
+            val waitSec = nextPhrase?.let { kotlin.math.ceil(it.startTime - now).toInt().coerceAtLeast(1) }
+            Text(
+                when {
+                    activePh != null -> "第 ${activePh.index + 1} / ${phrases.size} 乐句"
+                    isRunning && waitSec != null -> "♪ 间奏 · ${waitSec}s 后进唱 ♪"
+                    else -> "♪ 跟随音高条演唱 ♪"
+                },
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = KTVColors.NeonCyan,
+                textAlign = TextAlign.Center
+            )
+        }
     }
 }
 

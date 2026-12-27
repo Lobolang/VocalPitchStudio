@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import VocalPitchStudio
 
@@ -120,5 +121,101 @@ final class VocalCueAnalyzerTests: XCTestCase {
         XCTAssertEqual(parsed?.lines.count, 2)
         XCTAssertEqual(parsed?.lines.first?.text, "故事的小黄花")
         XCTAssertEqual(parsed?.lines.first?.time ?? 0, 29.26, accuracy: 0.01)
+    }
+
+    func testOfflineAutoTuneMixDecodesMono48kM4AWithoutErrorZero() throws {
+        let tmp = FileManager.default.temporaryDirectory
+        let m4aURL = tmp.appendingPathComponent("test_mono48k_\(UUID().uuidString).m4a")
+        let bgmURL = tmp.appendingPathComponent("test_bgm44k_\(UUID().uuidString).wav")
+        defer {
+            try? FileManager.default.removeItem(at: m4aURL)
+            try? FileManager.default.removeItem(at: bgmURL)
+        }
+
+        // 1. 写入真实单声道 48kHz AAC (.m4a)，精确复现 iPhone 临时干声格式
+        let monoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+        let m4aSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+        ]
+        do {
+            let m4aFile = try AVAudioFile(forWriting: m4aURL, settings: m4aSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let buf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: 24_000)!
+            buf.frameLength = 24_000
+            if let ch = buf.floatChannelData?[0] {
+                for i in 0..<24_000 { ch[i] = 0.35 * Float(sin(2.0 * .pi * 440.0 * Double(i) / 48_000.0)) }
+            }
+            try m4aFile.write(from: buf)
+        }
+
+        // 2. 写入真实立体声 44.1kHz WAV BGM
+        let stereoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44_100, channels: 2, interleaved: false)!
+        let wavSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 44_100,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        do {
+            let wavFile = try AVAudioFile(forWriting: bgmURL, settings: wavSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let buf = AVAudioPCMBuffer(pcmFormat: stereoFmt, frameCapacity: 22_050)!
+            buf.frameLength = 22_050
+            if let ch = buf.floatChannelData {
+                for i in 0..<22_050 {
+                    let v = 0.2 * Float(sin(2.0 * .pi * 220.0 * Double(i) / 44_100.0))
+                    ch[0][i] = v
+                    ch[1][i] = v
+                }
+            }
+            try wavFile.write(from: buf)
+        }
+
+        let uFrames = (0..<50).map { PitchFrame(time: Double($0) * 0.01, frequency: 440.0, midi: 69.0, confidence: 0.9, rmsDb: -18.0, isVoiced: true) }
+        let rFrames = (0..<50).map { PitchFrame(time: Double($0) * 0.01, frequency: PitchMath.midiToFreq(71.0), midi: 71.0, confidence: 0.9, rmsDb: -15.0, isVoiced: true) }
+
+        let demo = try VoiceDemoLabService.generateOfflineAutoTuneMix(
+            userVoiceURL: m4aURL,
+            accompanimentURL: bgmURL,
+            userFrames: uFrames,
+            referenceFrames: rFrames,
+            latencyMs: 30.0,
+            octaveShiftSemitones: 0
+        )
+        defer {
+            try? FileManager.default.removeItem(at: demo.vocalOnlyURL)
+            try? FileManager.default.removeItem(at: demo.fullMixURL)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: demo.fullMixURL.path))
+        let size = (try FileManager.default.attributesOfItem(atPath: demo.fullMixURL.path)[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertGreaterThan(size, 40_000)
+    }
+
+    func testWordLevelLyricCueMappingMarksFalsettoAndBreath() {
+        let n1 = NoteBlock(startTime: 1.0, endTime: 2.0, midiPitch: 64.0)
+        let n2 = NoteBlock(startTime: 2.6, endTime: 3.8, midiPitch: 74.0)
+        let cues = VocalCueSheet(
+            breathPoints: [BreathCue(time: 2.3, gapDuration: 0.6, isDeepBreath: true)],
+            noteCues: [
+                n1.id: NoteVocalCue(dynamicLevel: .strong, isFalsetto: false, hasVibrato: false, slideKind: .none, isPeakNote: false),
+                n2.id: NoteVocalCue(dynamicLevel: .soft, isFalsetto: true, hasVibrato: false, slideKind: .none, isPeakNote: false, isLongSoft: true),
+            ],
+            envelopeStepSec: 0.1,
+            envelope: [],
+            peakMidi: 74.0
+        )
+        let segs = VocalCueAnalyzer.buildStyledLyricSegments(
+            text: "看着尘埃 掉下来世界",
+            lineStart: 1.0,
+            lineEnd: 3.8,
+            notes: [n1, n2],
+            cueSheet: cues
+        )
+        XCTAssertTrue(segs.contains { $0.cue == .falsetto })
+        XCTAssertTrue(segs.contains { $0.cue == .strong })
+        XCTAssertTrue(segs.contains { $0.cue == .breath })
     }
 }

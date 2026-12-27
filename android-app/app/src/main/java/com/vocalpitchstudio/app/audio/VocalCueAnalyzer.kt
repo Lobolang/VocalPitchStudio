@@ -26,7 +26,8 @@ data class NoteVocalCue(
     val isFalsetto: Boolean,
     val hasVibrato: Boolean,
     val slideKind: VocalSlideKind,
-    val isPeakNote: Boolean
+    val isPeakNote: Boolean,
+    val isLongSoft: Boolean = false
 ) {
     val primaryBadge: String?
         get() = when {
@@ -37,9 +38,17 @@ data class NoteVocalCue(
             slideKind == VocalSlideKind.UP -> "↗️ 滑音"
             slideKind == VocalSlideKind.DOWN -> "↘️ 滑落"
             dynamicLevel == VocalDynamicLevel.STRONG -> "🔥 强推"
+            dynamicLevel == VocalDynamicLevel.SOFT && isLongSoft -> "💧 柔唱"
             else -> null
         }
 }
+
+enum class LyricSegmentCue { NORMAL, FALSETTO, STRONG, SOFT, BREATH }
+
+data class StyledLyricSegment(
+    val text: String,
+    val cue: LyricSegmentCue
+)
 
 data class VocalCueSheet(
     val breathPoints: List<BreathCue>,
@@ -84,8 +93,10 @@ object VocalCueAnalyzer {
         val softRms = percentile(sortedRms, 0.25)
 
         val sortedMidis = allNotes.map { it.midiPitch }.sorted()
-        val highPitchThreshold = max(63.0, percentile(sortedMidis, 0.74))
+        val highPitchThreshold = max(62.0, percentile(sortedMidis, 0.70))
         val peakMidi = percentile(sortedMidis, 0.98)
+        val rmsSpread = max(4.0, strongRms - softRms)
+        val falsettoRmsCeiling = strongRms - max(2.8, rmsSpread * 0.42)
 
         // 1. 10Hz 底部原唱强弱包络
         val stepSec = 0.1
@@ -170,12 +181,12 @@ object VocalCueAnalyzer {
                 s[s.size / 2]
             }
             val dyn = when {
-                noteRms >= max(medianRms + 2.4, strongRms - 0.8) -> VocalDynamicLevel.STRONG
-                noteRms <= min(medianRms - 3.2, softRms + 0.6) -> VocalDynamicLevel.SOFT
+                noteRms >= max(medianRms + 2.0, strongRms - 0.8) -> VocalDynamicLevel.STRONG
+                noteRms <= min(medianRms - 2.4, softRms + 0.8) -> VocalDynamicLevel.SOFT
                 else -> VocalDynamicLevel.MID
             }
             val isFalsetto = note.midiPitch >= highPitchThreshold &&
-                (noteRms <= strongRms - 5.0 || (dyn == VocalDynamicLevel.SOFT && noteRms <= medianRms - 2.2))
+                (noteRms <= falsettoRmsCeiling || (dyn == VocalDynamicLevel.SOFT && noteRms <= medianRms - 1.5))
             val hasVibrato = detectVibrato(seg, note.endTime - note.startTime)
             val key = VocalCueSheet.noteKey(note)
             val slide = if (runKeys.contains(key)) VocalSlideKind.RUN else detectSlide(seg, note.midiPitch)
@@ -189,7 +200,8 @@ object VocalCueAnalyzer {
                 isFalsetto = isFalsetto,
                 hasVibrato = hasVibrato,
                 slideKind = slide,
-                isPeakNote = isPeak
+                isPeakNote = isPeak,
+                isLongSoft = (note.endTime - note.startTime) >= 0.22
             )
         }
 
@@ -259,6 +271,83 @@ object VocalCueAnalyzer {
             if (frames[mid].time <= endT) lo = mid + 1 else hi = mid
         }
         return if (s < hi) frames.subList(s, hi) else emptyList()
+    }
+
+    /** 将该句歌词窗口内的 假声/强推/柔唱音符与句中气口 按时间比例映射到具体字词上 */
+    fun buildStyledLyricSegments(
+        text: String,
+        lineStart: Double,
+        lineEnd: Double,
+        notes: List<NoteBlock>,
+        cueSheet: VocalCueSheet
+    ): List<StyledLyricSegment> {
+        val n = text.length
+        if (n == 0) return emptyList()
+        val span = max(0.35, lineEnd - lineStart)
+
+        val charCues = Array(n) { LyricSegmentCue.NORMAL }
+        val lineNotes = notes.filter { it.endTime > lineStart && it.startTime < lineEnd }
+        for (note in lineNotes) {
+            val cue = cueSheet.noteCues[VocalCueSheet.noteKey(note)] ?: continue
+            val mapped = when {
+                cue.isFalsetto -> LyricSegmentCue.FALSETTO
+                cue.dynamicLevel == VocalDynamicLevel.STRONG -> LyricSegmentCue.STRONG
+                cue.dynamicLevel == VocalDynamicLevel.SOFT && cue.isLongSoft -> LyricSegmentCue.SOFT
+                else -> continue
+            }
+            val f0 = ((note.startTime - lineStart) / span).coerceIn(0.0, 1.0)
+            val f1 = ((note.endTime - lineStart) / span).coerceIn(f0, 1.0)
+            val i0 = kotlin.math.floor(f0 * n).toInt().coerceIn(0, n - 1)
+            val i1 = (ceil(f1 * n).toInt() - 1).coerceIn(i0, n - 1)
+            for (idx in i0..i1) {
+                if (mapped == LyricSegmentCue.FALSETTO ||
+                    (mapped == LyricSegmentCue.STRONG && charCues[idx] != LyricSegmentCue.FALSETTO) ||
+                    (mapped == LyricSegmentCue.SOFT && charCues[idx] == LyricSegmentCue.NORMAL)
+                ) {
+                    charCues[idx] = mapped
+                }
+            }
+        }
+
+        val breathIndices = HashSet<Int>()
+        for (b in cueSheet.breathPoints) {
+            if (b.time <= lineStart + 0.35 || b.time >= lineEnd - 0.35) continue
+            val frac = (b.time - lineStart) / span
+            var idx = (frac * n).roundToInt().coerceIn(1, n - 1)
+            for (off in intArrayOf(-1, 0, 1, -2, 2)) {
+                val c = idx + off
+                if (c in 1 until n && (text[c] == ' ' || text[c] == '，' || text[c] == ',')) {
+                    idx = c
+                    break
+                }
+            }
+            breathIndices.add(idx)
+        }
+
+        val out = ArrayList<StyledLyricSegment>()
+        val sb = StringBuilder()
+        var curCue = charCues[0]
+        for (i in 0 until n) {
+            if (breathIndices.contains(i)) {
+                if (sb.isNotEmpty()) {
+                    out.add(StyledLyricSegment(sb.toString(), curCue))
+                    sb.clear()
+                }
+                out.add(StyledLyricSegment(" 💨 ", LyricSegmentCue.BREATH))
+                if (text[i] == ' ') continue
+                curCue = charCues[i]
+            }
+            if (charCues[i] != curCue && sb.isNotEmpty()) {
+                out.add(StyledLyricSegment(sb.toString(), curCue))
+                sb.clear()
+                curCue = charCues[i]
+            }
+            sb.append(text[i])
+        }
+        if (sb.isNotEmpty()) {
+            out.add(StyledLyricSegment(sb.toString(), curCue))
+        }
+        return out
     }
 
     private fun percentile(sorted: List<Double>, p: Double): Double {

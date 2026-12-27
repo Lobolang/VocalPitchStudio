@@ -695,10 +695,24 @@ struct VocalReportView: View {
                             labStatusText = "✓ 已保存服务地址"
                         }
                         .font(.caption2.bold())
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 7)
                         .background(KTVTheme.neonCyan.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
                         .foregroundStyle(KTVTheme.neonCyan)
+
+                        Button("测试") {
+                            VoiceDemoLabService.savedServerURL = seedVCServerURL
+                            labStatusText = "正在探测电脑服务…"
+                            let addr = seedVCServerURL
+                            Task {
+                                labStatusText = await VoiceDemoLabService.pingServer(serverBaseURL: addr)
+                            }
+                        }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(KTVTheme.neonGreen.opacity(0.20), in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(KTVTheme.neonGreen)
                     }
 
                     HStack(spacing: 8) {

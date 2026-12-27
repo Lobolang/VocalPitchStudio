@@ -20,6 +20,29 @@ public enum VoiceDemoLabService {
         public let engineLabel: String
     }
 
+    /// 0. 测试电脑端 Seed-VC 服务连通性（GET /health，同时会触发 iOS 局域网授权弹窗）
+    public static func pingServer(serverBaseURL: String) async -> String {
+        var base = serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty { return "请先填写电脑局域网地址（如 http://192.168.0.47:7865）" }
+        if !base.hasPrefix("http://") && !base.hasPrefix("https://") { base = "http://" + base }
+        while base.hasSuffix("/") { base.removeLast() }
+        guard let url = URL(string: "\(base)/health") else { return "地址格式无效" }
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        req.httpMethod = "GET"
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let gpu = (obj["gpu"] as? String) ?? "GPU"
+                let ready = (obj["seed_vc_ready"] as? Bool) ?? true
+                return ready ? "✓ 已连通电脑服务（\(gpu)）" : "⚠ 已连上服务，但 Seed-VC 权重未初始化"
+            }
+            return "服务已响应但状态异常，请检查端口 7865"
+        } catch {
+            return "未连上电脑：请确认已运行 start_seedvc_windows.bat 且手机与电脑在同一 Wi-Fi（\(error.localizedDescription)）"
+        }
+    }
+
     /// 1. 真·100%原唱六维还原（Seed-VC AI 音色替换 + 原曲 BGM）
     public static func generateWithSeedVC(
         serverBaseURL: String,
@@ -345,42 +368,68 @@ public enum VoiceDemoLabService {
         try writeStereoFloatWav(left: outL, right: outR, sampleRate: targetRate, outputURL: outputURL)
     }
 
+    /// 安全读取任意声道/采样率音频（M4A AAC / WAV / MP3）为 44.1kHz 立体声 Float：
+    /// 按剩余帧精确边界读取 + 纯 Swift 声道展开与线性重采样，彻底根治 AVAudioFile EOF / AVAudioConverter error 0！
     private static func decodeStereoFloat(_ url: URL, targetRate: Double) throws -> ([Float], [Float]) {
-        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 2, interleaved: false)!
         let file = try AVAudioFile(forReading: url)
         let srcFmt = file.processingFormat
-        let converter = AVAudioConverter(from: srcFmt, to: targetFormat)!
-        let estOut = AVAudioFrameCount(Double(file.length) * (targetRate / srcFmt.sampleRate)) + 4096
-        var left: [Float] = []
-        var right: [Float] = []
-        left.reserveCapacity(Int(estOut))
-        right.reserveCapacity(Int(estOut))
+        let srcRate = srcFmt.sampleRate > 0 ? srcFmt.sampleRate : targetRate
+        let channels = Int(srcFmt.channelCount)
+        let totalFrames = file.length
+        guard totalFrames > 0, channels > 0 else { return ([], []) }
 
-        let inBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: 16_384)!
-        let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 16_384)!
-        while true {
-            inBuf.frameLength = 0
-            try file.read(into: inBuf)
-            if inBuf.frameLength == 0 { break }
-            var consumed = false
-            var convErr: NSError?
-            outBuf.frameLength = 0
-            let _ = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return inBuf
+        var rawL: [Float] = []
+        var rawR: [Float] = []
+        rawL.reserveCapacity(Int(totalFrames))
+        rawR.reserveCapacity(Int(totalFrames))
+
+        let chunkCap: AVAudioFrameCount = 16_384
+        guard let buf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: chunkCap) else {
+            throw NSError(domain: "VoiceDemoLab", code: -10, userInfo: [NSLocalizedDescriptionKey: "无法分配音频解码缓冲"])
+        }
+
+        while file.framePosition < totalFrames {
+            let remaining = totalFrames - file.framePosition
+            let toRead = AVAudioFrameCount(min(Int64(chunkCap), remaining))
+            if toRead == 0 { break }
+            buf.frameLength = 0
+            do {
+                try file.read(into: buf, frameCount: toRead)
+            } catch {
+                // AAC 文件末尾最后几帧偶发 EOF 异常时保留已解码的全部有效音频
+                if !rawL.isEmpty { break }
+                throw error
             }
-            if outBuf.frameLength > 0, let ch = outBuf.floatChannelData {
-                let n = Int(outBuf.frameLength)
-                left.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: n))
-                right.append(contentsOf: UnsafeBufferPointer(start: ch[1], count: n))
+            let got = Int(buf.frameLength)
+            if got == 0 { break }
+            if let ch = buf.floatChannelData {
+                let leftPtr = ch[0]
+                let rightPtr = channels >= 2 ? ch[1] : ch[0]
+                rawL.append(contentsOf: UnsafeBufferPointer(start: leftPtr, count: got))
+                rawR.append(contentsOf: UnsafeBufferPointer(start: rightPtr, count: got))
+            } else {
+                break
             }
         }
-        return (left, right)
+
+        if abs(srcRate - targetRate) < 1.0 || rawL.isEmpty {
+            return (rawL, rawR)
+        }
+
+        let srcCount = rawL.count
+        let dstCount = max(1, Int((Double(srcCount) * targetRate / srcRate).rounded()))
+        var outL = [Float](repeating: 0, count: dstCount)
+        var outR = [Float](repeating: 0, count: dstCount)
+        let ratio = srcRate / targetRate
+        for i in 0..<dstCount {
+            let sp = Double(i) * ratio
+            let i0 = min(srcCount - 1, max(0, Int(sp)))
+            let i1 = min(srcCount - 1, i0 + 1)
+            let frac = Float(sp - Double(i0))
+            outL[i] = rawL[i0] * (1.0 - frac) + rawL[i1] * frac
+            outR[i] = rawR[i0] * (1.0 - frac) + rawR[i1] * frac
+        }
+        return (outL, outR)
     }
 
     private static func writeStereoFloatWav(left: [Float], right: [Float], sampleRate: Double, outputURL: URL) throws {

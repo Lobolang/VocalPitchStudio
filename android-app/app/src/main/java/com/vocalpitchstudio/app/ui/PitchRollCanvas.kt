@@ -522,6 +522,7 @@ fun PitchRollCanvas(
                                 cue.isFalsetto -> android.graphics.Color.argb(230, 126, 34, 206)
                                 cue.isPeakNote -> android.graphics.Color.argb(230, 219, 39, 119)
                                 cue.hasVibrato || cue.slideKind != VocalSlideKind.NONE -> android.graphics.Color.argb(230, 14, 116, 144)
+                                cue.dynamicLevel == VocalDynamicLevel.SOFT -> android.graphics.Color.argb(230, 3, 105, 161)
                                 else -> android.graphics.Color.argb(230, 194, 65, 12)
                             }
                             drawContext.canvas.nativeCanvas.drawRoundRect(bRect, 7.5f * density, 7.5f * density, pillPaint)
