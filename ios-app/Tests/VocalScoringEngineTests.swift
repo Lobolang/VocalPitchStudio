@@ -344,11 +344,16 @@ final class VocalScoringEngineTests: XCTestCase {
 
         // 1. 合唱三度/五度和声 + 低音贝斯串扰（复现《爱错》D#4 掉 D#2 -2400¢ 与 G#3 掉 G#2 -1200¢）：SWIPE+MPM 必须锁主唱基频！
         let lead1 = 311.13 // D#4
+        let twoPi = 2.0 * Double.pi
         var chorusSamples = [Float](repeating: 0, count: n)
         for i in 0..<n {
-            let t = Double(i) / sr
-            let v = 0.8 * sin(2 * .pi * lead1 * t) + 0.7 * sin(2 * .pi * 2 * lead1 * t) + 0.45 * sin(2 * .pi * 3 * lead1 * t)
-                + 0.4 * sin(2 * .pi * 392.0 * t) + 0.3 * sin(2 * .pi * 784.0 * t) + 0.4 * sin(2 * .pi * 80.0 * t)
+            let wt = twoPi * Double(i) / sr
+            var v = 0.8 * sin(lead1 * wt)
+            v += 0.7 * sin(2.0 * lead1 * wt)
+            v += 0.45 * sin(3.0 * lead1 * wt)
+            v += 0.4 * sin(392.0 * wt)
+            v += 0.3 * sin(784.0 * wt)
+            v += 0.4 * sin(80.0 * wt)
             chorusSamples[i] = Float(v * 0.25)
         }
         let fr1 = tracker.detectSingleFrame(samples: chorusSamples, sampleRate: sr, timestamp: 0)
@@ -358,9 +363,12 @@ final class VocalScoringEngineTests: XCTestCase {
         let lead2 = 207.65 // G#3
         var fifthSamples = [Float](repeating: 0, count: n)
         for i in 0..<n {
-            let t = Double(i) / sr
-            let v = 0.75 * sin(2 * .pi * lead2 * t) + 0.85 * sin(2 * .pi * 2 * lead2 * t) + 0.5 * sin(2 * .pi * 3 * lead2 * t)
-                + 0.38 * sin(2 * .pi * 311.13 * t) + 0.3 * sin(2 * .pi * 622.25 * t)
+            let wt = twoPi * Double(i) / sr
+            var v = 0.75 * sin(lead2 * wt)
+            v += 0.85 * sin(2.0 * lead2 * wt)
+            v += 0.5 * sin(3.0 * lead2 * wt)
+            v += 0.38 * sin(311.13 * wt)
+            v += 0.3 * sin(622.25 * wt)
             fifthSamples[i] = Float(v * 0.25)
         }
         let fr2 = tracker.detectSingleFrame(samples: fifthSamples, sampleRate: sr, timestamp: 0)
