@@ -74,6 +74,7 @@ public final class AudioEngineManager {
     private var vocalGuideFile: AVAudioFile?
     private var tempReviewFile: AVAudioFile?
     private let pauseFlag = AtomicPauseFlag()
+    private let speakerLevelMonitor = AtomicSpeakerLevel()
 
     // 练声仪临时回放播放器（仅存 tmp 目录，退出或新录自动物理删除）
     private var liveTempRecordingURL: URL {
@@ -123,27 +124,32 @@ public final class AudioEngineManager {
         refreshDynamicMicGate()
     }
 
-    /// 按当前外放输出音量动态调整收音底噪门限（绝不启用会抹掉长音/准音的通话降噪！）
+    /// 按当前外放输出音量动态调整收音门限（外放防串音模式结合实时扬声器电平追踪，不唱不跳线，唱稳不断线！）
     private func refreshDynamicMicGate() {
         guard isPlayingSong else { return }
-        let outVol: Float = max(
-            isAccompanimentEnabled ? accompanimentVolume : 0.0,
-            isGuideVocalEnabled ? guideVocalVolume : 0.0
-        )
-        let micGate: Double
         if routingMode == .headphoneMeasurement {
-            micGate = -55.0
+            pitchTracker = RealtimePitchTracker(
+                frameSize: 2048,
+                minFrequency: 60.0,
+                maxFrequency: 1350.0,
+                clarityThreshold: 0.44,
+                rmsDbThreshold: -54.0
+            )
         } else {
-            // 外放音量越低（如 25%）门限越灵敏（-52 dB），外放满格时温和抬至 -44 dB 兼顾防串音与灵敏度
-            micGate = -54.0 + Double(outVol) * 10.0
+            let outVol: Float = max(
+                isAccompanimentEnabled ? accompanimentVolume : 0.0,
+                isGuideVocalEnabled ? guideVocalVolume : 0.0
+            )
+            // 外放模式下拦截 95Hz 以下喇叭低音鼓串音 + 提高多乐器清晰度门限至 0.60
+            let baseGate = -37.0 + Double(outVol) * 7.0
+            pitchTracker = RealtimePitchTracker(
+                frameSize: 2048,
+                minFrequency: 95.0,
+                maxFrequency: 1350.0,
+                clarityThreshold: 0.60,
+                rmsDbThreshold: baseGate
+            )
         }
-        pitchTracker = RealtimePitchTracker(
-            frameSize: 2048,
-            minFrequency: 60.0,
-            maxFrequency: 1350.0,
-            clarityThreshold: routingMode == .headphoneMeasurement ? 0.44 : 0.46,
-            rmsDbThreshold: micGate
-        )
     }
 
     private func updateTimePitchNodes() {
@@ -199,14 +205,14 @@ public final class AudioEngineManager {
         let outVol: Float = forPlayback
             ? max(isAccompanimentEnabled ? accompanimentVolume : 0.0, isGuideVocalEnabled ? guideVocalVolume : 0.0)
             : 0.0
-        let micGate: Double = (!forPlayback || routingMode == .headphoneMeasurement)
-            ? -55.0
-            : (-54.0 + Double(outVol) * 10.0)
-        let clarity: Double = (!forPlayback || routingMode == .headphoneMeasurement) ? 0.44 : 0.46
+        let isSpeakerPlay = forPlayback && routingMode == .speakerAEC
+        let micGate: Double = isSpeakerPlay ? (-37.0 + Double(outVol) * 7.0) : -54.0
+        let clarity: Double = isSpeakerPlay ? 0.60 : 0.44
+        let minFreq: Double = isSpeakerPlay ? 95.0 : 60.0
 
         pitchTracker = RealtimePitchTracker(
             frameSize: 2048,
-            minFrequency: 60.0,
+            minFrequency: minFreq,
             maxFrequency: 1350.0,
             clarityThreshold: clarity,
             rmsDbThreshold: micGate
@@ -404,6 +410,7 @@ public final class AudioEngineManager {
             engine.connect(playbackMixer, to: engine.mainMixerNode, format: nil)
 
             installMicrophoneTap(tempRecordingURL: tempRecordingURL)
+            installSpeakerOutputMonitorTap()
             updateVolumes()
             updateTimePitchNodes()
 
@@ -532,7 +539,9 @@ public final class AudioEngineManager {
 
         if isRunning {
             engine.inputNode.removeTap(onBus: 0)
+            playbackMixer.removeTap(onBus: 0)
         }
+        speakerLevelMonitor.reset()
         accompanimentPlayer.stop()
         vocalGuidePlayer.stop()
         engine.stop()
@@ -642,10 +651,14 @@ public final class AudioEngineManager {
             }
             lastFrameTimestamp = rawTime
 
+            let spkFloor: Double = (isPlayingSong && routingMode == .speakerAEC)
+                ? max(-37.0, speakerLevelMonitor.get() - 7.5)
+                : -90.0
             let frame = pitchTracker.processRealtimeFrame(
                 samples: window,
                 sampleRate: sampleRate,
-                timestamp: rawTime
+                timestamp: rawTime,
+                dynamicRmsFloorDb: spkFloor
             )
             batch.append(frame)
         }
@@ -663,6 +676,31 @@ public final class AudioEngineManager {
         livePitchHistory.append(contentsOf: batch)
         if let cb = onPitchFrameCallback {
             for fr in batch { cb(fr) }
+        }
+    }
+
+    /// 实时追踪外放混音总线输出电平（毫秒级快攻 + 200ms 房间余音缓释），用于外放防串音动态抬高门槛
+    private func installSpeakerOutputMonitorTap() {
+        playbackMixer.removeTap(onBus: 0)
+        speakerLevelMonitor.reset()
+        let monitor = speakerLevelMonitor
+        playbackMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+            guard let ch = buffer.floatChannelData?[0] else { return }
+            let n = Int(buffer.frameLength)
+            guard n > 0 else { return }
+            var sumSq: Double = 0
+            let step = max(1, n / 256)
+            var count = 0
+            var i = 0
+            while i < n {
+                let s = Double(ch[i])
+                sumSq += s * s
+                count += 1
+                i += step
+            }
+            let rms = sqrt(sumSq / Double(max(1, count)) + 1e-12)
+            let db = 20.0 * log10(rms + 1e-12)
+            monitor.update(db)
         }
     }
 
@@ -693,6 +731,35 @@ public final class AudioEngineManager {
                 }
             }
         }
+    }
+}
+
+private final class AtomicSpeakerLevel: @unchecked Sendable {
+    private let lock = NSLock()
+    private var smoothedDb: Double = -90.0
+
+    func update(_ db: Double) {
+        lock.lock()
+        // 快攻慢释：外放突然响起立刻抬升门槛，音乐停顿后平滑回落以覆盖房间回声尾音
+        if db > smoothedDb {
+            smoothedDb = smoothedDb * 0.35 + db * 0.65
+        } else {
+            smoothedDb = smoothedDb * 0.86 + db * 0.14
+        }
+        lock.unlock()
+    }
+
+    func get() -> Double {
+        lock.lock()
+        let v = smoothedDb
+        lock.unlock()
+        return v
+    }
+
+    func reset() {
+        lock.lock()
+        smoothedDb = -90.0
+        lock.unlock()
     }
 }
 

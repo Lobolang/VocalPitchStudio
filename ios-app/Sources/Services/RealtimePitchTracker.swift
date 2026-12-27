@@ -54,20 +54,23 @@ public final class RealtimePitchTracker {
         recentMidis.removeAll(keepingCapacity: true)
     }
 
-    /// 分析单帧 PCM 样本并应用实时平滑状态（v1.9 灵敏续音保护：稳音/弱音/假声绝不中途断录）
+    /// 分析单帧 PCM 样本并应用实时平滑状态（支持动态防串音门限 + 续音滞回保护：稳音/弱音/假声绝不中途断录）
     public func processRealtimeFrame(
         samples: [Float],
         sampleRate: Double,
-        timestamp: Double
+        timestamp: Double,
+        dynamicRmsFloorDb: Double = -90.0
     ) -> PitchFrame {
-        let isContinuing = (prevMidi != nil && unvoicedGap <= 10)
+        let isContinuing = (prevMidi != nil && unvoicedGap <= 8)
+        let activeFloor = max(rmsDbThreshold, dynamicRmsFloorDb)
         var frame = detectSingleFrame(
             samples: samples,
             sampleRate: sampleRate,
             timestamp: timestamp,
             hintMidi: isContinuing ? prevMidi : nil,
-            clarityBonus: isContinuing ? -0.11 : 0.0,
-            rmsBonusDb: isContinuing ? -7.0 : 0.0
+            clarityBonus: isContinuing ? -0.12 : 0.0,
+            rmsBonusDb: isContinuing ? -5.0 : 0.0,
+            overrideRmsThreshold: activeFloor
         )
 
         if !frame.isVoiced || frame.midi <= 0 {
@@ -115,7 +118,8 @@ public final class RealtimePitchTracker {
         timestamp: Double,
         hintMidi: Double? = nil,
         clarityBonus: Double = 0.0,
-        rmsBonusDb: Double = 0.0
+        rmsBonusDb: Double = 0.0,
+        overrideRmsThreshold: Double? = nil
     ) -> PitchFrame {
         let n = min(samples.count, frameSize)
         guard n >= 256 else {
@@ -143,7 +147,8 @@ public final class RealtimePitchTracker {
         let rms = sqrt(Double(meanSquare) + 1e-12)
         let rmsDb = 20.0 * log10(rms + 1e-12)
 
-        let effectiveRmsGate = rmsDbThreshold + rmsBonusDb
+        let baseGate = overrideRmsThreshold ?? rmsDbThreshold
+        let effectiveRmsGate = baseGate + rmsBonusDb
         if rmsDb < effectiveRmsGate {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: rmsDb, isVoiced: false)
         }

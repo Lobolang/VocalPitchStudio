@@ -119,7 +119,7 @@ public enum VoiceDemoLabService {
         return GeneratedDemo(vocalOnlyURL: vocalURL, fullMixURL: mixURL, engineLabel: "100%还原(AI音色)")
     }
 
-    /// 2. 手机纯离线百万修音版（逐帧音准对齐原唱 + 延迟对齐 + 强弱包络贴合 + 立体声混响 + 混入原曲 BGM）
+    /// 2. 手机纯离线百万修音版（内存直混不二次解码、按实唱时长裁剪，0.5 秒出声 + 立体声混响 + 混入原曲 BGM）
     public static func generateOfflineAutoTuneMix(
         userVoiceURL: URL,
         accompanimentURL: URL,
@@ -131,6 +131,9 @@ public enum VoiceDemoLabService {
         let targetRate = 44_100.0
         let (rawL, rawR) = try decodeStereoFloat(userVoiceURL, targetRate: targetRate)
         let monoCount = rawL.count
+        guard monoCount > 1000 else {
+            throw NSError(domain: "VoiceDemoLab", code: -11, userInfo: [NSLocalizedDescriptionKey: "未检测到有效录音内容，请唱完几句后再点击离线修音"])
+        }
         var mono = [Float](repeating: 0, count: monoCount)
         for i in 0..<monoCount {
             mono[i] = 0.5 * (rawL[i] + rawR[i])
@@ -149,15 +152,27 @@ public enum VoiceDemoLabService {
         let vocalURL = tmpDir.appendingPathComponent("vps_lab_tuned_vocal_\(UUID().uuidString).wav")
         try writeStereoFloatWav(left: tunedL, right: tunedR, sampleRate: targetRate, outputURL: vocalURL)
 
+        // 只解码与实唱等长（+2s尾音）的伴奏并直接在内存混音，彻底告别 4 分钟全曲卡顿与二次解码！
+        let maxBgmSamples = monoCount + Int(targetRate * 2.0)
+        let (bgmL, bgmR) = try decodeStereoFloat(accompanimentURL, targetRate: targetRate, maxOutputSamples: maxBgmSamples)
+        let totalSamples = max(tunedL.count, bgmL.count)
+        let offsetSamples = Int(((-latencyMs / 1000.0) * targetRate).rounded())
+        var outL = [Float](repeating: 0, count: totalSamples)
+        var outR = [Float](repeating: 0, count: totalSamples)
+        for i in 0..<totalSamples {
+            var l: Float = i < bgmL.count ? bgmL[i] * 0.76 : 0
+            var r: Float = i < bgmR.count ? bgmR[i] * 0.76 : 0
+            let vi = i - offsetSamples
+            if vi >= 0 && vi < tunedL.count {
+                l += tunedL[vi] * 1.15
+                r += tunedR[vi] * 1.15
+            }
+            outL[i] = l
+            outR[i] = r
+        }
+
         let mixURL = tmpDir.appendingPathComponent("vps_lab_tuned_mix_\(UUID().uuidString).wav")
-        try mixTracksToWav(
-            vocalURL: vocalURL,
-            bgmURL: accompanimentURL,
-            vocalOffsetSec: -latencyMs / 1000.0,
-            vocalGain: 1.12,
-            bgmGain: 0.76,
-            outputURL: mixURL
-        )
+        try writeStereoFloatWav(left: outL, right: outR, sampleRate: targetRate, outputURL: mixURL)
         return GeneratedDemo(vocalOnlyURL: vocalURL, fullMixURL: mixURL, engineLabel: "离线修音版")
     }
 
@@ -370,26 +385,32 @@ public enum VoiceDemoLabService {
 
     /// 安全读取任意声道/采样率音频（M4A AAC / WAV / MP3）为 44.1kHz 立体声 Float：
     /// 按剩余帧精确边界读取 + 纯 Swift 声道展开与线性重采样，彻底根治 AVAudioFile EOF / AVAudioConverter error 0！
-    private static func decodeStereoFloat(_ url: URL, targetRate: Double) throws -> ([Float], [Float]) {
+    private static func decodeStereoFloat(_ url: URL, targetRate: Double, maxOutputSamples: Int? = nil) throws -> ([Float], [Float]) {
         let file = try AVAudioFile(forReading: url)
         let srcFmt = file.processingFormat
         let srcRate = srcFmt.sampleRate > 0 ? srcFmt.sampleRate : targetRate
         let channels = Int(srcFmt.channelCount)
-        let totalFrames = file.length
-        guard totalFrames > 0, channels > 0 else { return ([], []) }
+        let maxSrcFrames: Int64
+        if let maxOut = maxOutputSamples {
+            let needSrc = Int64(ceil(Double(maxOut) * srcRate / targetRate)) + 1024
+            maxSrcFrames = min(file.length, needSrc)
+        } else {
+            maxSrcFrames = file.length
+        }
+        guard maxSrcFrames > 0, channels > 0 else { return ([], []) }
 
         var rawL: [Float] = []
         var rawR: [Float] = []
-        rawL.reserveCapacity(Int(totalFrames))
-        rawR.reserveCapacity(Int(totalFrames))
+        rawL.reserveCapacity(Int(maxSrcFrames))
+        rawR.reserveCapacity(Int(maxSrcFrames))
 
         let chunkCap: AVAudioFrameCount = 16_384
         guard let buf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: chunkCap) else {
             throw NSError(domain: "VoiceDemoLab", code: -10, userInfo: [NSLocalizedDescriptionKey: "无法分配音频解码缓冲"])
         }
 
-        while file.framePosition < totalFrames {
-            let remaining = totalFrames - file.framePosition
+        while file.framePosition < maxSrcFrames {
+            let remaining = maxSrcFrames - file.framePosition
             let toRead = AVAudioFrameCount(min(Int64(chunkCap), remaining))
             if toRead == 0 { break }
             buf.frameLength = 0

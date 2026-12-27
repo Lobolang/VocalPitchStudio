@@ -694,6 +694,7 @@ struct VocalReportView: View {
                             VoiceDemoLabService.savedServerURL = seedVCServerURL
                             labStatusText = "✓ 已保存服务地址"
                         }
+                        .buttonStyle(.plain)
                         .font(.caption2.bold())
                         .padding(.horizontal, 9)
                         .padding(.vertical, 7)
@@ -708,6 +709,7 @@ struct VocalReportView: View {
                                 labStatusText = await VoiceDemoLabService.pingServer(serverBaseURL: addr)
                             }
                         }
+                        .buttonStyle(.plain)
                         .font(.caption2.bold())
                         .padding(.horizontal, 9)
                         .padding(.vertical, 7)
@@ -715,44 +717,54 @@ struct VocalReportView: View {
                         .foregroundStyle(KTVTheme.neonGreen)
                     }
 
+                    if let status = labStatusText {
+                        Text(status)
+                            .font(.caption2.bold())
+                            .foregroundStyle(status.hasPrefix("✓") ? KTVTheme.neonGreen : KTVTheme.neonAmber)
+                    }
+
                     HStack(spacing: 8) {
                         Button {
                             runSeedVCDemo()
                         } label: {
-                            Text(isGeneratingDemo ? "生成中…" : "✨ AI音色替换+BGM")
-                                .font(.caption2.bold())
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(KTVTheme.neonPink.opacity(0.24), in: RoundedRectangle(cornerRadius: 9))
-                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(KTVTheme.neonPink.opacity(0.55), lineWidth: 0.9))
-                                .foregroundStyle(KTVTheme.neonPink)
+                            HStack(spacing: 5) {
+                                if isGeneratingDemo { ProgressView().scaleEffect(0.7).tint(KTVTheme.neonPink) }
+                                Text(isGeneratingDemo ? "处理中…" : "✨ AI音色替换+BGM")
+                            }
+                            .font(.caption2.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(KTVTheme.neonPink.opacity(0.24), in: RoundedRectangle(cornerRadius: 9))
+                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(KTVTheme.neonPink.opacity(0.55), lineWidth: 0.9))
+                            .foregroundStyle(KTVTheme.neonPink)
+                            .opacity(hasTempUserAudio ? 1.0 : 0.45)
                         }
-                        .disabled(isGeneratingDemo || !hasTempUserAudio || originalVocalsURL == nil || accompanimentAudioURL == nil)
+                        .buttonStyle(.plain)
+                        .disabled(isGeneratingDemo)
 
                         Button {
                             runOfflineMixDemo()
                         } label: {
-                            Text("🎛 离线修音+BGM")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(KTVTheme.neonCyan.opacity(0.20), in: RoundedRectangle(cornerRadius: 9))
-                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.9))
-                                .foregroundStyle(KTVTheme.neonCyan)
+                            HStack(spacing: 5) {
+                                if isGeneratingDemo { ProgressView().scaleEffect(0.7).tint(KTVTheme.neonCyan) }
+                                Text(isGeneratingDemo ? "修音中…" : "🎛 离线修音+BGM")
+                            }
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
+                            .background(KTVTheme.neonCyan.opacity(0.20), in: RoundedRectangle(cornerRadius: 9))
+                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.9))
+                            .foregroundStyle(KTVTheme.neonCyan)
+                            .opacity(hasTempUserAudio ? 1.0 : 0.45)
                         }
-                        .disabled(isGeneratingDemo || !hasTempUserAudio || accompanimentAudioURL == nil)
+                        .buttonStyle(.plain)
+                        .disabled(isGeneratingDemo)
                     }
 
                     if !hasTempUserAudio {
-                        Text("历史报告不保留干声，请重新唱完一曲后在当次报告里体验。")
+                        Text("历史报告不保留干声，请唱完一曲后在当次报告体验。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                    }
-
-                    if let status = labStatusText {
-                        Text(status)
-                            .font(.caption2)
-                            .foregroundStyle(KTVTheme.neonAmber)
                     }
 
                     if let demo = generatedDemo {
@@ -795,7 +807,14 @@ struct VocalReportView: View {
     }
 
     private func runSeedVCDemo() {
-        guard let uURL = tempUserAudioURL, let vURL = originalVocalsURL, let bURL = accompanimentAudioURL else { return }
+        guard hasTempUserAudio, let uURL = tempUserAudioURL else {
+            labStatusText = "历史报告不保留干声，请重新唱完一曲后在当次报告里体验。"
+            return
+        }
+        guard let vURL = originalVocalsURL, let bURL = accompanimentAudioURL else {
+            labStatusText = "该歌曲缺少分离后的原唱/伴奏文件，请在曲库重新分离。"
+            return
+        }
         VoiceDemoLabService.savedServerURL = seedVCServerURL
         pausePlayback()
         stopDemoPlayback()
@@ -813,7 +832,8 @@ struct VocalReportView: View {
                     Task { @MainActor in labStatusText = msg }
                 }
                 generatedDemo = res
-                labStatusText = "✓ 生成完成（退出报告自动清理临时音频）"
+                labStatusText = "✓ 生成完成，已自动开始播放（退出报告自动清理）"
+                toggleDemoPlayback(res)
             } catch {
                 labStatusText = error.localizedDescription
             }
@@ -822,7 +842,14 @@ struct VocalReportView: View {
     }
 
     private func runOfflineMixDemo() {
-        guard let uURL = tempUserAudioURL, let bURL = accompanimentAudioURL else { return }
+        guard hasTempUserAudio, let uURL = tempUserAudioURL else {
+            labStatusText = "历史报告不保留干声，请重新唱完一曲后在当次报告里体验。"
+            return
+        }
+        guard let bURL = accompanimentAudioURL else {
+            labStatusText = "该歌曲缺少伴奏文件，无法离线混音。"
+            return
+        }
         pausePlayback()
         stopDemoPlayback()
         isGeneratingDemo = true
@@ -843,8 +870,9 @@ struct VocalReportView: View {
                 )
                 await MainActor.run {
                     generatedDemo = res
-                    labStatusText = "✓ 已生成手机离线百万修音版（含 BGM，退出自动清理）"
+                    labStatusText = "✓ 已生成并自动开始播放：离线修音版（含BGM）"
                     isGeneratingDemo = false
+                    toggleDemoPlayback(res)
                 }
             } catch {
                 await MainActor.run {

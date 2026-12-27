@@ -925,9 +925,17 @@ fun VocalReportScreen(
                                     .clip(RoundedCornerShape(9.dp))
                                     .background(KTVColors.NeonCyan.copy(alpha = 0.20f))
                                     .border(0.9.dp, KTVColors.NeonCyan.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
-                                    .clickable(enabled = !isGeneratingDemo && hasTempMine && accBgmFile != null) {
-                                        val uFile = tempUserWavFile ?: return@clickable
-                                        val bFile = accBgmFile ?: return@clickable
+                                    .clickable(enabled = !isGeneratingDemo) {
+                                        val uFile = tempUserWavFile?.takeIf { it.exists() }
+                                        val bFile = accBgmFile
+                                        if (uFile == null) {
+                                            labStatus = "历史报告不保留干声，请唱完一曲后在当次报告体验。"
+                                            return@clickable
+                                        }
+                                        if (bFile == null) {
+                                            labStatus = "该歌曲缺少伴奏文件，无法离线混音。"
+                                            return@clickable
+                                        }
                                         pausePlayback()
                                         runCatching { demoPlayer?.stop(); demoPlayer?.release() }
                                         demoPlayer = null
@@ -947,7 +955,7 @@ fun VocalReportScreen(
                                                 )
                                             }.onSuccess { res ->
                                                 generatedDemo = res
-                                                labStatus = "✓ 已生成手机离线百万修音版（含 BGM，退出自动清理）"
+                                                labStatus = "✓ 已生成离线修音版（点下方播放按钮试听）"
                                             }.onFailure { err ->
                                                 labStatus = "离线修音失败：${err.message}"
                                             }
@@ -957,7 +965,7 @@ fun VocalReportScreen(
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("🎛 离线修音+BGM", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                                Text(if (isGeneratingDemo) "修音中…" else "🎛 离线修音+BGM", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
                             }
                         }
 

@@ -169,6 +169,7 @@ object VoiceDemoLabService {
     ): GeneratedDemo = withContext(Dispatchers.IO) {
         val raw = readWavStereo44k(userVoiceFile)
         val n = raw.first.size
+        if (n < 1000) throw IllegalStateException("未检测到有效录音内容，请唱完几句后再点击离线修音")
         val mono = FloatArray(n) { i -> 0.5f * (raw.first[i] + raw.second[i]) }
 
         val (tunedL, tunedR) = processOfflineAutoTuneVocal(
@@ -183,15 +184,26 @@ object VoiceDemoLabService {
         val vocalOut = File(cacheDir, "vps_lab_tuned_vocal_${UUID.randomUUID()}.wav")
         writeStereoWav44k(tunedL, tunedR, vocalOut)
 
+        val bgm = readWavStereo44k(accompanimentFile)
+        val limit = min(bgm.first.size, n + 44_100 * 2)
+        val totalFrames = max(tunedL.size, limit)
+        val offsetFrames = ((-latencyMs / 1000.0) * 44_100.0).roundToInt()
+        val outL = FloatArray(totalFrames)
+        val outR = FloatArray(totalFrames)
+        for (i in 0 until totalFrames) {
+            var l = if (i < limit) bgm.first[i] * 0.76f else 0f
+            var r = if (i < limit) bgm.second[i] * 0.76f else 0f
+            val vi = i - offsetFrames
+            if (vi in tunedL.indices) {
+                l += tunedL[vi] * 1.15f
+                r += tunedR[vi] * 1.15f
+            }
+            outL[i] = l
+            outR[i] = r
+        }
+
         val mixOut = File(cacheDir, "vps_lab_tuned_mix_${UUID.randomUUID()}.wav")
-        mixWavFiles(
-            vocalWav = vocalOut,
-            bgmWav = accompanimentFile,
-            vocalOffsetSec = -latencyMs / 1000.0,
-            vocalGain = 1.12f,
-            bgmGain = 0.76f,
-            outputWav = mixOut
-        )
+        writeStereoWav44k(outL, outR, mixOut)
         GeneratedDemo(vocalOut, mixOut, "离线修音版")
     }
 
