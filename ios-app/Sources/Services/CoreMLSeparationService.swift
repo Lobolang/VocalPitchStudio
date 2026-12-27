@@ -1167,7 +1167,7 @@ public final class CoreMLSeparationService: Sendable {
         guard confidentMidis.count >= 20 else { return frames }
         let songP10 = confidentMidis[Int(Double(confidentMidis.count) * 0.10)]
         let songMedian = confidentMidis[confidentMidis.count / 2]
-        let songP90 = confidentMidis[min(confidentMidis.count - 1, Int(Double(confidentMidis.count) * 0.90))]
+        let songP80 = confidentMidis[min(confidentMidis.count - 1, Int(Double(confidentMidis.count) * 0.80))]
 
         var out = frames
         let n = out.count
@@ -1192,11 +1192,11 @@ public final class CoreMLSeparationService: Sendable {
 
             let diffLocal = fr.midi - localMed
             let foldedDown = fr.midi - 12.0
-            // 1) 局部突跳 +12 半音；2) 连续多帧（>0.35s）高出全曲 p90 超过 7.5 半音（如 C6/D6/A#5）且降八度后正好落回全曲真实音域！
+            // 1) 局部突跳 +12 半音；2) 连续多帧（>0.35s，即使全曲占比达 15%+）高出全曲 p80 超过 8.0 半音（如 C6/D6/A#5）且降八度后落回真实音域！
             let isLocalHarmonicSpike = (abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96)
-            let isSustainedHighHarmonic = (fr.midi > songP90 + 7.5)
-                && (foldedDown >= songP10 - 2.0 && foldedDown <= songP90 + 3.5)
-                && (fr.midi >= 77.0) // >= F5 才按全曲 p90 强约束折回，保护真实男/女高音 E4–E5
+            let isSustainedHighHarmonic = (fr.midi > songP80 + 8.0)
+                && (foldedDown >= songP10 - 2.0 && foldedDown <= songP80 + 5.5)
+                && (fr.midi >= 77.0) // >= F5 才按全曲 p80 强约束折回，保护真实男/女高音 E4–E5
             if isLocalHarmonicSpike || isSustainedHighHarmonic {
                 out[i] = PitchFrame(
                     time: fr.time,
@@ -1207,7 +1207,7 @@ public final class CoreMLSeparationService: Sendable {
                     isVoiced: true,
                     articulationClarity: fr.articulationClarity
                 )
-            } else if abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songP90 + 6.0 {
+            } else if abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songP80 + 8.0 {
                 let fixedM = fr.midi + 12.0
                 out[i] = PitchFrame(
                     time: fr.time,

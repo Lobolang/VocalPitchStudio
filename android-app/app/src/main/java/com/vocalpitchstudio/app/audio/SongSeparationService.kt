@@ -1025,7 +1025,7 @@ object SongSeparationService {
         if (confidentMidis.size < 20) return frames
         val songP10 = confidentMidis[(confidentMidis.size * 0.10).toInt()]
         val songMedian = confidentMidis[confidentMidis.size / 2]
-        val songP90 = confidentMidis[min(confidentMidis.lastIndex, (confidentMidis.size * 0.90).toInt())]
+        val songP80 = confidentMidis[min(confidentMidis.lastIndex, (confidentMidis.size * 0.80).toInt())]
 
         val out = frames.toMutableList()
         val n = out.size
@@ -1047,12 +1047,12 @@ object SongSeparationService {
             val diffLocal = fr.midi - localMed
             val foldedDown = fr.midi - 12.0
             val isLocalHarmonicSpike = abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96
-            val isSustainedHighHarmonic = fr.midi > songP90 + 7.5 &&
-                foldedDown in (songP10 - 2.0)..(songP90 + 3.5) &&
+            val isSustainedHighHarmonic = fr.midi > songP80 + 8.0 &&
+                foldedDown in (songP10 - 2.0)..(songP80 + 5.5) &&
                 fr.midi >= 77.0
             if (isLocalHarmonicSpike || isSustainedHighHarmonic) {
                 out[i] = fr.copy(midi = foldedDown, frequency = PitchMath.midiToFreq(foldedDown))
-            } else if (abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songP90 + 6.0) {
+            } else if (abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songP80 + 8.0) {
                 val fixedM = fr.midi + 12.0
                 out[i] = fr.copy(midi = fixedM, frequency = PitchMath.midiToFreq(fixedM))
             }
