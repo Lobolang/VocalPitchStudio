@@ -128,7 +128,7 @@ struct OnlineSongSearchView: View {
                                 .foregroundStyle(KTVTheme.accentGradient)
                             Text("搜歌后一键下载 + 自动歌词 + AI 分离")
                                 .font(.subheadline.bold())
-                            Text("支持切换「网易云 / 酷我(周杰伦) / JOOX」三源（网易云与酷我均国内免翻墙直连），也可点右上角「音源/直链」粘贴音频网址。")
+                            Text("支持切换「网易云 / 酷我 / JOOX」三源，也可点右上角「音源/直链」粘贴音频网址。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -316,7 +316,7 @@ struct OnlineSongSearchView: View {
                 results = unique
                 hasMore = items.count >= 15
                 if unique.isEmpty {
-                    searchError = "未找到「\(q)」，可尝试切换「网易云 / 酷我(周杰伦)」音源重试。"
+                    searchError = "未找到「\(q)」，可尝试切换「网易云 / 酷我」音源重试。"
                 }
             } catch {
                 searchError = error.localizedDescription

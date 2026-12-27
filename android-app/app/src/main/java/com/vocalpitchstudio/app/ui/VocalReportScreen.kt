@@ -2,6 +2,9 @@ package com.vocalpitchstudio.app.ui
 
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,7 +70,8 @@ import kotlin.math.roundToInt
 private enum class ReviewAudioMode(val label: String) {
     MINE("🟠 听我的"),
     ORIGINAL("🔵 听原唱"),
-    BOTH("🟣 我+原唱")
+    BOTH("🟣 我+原唱"),
+    GENERATED("✨ 生成版")
 }
 
 private val REPORT_ORANGE = Color(0xFFFB923C)
@@ -107,6 +111,23 @@ fun VocalReportScreen(
     var demoPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var isPlayingDemo by remember { mutableStateOf(false) }
     var demoPlayWithBgm by remember { mutableStateOf(true) }
+
+    val saveDemoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("audio/wav")
+    ) { uri: Uri? ->
+        val demo = generatedDemo
+        if (uri != null && demo != null) {
+            val srcFile = if (demoPlayWithBgm) demo.fullMixFile else demo.vocalOnlyFile
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                }
+                labStatus = "✓ 已保存到本地文件"
+            }.onFailure { err ->
+                labStatus = "保存失败：${err.message}"
+            }
+        }
+    }
 
     var audioMode by remember {
         mutableStateOf(
@@ -148,14 +169,22 @@ fun VocalReportScreen(
             ReviewAudioMode.MINE -> {
                 runCatching { minePlayer?.setVolume(1.0f, 1.0f) }
                 runCatching { origPlayer?.setVolume(0.0f, 0.0f) }
+                runCatching { demoPlayer?.setVolume(0.0f, 0.0f) }
             }
             ReviewAudioMode.ORIGINAL -> {
                 runCatching { minePlayer?.setVolume(0.0f, 0.0f) }
                 runCatching { origPlayer?.setVolume(1.0f, 1.0f) }
+                runCatching { demoPlayer?.setVolume(0.0f, 0.0f) }
             }
             ReviewAudioMode.BOTH -> {
                 runCatching { minePlayer?.setVolume(1.0f, 1.0f) }
                 runCatching { origPlayer?.setVolume(0.62f, 0.62f) }
+                runCatching { demoPlayer?.setVolume(0.0f, 0.0f) }
+            }
+            ReviewAudioMode.GENERATED -> {
+                runCatching { minePlayer?.setVolume(0.0f, 0.0f) }
+                runCatching { origPlayer?.setVolume(0.0f, 0.0f) }
+                runCatching { demoPlayer?.setVolume(1.0f, 1.0f) }
             }
         }
     }
@@ -185,10 +214,36 @@ fun VocalReportScreen(
     fun pausePlayback() {
         runCatching { minePlayer?.pause() }
         runCatching { origPlayer?.pause() }
+        runCatching { demoPlayer?.pause() }
         isPlaying = false
     }
 
     fun syncPlayersTo(refTimeSec: Double, startPlaying: Boolean) {
+        if (audioMode == ReviewAudioMode.GENERATED) {
+            runCatching { minePlayer?.pause() }
+            runCatching { origPlayer?.pause() }
+            val demo = generatedDemo
+            if (demoPlayer == null && demo != null) {
+                val f = if (demoPlayWithBgm) demo.fullMixFile else demo.vocalOnlyFile
+                runCatching {
+                    demoPlayer = MediaPlayer().apply {
+                        setAudioAttributes(mediaAttrs())
+                        setDataSource(f.absolutePath)
+                        prepare()
+                    }
+                }
+            }
+            val dp = demoPlayer ?: return
+            val targetMs = (refTimeSec * 1000.0).toInt().coerceIn(0, max(0, dp.duration - 50))
+            runCatching { dp.seekTo(targetMs) }
+            applyMixVolumes(ReviewAudioMode.GENERATED)
+            if (startPlaying) {
+                runCatching { dp.start() }
+                isPlaying = true
+            }
+            return
+        }
+        runCatching { demoPlayer?.pause() }
         preparePlayers()
         val lagSec = report.estimatedLatencyMs / 1000.0
         val op = origPlayer
@@ -242,7 +297,11 @@ fun VocalReportScreen(
     LaunchedEffect(isPlaying, audioMode) {
         while (isPlaying) {
             val lagSec = report.estimatedLatencyMs / 1000.0
-            val activeMp = if (audioMode == ReviewAudioMode.MINE) minePlayer else (origPlayer ?: minePlayer)
+            val activeMp = when (audioMode) {
+                ReviewAudioMode.GENERATED -> demoPlayer
+                ReviewAudioMode.MINE -> minePlayer
+                else -> origPlayer ?: minePlayer
+            }
             if (activeMp == null || !runCatching { activeMp.isPlaying }.getOrDefault(false)) {
                 if (playbackTime >= totalDuration - 0.35) playbackTime = totalDuration
                 pausePlayback()
@@ -412,6 +471,18 @@ fun VocalReportScreen(
                                 audioMode = ReviewAudioMode.BOTH
                                 applyMixVolumes(ReviewAudioMode.BOTH)
                                 if (!isPlaying) syncPlayersTo(playbackTime, startPlaying = true)
+                            }
+                            if (generatedDemo != null) {
+                                AudioModeChip(
+                                    mode = ReviewAudioMode.GENERATED,
+                                    selected = audioMode == ReviewAudioMode.GENERATED,
+                                    enabled = true,
+                                    tint = KTVColors.NeonGreen,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    audioMode = ReviewAudioMode.GENERATED
+                                    syncPlayersTo(playbackTime, startPlaying = true)
+                                }
                             }
                         }
 
@@ -977,60 +1048,97 @@ fun VocalReportScreen(
                         }
 
                         generatedDemo?.let { demo ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    if (isPlayingDemo) "⏸ 暂停试听" else "▶ 播放 ${demo.engineLabel}",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = KTVColors.NeonGreen,
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(KTVColors.NeonGreen.copy(alpha = 0.22f))
-                                        .clickable {
-                                            if (isPlayingDemo) {
-                                                runCatching { demoPlayer?.stop(); demoPlayer?.release() }
-                                                demoPlayer = null
-                                                isPlayingDemo = false
-                                            } else {
-                                                pausePlayback()
-                                                val f = if (demoPlayWithBgm) demo.fullMixFile else demo.vocalOnlyFile
-                                                runCatching {
-                                                    val mp = MediaPlayer().apply {
-                                                        setAudioAttributes(mediaAttrs())
-                                                        setDataSource(f.absolutePath)
-                                                        prepare()
-                                                        setOnCompletionListener {
-                                                            isPlayingDemo = false
+                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        if (isPlayingDemo) "⏸ 暂停" else "▶ 播放 ${demo.engineLabel}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KTVColors.NeonGreen,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(KTVColors.NeonGreen.copy(alpha = 0.22f))
+                                            .clickable {
+                                                if (isPlayingDemo) {
+                                                    runCatching { demoPlayer?.stop(); demoPlayer?.release() }
+                                                    demoPlayer = null
+                                                    isPlayingDemo = false
+                                                } else {
+                                                    pausePlayback()
+                                                    val f = if (demoPlayWithBgm) demo.fullMixFile else demo.vocalOnlyFile
+                                                    runCatching {
+                                                        val mp = MediaPlayer().apply {
+                                                            setAudioAttributes(mediaAttrs())
+                                                            setDataSource(f.absolutePath)
+                                                            prepare()
+                                                            setOnCompletionListener { isPlayingDemo = false }
+                                                            start()
                                                         }
-                                                        start()
+                                                        demoPlayer = mp
+                                                        isPlayingDemo = true
+                                                    }.onFailure { err ->
+                                                        labStatus = "播放失败：${err.message}"
                                                     }
-                                                    demoPlayer = mp
-                                                    isPlayingDemo = true
-                                                }.onFailure { err ->
-                                                    labStatus = "播放失败：${err.message}"
                                                 }
                                             }
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                                Text(
-                                    if (demoPlayWithBgm) "🎵 含BGM" else "🎙 纯人声",
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White.copy(alpha = 0.85f),
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.1f))
-                                        .clickable {
-                                            demoPlayWithBgm = !demoPlayWithBgm
-                                            if (isPlayingDemo) {
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                    Text(
+                                        if (demoPlayWithBgm) "🎵 含BGM" else "🎙 纯人声",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White.copy(alpha = 0.85f),
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.1f))
+                                            .clickable {
+                                                demoPlayWithBgm = !demoPlayWithBgm
                                                 runCatching { demoPlayer?.stop(); demoPlayer?.release() }
                                                 demoPlayer = null
                                                 isPlayingDemo = false
                                             }
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                                )
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "📈 看音高图",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KTVColors.NeonCyan,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(KTVColors.NeonCyan.copy(alpha = 0.22f))
+                                            .border(0.8.dp, KTVColors.NeonCyan.copy(alpha = 0.45f), CircleShape)
+                                            .clickable {
+                                                runCatching { demoPlayer?.stop(); demoPlayer?.release() }
+                                                demoPlayer = null
+                                                isPlayingDemo = false
+                                                selectedTab = 0
+                                                audioMode = ReviewAudioMode.GENERATED
+                                                val startT = max(0.0, (report.phrases.firstOrNull()?.startTime ?: 0.0) - 0.25)
+                                                focusTime = startT
+                                                seekTo(startT, autoPlay = true)
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                    Text(
+                                        "💾 保存到本地",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KTVColors.NeonPink,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(KTVColors.NeonPink.copy(alpha = 0.22f))
+                                            .border(0.8.dp, KTVColors.NeonPink.copy(alpha = 0.45f), CircleShape)
+                                            .clickable {
+                                                val safeTitle = report.title.replace("/", "-").replace(":", "-")
+                                                val suffix = if (demoPlayWithBgm) "含BGM" else "纯人声"
+                                                saveDemoLauncher.launch("${safeTitle}_${demo.engineLabel}_${suffix}.wav")
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1188,6 +1296,7 @@ private fun modeTint(mode: ReviewAudioMode): Color = when (mode) {
     ReviewAudioMode.MINE -> REPORT_ORANGE
     ReviewAudioMode.ORIGINAL -> KTVColors.NeonCyan
     ReviewAudioMode.BOTH -> REPORT_PURPLE
+    ReviewAudioMode.GENERATED -> KTVColors.NeonGreen
 }
 
 private fun fmtClock(sec: Double): String {

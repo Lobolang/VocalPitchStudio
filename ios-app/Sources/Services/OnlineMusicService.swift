@@ -41,7 +41,7 @@ public enum OnlineMusicSource: String, CaseIterable, Identifiable, Sendable {
     public var displayName: String {
         switch self {
         case .netease: return "网易云"
-        case .kuwo: return "酷我(周杰伦)"
+        case .kuwo: return "酷我"
         case .joox: return "JOOX"
         }
     }

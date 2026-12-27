@@ -408,7 +408,7 @@ private fun OnlineSongSearchDialog(
                 results = unique
                 hasMore = list.size >= 15
                 if (unique.isEmpty()) {
-                    errorText = "未找到「$q」，可切换「网易云 / 酷我(周杰伦)」音源重试。"
+                    errorText = "未找到「$q」，可切换「网易云 / 酷我」音源重试。"
                 }
             } catch (e: Throwable) {
                 errorText = e.message ?: "搜索失败"
@@ -635,7 +635,7 @@ private fun OnlineSongSearchDialog(
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("🎵", fontSize = 40.sp)
                         Text("搜歌后一键下载 + 自动歌词 + AI 分离", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                        Text("支持切换「网易云 / 酷我(周杰伦) / JOOX」三源（网易云与酷我均国内免翻墙直连），也可点「⚙ 音源/直链」贴音频网址。", fontSize = 11.5.sp, color = KTVColors.TextSecondary)
+                        Text("支持切换「网易云 / 酷我 / JOOX」三源，也可点「⚙ 音源/直链」贴音频网址。", fontSize = 11.5.sp, color = KTVColors.TextSecondary)
                     }
                 }
             } else {

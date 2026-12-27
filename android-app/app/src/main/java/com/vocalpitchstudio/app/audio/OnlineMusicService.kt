@@ -22,7 +22,7 @@ data class OnlineSongItem(
 
 enum class OnlineMusicSource(val apiValue: String, val displayName: String) {
     NETEASE("netease", "网易云"),
-    KUWO("kuwo", "酷我(周杰伦)"),
+    KUWO("kuwo", "酷我"),
     JOOX("joox", "JOOX")
 }
 
@@ -119,7 +119,7 @@ object OnlineMusicService {
             val body = httpGetString(reqUrl, 10_000)
             parseSearchJson(body, source.apiValue)
         } catch (e: Exception) {
-            throw IllegalStateException("当前网络直连海外 ${source.displayName} 受限，请切换左侧「网易云 / 酷我(周杰伦)」即可直接搜歌！")
+            throw IllegalStateException("当前网络直连海外 ${source.displayName} 受限，请切换左侧「网易云 / 酷我」即可直接搜歌！")
         }
     }
 

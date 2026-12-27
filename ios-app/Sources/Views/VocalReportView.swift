@@ -5,6 +5,7 @@ private enum ReviewAudioMode: String, CaseIterable, Identifiable {
     case mine = "听我的"
     case original = "听原唱"
     case both = "我+原唱"
+    case generated = "生成版"
 
     var id: String { rawValue }
 }
@@ -85,7 +86,7 @@ struct VocalReportView: View {
     }
 
     private var canPlayAnyAudio: Bool {
-        hasTempUserAudio || originalVocalsURL != nil
+        hasTempUserAudio || originalVocalsURL != nil || generatedDemo != nil
     }
 
     var body: some View {
@@ -186,12 +187,15 @@ struct VocalReportView: View {
 
         return VStack(spacing: 9) {
             VStack(alignment: .leading, spacing: 8) {
-                // 1. 三模式秒切（听我的 / 听原唱 / 我+原唱合听，播放中无缝切换不中断）
+                // 1. 三模式秒切（听我的 / 听原唱 / 我+原唱合听，生成完成后自动多出「✨ 生成版」）
                 if canPlayAnyAudio {
                     HStack(spacing: 6) {
                         modeChip(.mine, icon: "person.fill", tint: warmOrange, enabled: hasTempUserAudio)
                         modeChip(.original, icon: "music.mic", tint: KTVTheme.neonCyan, enabled: originalVocalsURL != nil)
                         modeChip(.both, icon: "person.2.wave.2.fill", tint: mixPurple, enabled: hasTempUserAudio && originalVocalsURL != nil)
+                        if generatedDemo != nil {
+                            modeChip(.generated, icon: "sparkles", tint: KTVTheme.neonGreen, enabled: true)
+                        }
                     }
 
                     // 2. 全曲连续播放控制条
@@ -768,34 +772,66 @@ struct VocalReportView: View {
                     }
 
                     if let demo = generatedDemo {
-                        HStack(spacing: 8) {
-                            Button {
-                                toggleDemoPlayback(demo)
-                            } label: {
-                                Label(isPlayingDemo ? "暂停试听" : "播放 \(demo.engineLabel)", systemImage: isPlayingDemo ? "pause.fill" : "play.fill")
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(KTVTheme.neonGreen.opacity(0.24), in: Capsule())
-                                    .foregroundStyle(KTVTheme.neonGreen)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                demoPlayWithBgm.toggle()
-                                if isPlayingDemo {
-                                    stopDemoPlayback()
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 7) {
+                                Button {
                                     toggleDemoPlayback(demo)
+                                } label: {
+                                    Label(isPlayingDemo ? "暂停" : "播放 \(demo.engineLabel)", systemImage: isPlayingDemo ? "pause.fill" : "play.fill")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(KTVTheme.neonGreen.opacity(0.24), in: Capsule())
+                                        .foregroundStyle(KTVTheme.neonGreen)
                                 }
-                            } label: {
-                                Text(demoPlayWithBgm ? "🎵 含BGM" : "🎙 纯人声")
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.10), in: Capsule())
-                                    .foregroundStyle(.white.opacity(0.85))
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    demoPlayWithBgm.toggle()
+                                    if isPlayingDemo {
+                                        stopDemoPlayback()
+                                        toggleDemoPlayback(demo)
+                                    } else if audioMode == .generated && isPlaying {
+                                        reloadDemoPlayerForTimeline(demo, startAt: playbackTime, keepPlaying: true)
+                                    }
+                                } label: {
+                                    Text(demoPlayWithBgm ? "🎵 含BGM" : "🎙 纯人声")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 6)
+                                        .background(Color.white.opacity(0.10), in: Capsule())
+                                        .foregroundStyle(.white.opacity(0.85))
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
+
+                            HStack(spacing: 7) {
+                                Button {
+                                    jumpToPitchGraphWithDemo(demo)
+                                } label: {
+                                    Label("看音高图", systemImage: "waveform.path.ecg")
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(KTVTheme.neonCyan.opacity(0.22), in: Capsule())
+                                        .overlay(Capsule().stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.8))
+                                        .foregroundStyle(KTVTheme.neonCyan)
+                                }
+                                .buttonStyle(.plain)
+
+                                if let exportURL = preparedExportURL(for: demo) {
+                                    ShareLink(item: exportURL) {
+                                        Label("保存到本地", systemImage: "square.and.arrow.down")
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(KTVTheme.neonPink.opacity(0.22), in: Capsule())
+                                            .overlay(Capsule().stroke(KTVTheme.neonPink.opacity(0.45), lineWidth: 0.8))
+                                            .foregroundStyle(KTVTheme.neonPink)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
                         }
                     }
                 }
@@ -880,6 +916,49 @@ struct VocalReportView: View {
                     isGeneratingDemo = false
                 }
             }
+        }
+    }
+
+    private func preparedExportURL(for demo: VoiceDemoLabService.GeneratedDemo) -> URL? {
+        let src = demoPlayWithBgm ? demo.fullMixURL : demo.vocalOnlyURL
+        guard FileManager.default.fileExists(atPath: src.path) else { return nil }
+        let safeTitle = report.title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let suffix = demoPlayWithBgm ? "含BGM" : "纯人声"
+        let dst = FileManager.default.temporaryDirectory.appendingPathComponent("\(safeTitle)_\(demo.engineLabel)_\(suffix).wav")
+        try? FileManager.default.removeItem(at: dst)
+        do {
+            try FileManager.default.copyItem(at: src, to: dst)
+            return dst
+        } catch {
+            return src
+        }
+    }
+
+    private func jumpToPitchGraphWithDemo(_ demo: VoiceDemoLabService.GeneratedDemo) {
+        stopDemoPlayback()
+        selectedTab = .phraseCompare
+        audioMode = .generated
+        let startT = max(0.0, (report.phrases.first?.startTime ?? 0.0) - 0.25)
+        focusedPhraseTime = startT
+        playbackTime = startT
+        scrubBarTime = startT
+        reloadDemoPlayerForTimeline(demo, startAt: startT, keepPlaying: true)
+    }
+
+    private func reloadDemoPlayerForTimeline(_ demo: VoiceDemoLabService.GeneratedDemo, startAt: Double, keepPlaying: Bool) {
+        let url = demoPlayWithBgm ? demo.fullMixURL : demo.vocalOnlyURL
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+            try AVAudioSession.sharedInstance().setActive(true)
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.prepareToPlay()
+            demoPlayer = p
+            startPlayback(from: startAt)
+            if !keepPlaying { pausePlayback() }
+        } catch {
+            labStatusText = "加载音高图回放失败：\(error.localizedDescription)"
         }
     }
 
@@ -1070,13 +1149,19 @@ struct VocalReportView: View {
         case .mine:
             minePlayer?.volume = 1.0
             origPlayer?.volume = 0.0
+            demoPlayer?.volume = 0.0
         case .original:
             minePlayer?.volume = 0.0
             origPlayer?.volume = 1.0
+            demoPlayer?.volume = 0.0
         case .both:
-            // 合听时略微突出我的干声，方便一眼一耳听清偏高/偏低
             minePlayer?.volume = 1.0
             origPlayer?.volume = 0.62
+            demoPlayer?.volume = 0.0
+        case .generated:
+            minePlayer?.volume = 0.0
+            origPlayer?.volume = 0.0
+            demoPlayer?.volume = 1.0
         }
     }
 
@@ -1116,10 +1201,16 @@ struct VocalReportView: View {
     }
 
     private func startPlayback(from targetTime: Double) {
-        if minePlayer == nil && origPlayer == nil {
+        if audioMode == .generated {
+            if demoPlayer == nil, let demo = generatedDemo {
+                let url = demoPlayWithBgm ? demo.fullMixURL : demo.vocalOnlyURL
+                demoPlayer = try? AVAudioPlayer(contentsOf: url)
+                demoPlayer?.prepareToPlay()
+            }
+        } else if minePlayer == nil && origPlayer == nil {
             prepareReviewPlayers()
         }
-        guard minePlayer != nil || origPlayer != nil else { return }
+        guard minePlayer != nil || origPlayer != nil || demoPlayer != nil else { return }
         applyMixVolumes()
         syncPlayersPosition(to: targetTime, keepPlaying: true)
         isPlaying = true
@@ -1130,6 +1221,7 @@ struct VocalReportView: View {
                 guard isPlaying else { return }
                 let lagSec = report.estimatedLatencyMs / 1000.0
                 let activePlayer: AVAudioPlayer? = {
+                    if audioMode == .generated { return demoPlayer }
                     if audioMode == .mine { return minePlayer }
                     return origPlayer ?? minePlayer
                 }()
@@ -1157,6 +1249,13 @@ struct VocalReportView: View {
         let lagSec = report.estimatedLatencyMs / 1000.0
         minePlayer?.pause()
         origPlayer?.pause()
+        demoPlayer?.pause()
+
+        if audioMode == .generated, let dp = demoPlayer {
+            dp.currentTime = max(0, min(max(0, dp.duration - 0.05), refTime))
+            if keepPlaying { dp.play() }
+            return
+        }
 
         if let op = origPlayer {
             op.currentTime = max(0, min(max(0, op.duration - 0.05), refTime))
@@ -1184,6 +1283,7 @@ struct VocalReportView: View {
         syncTimer = nil
         minePlayer?.pause()
         origPlayer?.pause()
+        demoPlayer?.pause()
         isPlaying = false
     }
 
@@ -1200,6 +1300,7 @@ struct VocalReportView: View {
         case .mine: return warmOrange
         case .original: return KTVTheme.neonCyan
         case .both: return mixPurple
+        case .generated: return KTVTheme.neonGreen
         }
     }
 
