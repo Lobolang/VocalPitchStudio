@@ -18,7 +18,7 @@ public struct SeparationProgress: Sendable {
 /// - 零模型 DSP 降级模式：在尚未导入 CoreML 模型包时，自动使用 vDSP 频域 STFT 中置人声软掩码分离
 ///   + 高精度多帧 MPM F0 提取，确保项目在 Xcode 中零依赖立即可编译实测全流程！
 public final class CoreMLSeparationService: Sendable {
-    public static let currentAnalysisVersion: Int = 3
+    public static let currentAnalysisVersion: Int = 4
 
     private let targetSampleRate: Double = 44_100
     private let nFFT: Int = 2048
@@ -1161,18 +1161,20 @@ public final class CoreMLSeparationService: Sendable {
         return out
     }
 
-    /// 清理离线参考人声 F0 中偶发的二次谐波 (+12 半音) 或次谐波 (-12 半音) 跳变毛刺
+    /// 清理离线参考人声 F0 中偶发及连续多帧的二次谐波 (+12 半音) 或次谐波 (-12 半音) 跳变毛刺
     public static func cleanReferenceOctaveOutliers(frames: [PitchFrame]) -> [PitchFrame] {
         let confidentMidis = frames.compactMap { ($0.isVoiced && $0.midi > 0 && $0.confidence >= 0.70) ? $0.midi : nil }.sorted()
         guard confidentMidis.count >= 20 else { return frames }
+        let songP10 = confidentMidis[Int(Double(confidentMidis.count) * 0.10)]
         let songMedian = confidentMidis[confidentMidis.count / 2]
+        let songP90 = confidentMidis[min(confidentMidis.count - 1, Int(Double(confidentMidis.count) * 0.90))]
 
         var out = frames
         let n = out.count
         for i in 0..<n {
             let fr = out[i]
             guard fr.isVoiced && fr.midi > 0 else { continue }
-            // 收集 ±35 帧（±0.35s）内的高置信度近邻中位数
+            // 收集 ±35 帧（±0.35s）内的近邻中位数
             let lo = max(0, i - 35)
             let hi = min(n - 1, i + 35)
             var neighbors: [Double] = []
@@ -1189,20 +1191,23 @@ public final class CoreMLSeparationService: Sendable {
             }
 
             let diffLocal = fr.midi - localMed
-            // 明显 +12 半音倍频跳变（或整曲中位之上 >16 半音而降八度后落回正常音域）
-            if (abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96)
-                || (fr.midi > songMedian + 16.5 && abs((fr.midi - 12.0) - localMed) <= 4.0) {
-                let fixedM = fr.midi - 12.0
+            let foldedDown = fr.midi - 12.0
+            // 1) 局部突跳 +12 半音；2) 连续多帧（>0.35s）高出全曲 p90 超过 7.5 半音（如 C6/D6/A#5）且降八度后正好落回全曲真实音域！
+            let isLocalHarmonicSpike = (abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96)
+            let isSustainedHighHarmonic = (fr.midi > songP90 + 7.5)
+                && (foldedDown >= songP10 - 2.0 && foldedDown <= songP90 + 3.5)
+                && (fr.midi >= 77.0) // >= F5 才按全曲 p90 强约束折回，保护真实男/女高音 E4–E5
+            if isLocalHarmonicSpike || isSustainedHighHarmonic {
                 out[i] = PitchFrame(
                     time: fr.time,
-                    frequency: PitchMath.midiToFreq(fixedM),
-                    midi: fixedM,
+                    frequency: PitchMath.midiToFreq(foldedDown),
+                    midi: foldedDown,
                     confidence: fr.confidence,
                     rmsDb: fr.rmsDb,
                     isVoiced: true,
                     articulationClarity: fr.articulationClarity
                 )
-            } else if abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songMedian + 14.0 {
+            } else if abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songP90 + 6.0 {
                 let fixedM = fr.midi + 12.0
                 out[i] = PitchFrame(
                     time: fr.time,

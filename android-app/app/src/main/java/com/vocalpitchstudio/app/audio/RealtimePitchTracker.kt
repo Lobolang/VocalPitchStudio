@@ -198,15 +198,27 @@ class RealtimePitchTracker(
             return PitchFrame(timestamp, 0.0, 0.0, max(0.0, maxPeakVal), rmsDb, false)
         }
 
-        val cutoff = 0.88 * maxPeakVal
-        val chosen = if (hintMidi != null) {
+        val cutoff = 0.92 * maxPeakVal
+        var chosen = if (hintMidi != null) {
             keyMaxima.firstOrNull { peak ->
-                if (peak.second < 0.78 * maxPeakVal) return@firstOrNull false
+                if (peak.second < 0.90 * maxPeakVal) return@firstOrNull false
                 val f = sampleRate / peak.first.toDouble()
                 f in minFrequency..maxFrequency && abs(PitchMath.freqToMidi(f) - hintMidi) <= 3.0
             } ?: keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()
         } else {
             keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()
+        }
+
+        // 倍周期基频校验：若 2*tau（真实基频）自相关峰显著强于当前峰（高出 > 0.035），则判定当前峰为二次谐波并切回基频
+        val doubleTau = chosen.first * 2
+        if (doubleTau < maxTau) {
+            val tol = max(2, kotlin.math.round(doubleTau * 0.06).toInt())
+            val fundPeak = keyMaxima
+                .filter { abs(it.first - doubleTau) <= tol }
+                .maxByOrNull { it.second }
+            if (fundPeak != null && fundPeak.second > chosen.second + 0.035) {
+                chosen = fundPeak
+            }
         }
         val (refinedTau, refinedClarity) = parabolicInterpolation(nsdf, chosen.first)
         if (refinedTau <= 0.0) return PitchFrame(timestamp, 0.0, 0.0, 0.0, rmsDb, false)

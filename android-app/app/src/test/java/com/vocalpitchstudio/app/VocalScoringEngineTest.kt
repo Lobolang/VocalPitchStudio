@@ -230,4 +230,64 @@ class VocalScoringEngineTest {
         assertEquals(2, lrc.singingLines().size)
         assertEquals("假如爱有天意 终究会在一起", lrc.lyricsInSpan(13.0, 16.0))
     }
+
+    @Test
+    fun testV221SustainedOctaveCleanerDoublePeriodAndDebugLog() {
+        val sr = 44_100.0
+        val f0 = 146.83
+        val samples = FloatArray(2048) { i ->
+            val phase = 2.0 * PI * f0 * i / sr
+            (0.22 * sin(phase) + 0.95 * sin(2.0 * phase) + 0.25 * sin(3.0 * phase)).toFloat()
+        }
+        val tracker = RealtimePitchTracker(frameSize = 2048)
+        val fr = tracker.detectSingleFrame(samples, sr, 0.0)
+        assertTrue(fr.isVoiced)
+        val centsErr = abs(1200.0 * log2(fr.frequency / f0))
+        assertTrue("Expected fundamental D3, got $centsErr", centsErr < 25.0)
+
+        val longRef = List(400) { k ->
+            val m = when {
+                k in 300 until 360 -> 84.0
+                k % 100 < 50 -> 55.0
+                else -> 69.0
+            }
+            PitchFrame(k * 0.01, PitchMath.midiToFreq(m), m, 0.90, -15.0, true)
+        }
+        val cleaned = SongSeparationService.cleanReferenceOctaveOutliers(longRef)
+        assertEquals(72.0, cleaned[330].midi, 0.2)
+
+        val hop = 0.01
+        val refFrames = ArrayList<PitchFrame>(800)
+        val usrFrames = ArrayList<PitchFrame>(800)
+        for (i in 0 until 800) {
+            val t = i * hop
+            val inP1 = t in 0.5..2.5
+            val inP2 = t in 3.2..5.2
+            val inP3 = t in 5.8..7.5
+            if (inP1 || inP2 || inP3) {
+                val rm = if (inP1) 57.0 else if (inP2) 64.0 else 67.0
+                val db = if (inP1) -20.0 else if (inP2) -15.0 else -11.0
+                refFrames.add(PitchFrame(t, PitchMath.midiToFreq(rm), rm, 0.95, db, true, 0.7))
+                val um = if (inP3 && (i % 5 < 3)) rm + 12.0 else rm
+                val uDb = -16.0 + (db + 16.0) * 0.55
+                usrFrames.add(PitchFrame(t + 0.15, PitchMath.midiToFreq(um), um, 0.90, uDb, true, 0.7))
+            } else {
+                val silent = PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false)
+                refFrames.add(silent)
+                usrFrames.add(silent)
+            }
+        }
+        val phrases = SongSeparationService.segmentPhrases(refFrames, hop)
+        val ref = ReferenceAnalysis("v221-test", "八度与诊断日志回归", 8.0, 44100, hop, 90.0, "A Minor", "ai_mdx", refFrames, phrases, SongSeparationService.CURRENT_ANALYSIS_VERSION)
+        val report = VocalScoringEngine.evaluatePerformance(ref, usrFrames, ScoringConfig(allowOctaveShift = true))
+        assertTrue("Expected pitch >= 95, got ${report.dimensions.pitch}", report.dimensions.pitch >= 95.0)
+        assertTrue("Expected expression >= 88, got ${report.dimensions.expression}", report.dimensions.expression >= 88.0)
+
+        val log = VocalScoringEngine.buildDebugDiagnosticLog(report, ref)
+        assertTrue(log.contains("VocalPitchStudio Debug Log"))
+        assertTrue(log.contains("RawDiff"))
+        assertTrue(log.contains("RefMidi"))
+        assertTrue(log.contains("UsrMidi"))
+        assertTrue(log.contains("Lowest Phrases"))
+    }
 }

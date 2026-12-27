@@ -183,7 +183,7 @@ object VocalScoringEngine {
             val nextStart = if (pIdx + 1 < phrases.size) phrases[pIdx + 1].startTime else duration
             evaluateSinglePhrase(
                 ph, prevEnd, nextStart, times, hop, refMidi, refS.voiced,
-                usrMidiEval, usrAligned.voiced, usrAligned.rmsDb, config.transientIgnoreSec
+                usrMidiEval, usrAligned.voiced, usrAligned.rmsDb, config.transientIgnoreSec, config.allowOctaveShift
             )
         }
 
@@ -215,8 +215,31 @@ object VocalScoringEngine {
         var userDynRange = 0.0
         var refDynRange = 0.0
         val expressionDim = if (rEnv.size >= 20) {
+            val smoothWin = min(25, max(5, rEnv.size / 12))
+            val rMacro = movingAverage(rEnv, smoothWin)
+            val uMacro = movingAverage(uEnv, smoothWin)
+            var bestCorr = if (stdDev(rMacro) > 0.4 && stdDev(uMacro) > 0.4) pearson(rMacro, uMacro) else 0.0
+            val phRefMeans = ArrayList<Double>()
+            val phUsrMeans = ArrayList<Double>()
+            for (ph in phrases) {
+                val s = max(0, kotlin.math.floor(ph.startTime / hop).toInt())
+                val e = min(numSteps - 1, ceil(ph.endTime / hop).toInt())
+                var rSum = 0.0; var uSum = 0.0; var cnt = 0
+                for (i in s..e) {
+                    if (refS.voiced[i] && usrAligned.voiced[i]) {
+                        rSum += refS.rmsDb[i]; uSum += usrAligned.rmsDb[i]; cnt++
+                    }
+                }
+                if (cnt >= 10) {
+                    phRefMeans.add(rSum / cnt)
+                    phUsrMeans.add(uSum / cnt)
+                }
+            }
+            if (phRefMeans.size >= 4 && stdDev(phRefMeans) > 0.4 && stdDev(phUsrMeans) > 0.4) {
+                bestCorr = max(bestCorr, pearson(phRefMeans, phUsrMeans))
+            }
             val corrScore = if (stdDev(rEnv) > 0.5 && stdDev(uEnv) > 0.5) {
-                ((pearson(rEnv, uEnv) + 0.2) * 100.0).coerceIn(0.0, 100.0)
+                ((bestCorr + 0.25) * 100.0).coerceIn(0.0, 100.0)
             } else {
                 70.0
             }
@@ -228,7 +251,8 @@ object VocalScoringEngine {
             val rp95 = sortedR[min(sortedR.lastIndex, (sortedR.size * 0.95).toInt())]
             val rp10 = sortedR[(sortedR.size * 0.10).toInt()]
             refDynRange = rp95 - rp10
-            val dynScore = (50.0 + (userDynRange / 16.0) * 50.0).coerceIn(30.0, 100.0)
+            val targetDynSpan = min(15.0, max(9.0, refDynRange * 0.80))
+            val dynScore = (50.0 + (userDynRange / targetDynSpan) * 50.0).coerceIn(30.0, 100.0)
             0.60 * corrScore + 0.40 * dynScore
         } else {
             0.0
@@ -340,7 +364,8 @@ object VocalScoringEngine {
             vibratoCount = vibCount,
             glissandoCount = glissCount,
             spanSemitones = span,
-            artResult = artResult
+            artResult = artResult,
+            allowOctaveShift = config.allowOctaveShift
         )
 
         val advice = diagnostics.items.map { item ->
@@ -524,13 +549,14 @@ object VocalScoringEngine {
         vibratoCount: Int,
         glissandoCount: Int,
         spanSemitones: Double,
-        artResult: ArticulationMetrics
+        artResult: ArticulationMetrics,
+        allowOctaveShift: Boolean
     ): PerformanceDiagnostics {
-        // 1. 分音区实测音准统计（抗倍频毛刺截尾均值）
+        // 1. 分音区实测音准统计（开启八度适配时折叠精确 ±12 半音八度帧，并用 p02/p98 展示真实音区上下界）
         val rawPaired = ArrayList<Triple<Double, Double, Double>>()
         for (i in times.indices) {
             if (refVoiced[i] && userVoiced[i] && refMidi[i] > 0 && userMidi[i] > 0) {
-                val sc = (userMidi[i] - refMidi[i]) * 100.0
+                val sc = octaveAwareDiffSemitones(userMidi[i] - refMidi[i], allowOctaveShift) * 100.0
                 rawPaired.add(Triple(refMidi[i], sc, abs(sc)))
             }
         }
@@ -551,12 +577,13 @@ object VocalScoringEngine {
                 Triple("高音/换声区", cut2, hiM + 0.01)
             )
             buckets.forEachIndexed { idx, (label, bLo, bHi) ->
-                val sub = paired.filter { if (idx == 2) it.first >= bLo else (it.first >= bLo && it.first < bHi) }
+                val sub = paired.filter { if (idx == 2) (it.first >= bLo && it.first <= hiM + 2.5) else (it.first >= bLo && it.first < bHi) }
                 if (sub.isNotEmpty()) {
                     val bias = trimmedMean(sub.map { it.second }, 0.12)
                     val absErr = trimmedMean(sub.map { it.third }, 0.12)
-                    val minN = PitchMath.midiToNoteName(sub.minOf { it.first })
-                    val maxN = PitchMath.midiToNoteName(sub.maxOf { it.first })
+                    val sortedB = sub.map { it.first }.sorted()
+                    val minN = PitchMath.midiToNoteName(sortedB[(sortedB.size * 0.02).toInt()])
+                    val maxN = PitchMath.midiToNoteName(sortedB[min(sortedB.lastIndex, (sortedB.size * 0.98).toInt())])
                     val noteRange = if (minN == maxN) minN else "$minN–$maxN"
                     registers.add(RegisterPitchStat(label, noteRange, round1(bias), round1(absErr), sub.size))
                 }
@@ -898,6 +925,13 @@ object VocalScoringEngine {
         return bestShift
     }
 
+    private fun octaveAwareDiffSemitones(rawDiff: Double, allowOctaveShift: Boolean): Double {
+        if (!allowOctaveShift) return rawDiff
+        if (abs(rawDiff - 12.0) <= 1.25) return rawDiff - 12.0
+        if (abs(rawDiff + 12.0) <= 1.25) return rawDiff + 12.0
+        return rawDiff
+    }
+
     private fun evaluateSinglePhrase(
         phrase: VocalPhrase,
         prevPhraseEnd: Double,
@@ -909,7 +943,8 @@ object VocalScoringEngine {
         usrM: DoubleArray,
         usrV: BooleanArray,
         usrDb: DoubleArray,
-        transientIgnoreSec: Double
+        transientIgnoreSec: Double,
+        allowOctaveShift: Boolean
     ): PhraseEvaluation {
         val indices = times.indices.filter { times[it] in phrase.startTime..phrase.endTime }
         val refCount = indices.count { refV[it] }
@@ -931,7 +966,7 @@ object VocalScoringEngine {
         val meanCent: Double
         val signedBias: Double
         if (evalIdx.isNotEmpty()) {
-            val signed = evalIdx.map { (usrM[it] - refM[it]) * 100.0 }
+            val signed = evalIdx.map { octaveAwareDiffSemitones(usrM[it] - refM[it], allowOctaveShift) * 100.0 }
             val absC = signed.map { abs(it) }
             val sortedScores = absC.map { centErrorToScore(it) }.sortedDescending()
             val keepN = max(1, ceil(sortedScores.size * 0.88).toInt())
@@ -966,7 +1001,10 @@ object VocalScoringEngine {
                         val uV = (j in 0 until n) && usrV[j]
                         val rV = refV[i]
                         score += when {
-                            rV && uV -> 0.55 + 0.45 * (centErrorToScore(abs(usrM[j] - refM[i]) * 100.0) / 100.0)
+                            rV && uV -> {
+                                val d = octaveAwareDiffSemitones(usrM[j] - refM[i], allowOctaveShift)
+                                0.55 + 0.45 * (centErrorToScore(abs(d) * 100.0) / 100.0)
+                            }
                             !rV && !uV -> 0.35
                             rV && !uV -> -0.25
                             else -> -0.10
@@ -1006,7 +1044,7 @@ object VocalScoringEngine {
             val absTrend = movingAverage(valsU, min(vibCancelWin, max(5, valsU.size / 2)))
             val absDrift = stdDev(absTrend) * 100.0
             val pairedRes = cleanIdx.mapNotNull { idx ->
-                if (refV[idx] && refM[idx] > 0.0) usrM[idx] - refM[idx] else null
+                if (refV[idx] && refM[idx] > 0.0) octaveAwareDiffSemitones(usrM[idx] - refM[idx], allowOctaveShift) else null
             }
             val effectiveDrift = if (pairedRes.size >= 6) {
                 val relTrend = movingAverage(pairedRes, min(vibCancelWin, max(5, pairedRes.size / 2)))
@@ -1084,9 +1122,9 @@ object VocalScoringEngine {
         }
         if (start >= 0) segs.add(start to times.size)
 
-        val minVib = max(18, (0.45 * fps).roundToInt())
-        val minVibGap = max(15, (0.55 * fps).roundToInt())
-        val glissN = max(8, (0.15 * fps).roundToInt())
+        val minVib = max(20, (0.48 * fps).roundToInt())
+        val minVibGap = max(28, (1.10 * fps).roundToInt())
+        val glissN = max(8, (0.14 * fps).roundToInt())
 
         for ((s, e) in segs) {
             val len = e - s
@@ -1103,7 +1141,7 @@ object VocalScoringEngine {
                 }
                 val ratio = mono.toDouble() / max(1, glissN - 1)
                 val tailStd = stdDev(seg.slice(glissN until glissN + 10))
-                if (onsetConf >= 0.70 && abs(delta) in 1.5..7.0 && ratio >= 0.82 && tailStd <= 0.28) {
+                if (onsetConf >= 0.74 && abs(delta) in 1.8..7.0 && ratio >= 0.85 && tailStd <= 0.24) {
                     glissCount++
                     val dir = if (delta > 0) "上滑音" else "下滑音"
                     events.add(TechniqueEvent("glissando", times[s], times[s + glissN], "$dir ${String.format("%.1f", abs(delta))} 半音", round1(abs(delta))))
@@ -1123,7 +1161,7 @@ object VocalScoringEngine {
                         val slopePerSec = abs(slopePerFrame) * fps
                         val maxAbsRes = res.maxOfOrNull { abs(it) } ?: 999.0
                         val amp = sqrt(2.0) * stdDev(res.toList())
-                        if (slopePerSec <= 2.2 && maxAbsRes <= 145.0 && amp in 24.0..125.0) {
+                        if (slopePerSec <= 2.0 && maxAbsRes <= 140.0 && amp in 26.0..125.0) {
                             var crossings = 0
                             var lastSign = 0
                             for (c in res) {
@@ -1133,7 +1171,7 @@ object VocalScoringEngine {
                                 lastSign = sign
                             }
                             val (pf, br) = dominantVibratoFreq(res, hop)
-                            if (crossings >= 3 && pf in 4.4..7.6 && br >= 0.52) {
+                            if (crossings >= 4 && pf in 4.4..7.6 && br >= 0.58) {
                                 val absS = s + off
                                 val absE = s + wEnd - 1
                                 if (absS > lastEnd + minVibGap) {
@@ -1233,4 +1271,94 @@ object VocalScoringEngine {
     }
 
     private fun round1(v: Double): Double = round(v * 10.0) / 10.0
+
+    /** 应用内完整实测诊断日志（供真机测试一键复制排查音准/倍频/节奏/动态根因） */
+    fun buildDebugDiagnosticLog(report: VocalReport, reference: ReferenceAnalysis?): String {
+        val lines = ArrayList<String>()
+        lines.add("=== VocalPitchStudio Debug Log (Android v2.2.1) ===")
+        lines.add("Song: ${report.title} | ID: ${report.songId}")
+        if (reference != null) {
+            lines.add("Ref: mode=${reference.separationMode} ver=v${reference.analysisVersion} dur=${String.format("%.1fs", reference.duration)} sr=${reference.sampleRate} phrases=${reference.phrases.size} frames=${reference.frames.size}")
+        } else {
+            lines.add("Ref: <not loaded>")
+        }
+        val d = report.dimensions
+        lines.add("Score: ${report.totalScore1000}/1000 (${report.grade}) | P=${d.pitch.toInt()}(${(d.pitch * 3).roundToInt()}/300) R=${d.rhythm.toInt()}(${(d.rhythm * 2).roundToInt()}/200) E=${d.expression.toInt()}(${(d.expression * 1.5).roundToInt()}/150) B=${d.breathStability.toInt()}(${(d.breathStability * 1.5).roundToInt()}/150) A=${d.effectiveArticulation.toInt()}(${d.effectiveArticulation.roundToInt()}/100) T=${d.techniques.toInt()}(${d.techniques.roundToInt()}/100) Cov=${d.completeness.toInt()}%")
+        lines.add("Meta: lag=${String.format("%.0fms", report.estimatedLatencyMs)} oct=${report.octaveShiftSemitones} range=${report.lowestNote ?: "--"}–${report.highestNote ?: "--"} vib=${report.vibratoCount} gliss=${report.glissandoCount} userFrames=${report.userFrames.size}")
+
+        report.diagnostics?.let { diag ->
+            val regStr = diag.registers.joinToString(" | ") { "${it.label}(${it.noteRange}):${String.format("%+.0f¢", it.signedCentBias)}/abs${it.meanAbsCents.toInt()}¢(n=${it.sampleCount})" }
+            lines.add("Registers: $regStr")
+            lines.add("Rhythm: on=${diag.onBeatCount} early=${diag.earlyCount} late=${diag.lateCount} meanOnset=${String.format("%+.0fms", diag.meanOnsetMs)} | ${diag.worstRhythmDetail}")
+            lines.add("Dyn & Art: userDyn=${String.format("%.1fdB", diag.userDynamicRangeDb)} refDyn=${String.format("%.1fdB", diag.refDynamicRangeDb)} bright=${diag.articulationBrightness.toInt()}% swallow=${diag.swallowedNoteCount} tailDrop=${String.format("%+.0f¢", diag.tailPitchDropCents)}")
+        }
+
+        if (reference != null && report.userFrames.isNotEmpty()) {
+            val hop = if (reference.hopSeconds > 0) reference.hopSeconds else 0.01
+            val n = max(1, (max(reference.duration, 0.5) / hop).toInt())
+            val times = DoubleArray(n) { it * hop }
+            val lagSec = report.estimatedLatencyMs / 1000.0
+            val refS = sampleTrack(reference.frames, times)
+            val usrS = sampleTrack(report.userFrames, DoubleArray(n) { times[it] + lagSec })
+
+            fun statsStr(arr: List<Double>): String {
+                if (arr.isEmpty()) return "empty"
+                val s = arr.sorted()
+                fun q(p: Double): String {
+                    val v = s[((s.size - 1) * p).toInt().coerceIn(0, s.lastIndex)]
+                    return "${PitchMath.midiToNoteName(v)}(${String.format("%.1f", v)})"
+                }
+                return "min=${q(0.0)} p05=${q(0.05)} med=${q(0.50)} p95=${q(0.95)} max=${q(1.0)} n=${s.size}"
+            }
+            lines.add("RefMidi: ${statsStr((0 until n).mapNotNull { if (refS.voiced[it]) refS.midi[it] else null })}")
+            lines.add("UsrMidi: ${statsStr((0 until n).mapNotNull { if (usrS.voiced[it]) usrS.midi[it] else null })}")
+
+            var both = 0; var exact50 = 0; var octPlus = 0; var octMinus = 0; var otherErr = 0
+            for (i in 0 until n) {
+                if (refS.voiced[i] && usrS.voiced[i]) {
+                    both++
+                    val diffC = (usrS.midi[i] - report.octaveShiftSemitones - refS.midi[i]) * 100.0
+                    when {
+                        abs(diffC) <= 50.0 -> exact50++
+                        abs(diffC - 1200.0) <= 150.0 -> octPlus++
+                        abs(diffC + 1200.0) <= 150.0 -> octMinus++
+                        abs(diffC) > 150.0 -> otherErr++
+                    }
+                }
+            }
+            val b = max(1, both).toDouble()
+            lines.add(String.format("RawDiff(n=%d): within50c=%.1f%% | +12oct=%.1f%% | -12oct=%.1f%% | other>150c=%.1f%%", both, exact50 * 100.0 / b, octPlus * 100.0 / b, octMinus * 100.0 / b, otherErr * 100.0 / b))
+
+            lines.add("--- Lowest Phrases (up to 12) ---")
+            report.phrases.sortedBy { it.score }.take(12).forEach { p ->
+                val sIdx = max(0, kotlin.math.floor(p.startTime / hop).toInt())
+                val eIdx = min(n - 1, ceil(p.endTime / hop).toInt())
+                val pr = ArrayList<Double>(); val pu = ArrayList<Double>(); val pDiff = ArrayList<Double>()
+                var pOctP = 0; var pOctM = 0; var pOth = 0
+                for (i in sIdx..eIdx) {
+                    if (refS.voiced[i]) pr.add(refS.midi[i])
+                    if (usrS.voiced[i]) pu.add(usrS.midi[i])
+                    if (refS.voiced[i] && usrS.voiced[i]) {
+                        val dc = (usrS.midi[i] - report.octaveShiftSemitones - refS.midi[i]) * 100.0
+                        pDiff.add(dc)
+                        when {
+                            abs(dc - 1200.0) <= 150.0 -> pOctP++
+                            abs(dc + 1200.0) <= 150.0 -> pOctM++
+                            abs(dc) > 150.0 -> pOth++
+                        }
+                    }
+                }
+                fun rng(a: List<Double>): String {
+                    if (a.isEmpty()) return "--"
+                    val s = a.sorted()
+                    return "${PitchMath.midiToNoteName(s.first())}/${PitchMath.midiToNoteName(s[s.size / 2])}/${PitchMath.midiToNoteName(s.last())}"
+                }
+                val rawMedC = if (pDiff.isEmpty()) 0.0 else pDiff.sorted()[pDiff.size / 2]
+                val dn = max(1, pDiff.size).toDouble()
+                val lyr = if (p.lyric.isBlank()) "(无词)" else p.lyric.take(14)
+                lines.add(String.format("#%d [%.1f-%.1fs] sc=%.0f(P%.0f R%.0f B%.0f cov%.0f%% lag%+.0fms) | ref=%s usr=%s | rawMed=%+.0f¢ +12:%.0f%% -12:%.0f%% oth:%.0f%% | %s", p.phraseIndex + 1, p.startTime, p.endTime, p.score, p.pitchScore, p.rhythmScore, p.stabilityScore, p.coverage * 100.0, p.onsetOffsetMs, rng(pr), rng(pu), rawMedC, pOctP * 100.0 / dn, pOctM * 100.0 / dn, pOth * 100.0 / dn, lyr))
+            }
+        }
+        return lines.joinToString("\n")
+    }
 }

@@ -262,4 +262,77 @@ final class VocalScoringEngineTests: XCTestCase {
         XCTAssertEqual(lrc.singingLines.count, 2)
         XCTAssertEqual(lrc.lyrics(inStart: 13.0, endTime: 16.0), "假如爱有天意 终究会在一起")
     }
+
+    func testV221SustainedOctaveCleanerDoublePeriodAndDebugLog() {
+        // 1. 极弱基频男低音 D3 (0.22 基频 + 0.95 二次谐波 + 0.25 三次谐波)，2*tau 倍周期校验应稳锁真实基频 D3
+        let sr = 44_100.0
+        let f0 = 146.83
+        var samples = [Float](repeating: 0, count: 2048)
+        for i in 0..<2048 {
+            let phase = 2.0 * Double.pi * f0 * Double(i) / sr
+            samples[i] = Float(0.22 * sin(phase) + 0.95 * sin(2.0 * phase) + 0.25 * sin(3.0 * phase))
+        }
+        let tracker = RealtimePitchTracker(frameSize: 2048)
+        let fr = tracker.detectSingleFrame(samples: samples, sampleRate: sr, timestamp: 0)
+        XCTAssertTrue(fr.isVoiced)
+        XCTAssertLessThan(abs(1200.0 * log2(fr.frequency / f0)), 25.0, "极弱基频低音不应锁死到高八度二次谐波")
+
+        // 2. 连续 0.6s (60 帧) 持续 +12 半音高八度离群段 (C6 = MIDI 84) 落回 C5 (MIDI 72)
+        var longRef: [PitchFrame] = []
+        for k in 0..<400 {
+            let m: Double
+            if k >= 300 && k < 360 {
+                m = 84.0 // 连续 0.6s 误锁 C6
+            } else {
+                m = (k % 100 < 50) ? 55.0 : 67.0 // 全曲真实音域 G3–G4
+            }
+            longRef.append(PitchFrame(time: Double(k) * 0.01, frequency: PitchMath.midiToFreq(m), midi: m, confidence: 0.90, rmsDb: -15, isVoiced: true))
+        }
+        // 让 C6-12 = C5 (72) 落回 p90+3.5，这里把正常高音设为 69 (A4)，songP90=69, 72 <= 72.5
+        longRef = longRef.enumerated().map { idx, f in
+            if idx < 300 || idx >= 360 {
+                let m = (idx % 100 < 50) ? 55.0 : 69.0
+                return PitchFrame(time: f.time, frequency: PitchMath.midiToFreq(m), midi: m, confidence: 0.90, rmsDb: -15, isVoiced: true)
+            }
+            return f
+        }
+        let cleaned = CoreMLSeparationService.cleanReferenceOctaveOutliers(frames: longRef)
+        XCTAssertEqual(cleaned[330].midi, 72.0, accuracy: 0.2, "连续 0.6s C6 谐波段应被降八度折回 C5")
+
+        // 3. 副歌单句精确 +12 八度跳变在 allowOctaveShift=true 时不再冤扣音准，同时真跑调 (+2.5 半音) 依然严罚，且可生成诊断日志
+        let hop = 0.01
+        var refFrames: [PitchFrame] = []
+        var usrFrames: [PitchFrame] = []
+        for i in 0..<800 {
+            let t = Double(i) * hop
+            let inP1 = t >= 0.5 && t <= 2.5
+            let inP2 = t >= 3.2 && t <= 5.2
+            let inP3 = t >= 5.8 && t <= 7.5
+            if inP1 || inP2 || inP3 {
+                let rm = inP1 ? 57.0 : (inP2 ? 64.0 : 67.0)
+                let db = inP1 ? -20.0 : (inP2 ? -15.0 : -11.0)
+                refFrames.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(rm), midi: rm, confidence: 0.95, rmsDb: db, isVoiced: true, articulationClarity: 0.7))
+                // 第 3 句模拟 60% 帧强混触发 +12 八度跳变（类似《爱错》副歌外放），同时模拟外放 AGC 把动态压窄一半
+                let um = (inP3 && (i % 5 < 3)) ? (rm + 12.0) : rm
+                let uDb = -16.0 + (db + 16.0) * 0.55
+                usrFrames.append(PitchFrame(time: t + 0.15, frequency: PitchMath.midiToFreq(um), midi: um, confidence: 0.90, rmsDb: uDb, isVoiced: true, articulationClarity: 0.7))
+            } else {
+                let silent = PitchFrame(time: t, frequency: 0, midi: 0, confidence: 0, rmsDb: -80, isVoiced: false)
+                refFrames.append(silent)
+                usrFrames.append(silent)
+            }
+        }
+        let phrases = CoreMLSeparationService.segmentPhrases(frames: refFrames, hopSeconds: hop)
+        let ref = ReferenceAnalysis(songId: "v221-test", title: "八度与诊断日志回归", duration: 8.0, sampleRate: 44100, hopSeconds: hop, estimatedBpm: 90, estimatedKey: "A Minor", separationMode: "ai_mdx", frames: refFrames, phrases: phrases, analysisVersion: CoreMLSeparationService.currentAnalysisVersion)
+        let report = VocalScoringEngine.evaluatePerformance(reference: ref, userFrames: usrFrames, config: ScoringConfig(allowOctaveShift: true))
+        XCTAssertGreaterThanOrEqual(report.dimensions.pitch, 95.0, "精确 +12 八度对应不应拉低音准分，实测 \(report.dimensions.pitch)")
+        XCTAssertGreaterThanOrEqual(report.dimensions.expression, 88.0, "外放 AGC 压缩后感情分应保持高相关，实测 \(report.dimensions.expression)")
+
+        let log = VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: ref)
+        XCTAssertTrue(log.contains("VocalPitchStudio Debug Log"))
+        XCTAssertTrue(log.contains("RawDiff"))
+        XCTAssertTrue(log.contains("RefMidi"))
+        XCTAssertTrue(log.contains("UsrMidi"))
+        XCTAssertTrue(log.contains("Lowest Phrases"))
+    }
 }

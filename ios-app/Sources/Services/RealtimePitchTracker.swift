@@ -249,12 +249,13 @@ public final class RealtimePitchTracker {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: conf, rmsDb: rmsDb, isVoiced: false)
         }
 
-        // 标准 MPM 阈值 0.88（彻底压制手机外放/低音区弱基频误选 2 倍频泛音的问题，同时不影响纯真基频与弱假声）
-        let cutoff = 0.88 * maxPeakVal
-        let chosen: (tau: Int, val: Double)
+        // 抗二次谐波 MPM 选峰（0.92 阈值 + 2*tau 基频倍周期校验 + 严控 hintMidi 锁定门限 0.90）：
+        // 彻底根治外放低音弱基频/强混撕裂高音触发 +12 半音锁死整句的问题！
+        let cutoff = 0.92 * maxPeakVal
+        var chosen: (tau: Int, val: Double)
         if let hint = hintMidi,
            let continuousPeak = keyMaxima.first(where: { peak in
-               guard peak.val >= 0.78 * maxPeakVal else { return false }
+               guard peak.val >= 0.90 * maxPeakVal else { return false }
                let f = sampleRate / Double(peak.tau)
                guard f >= minFrequency && f <= maxFrequency else { return false }
                return abs(PitchMath.freqToMidi(f) - hint) <= 3.0
@@ -262,6 +263,19 @@ public final class RealtimePitchTracker {
             chosen = continuousPeak
         } else {
             chosen = keyMaxima.first(where: { $0.val >= cutoff }) ?? keyMaxima[0]
+        }
+
+        // 倍周期基频校验：若选中的峰在 2*tau（低八度真实基频）处存在明显更强的自相关峰（高出 > 0.035），
+        // 说明当前峰是二次谐波（+12 半音），立刻切回真实基频 2*tau！
+        let doubleTau = chosen.tau * 2
+        if doubleTau < maxTau {
+            let tol = max(2, Int((Double(doubleTau) * 0.06).rounded()))
+            if let fundPeak = keyMaxima
+                .filter({ abs($0.tau - doubleTau) <= tol })
+                .max(by: { $0.val < $1.val }),
+               fundPeak.val > chosen.val + 0.035 {
+                chosen = fundPeak
+            }
         }
         let (refinedTau, refinedClarity) = parabolicInterpolation(nsdf, index: chosen.tau)
         guard refinedTau > 0 else {

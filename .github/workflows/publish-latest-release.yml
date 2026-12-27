@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：修复精修制谱进度反馈、彻底解决歌词切行回跳延迟、升级整句音高+包络联合节奏对齐与自然颤音气息评估、抑制低音区倍频毛刺并优化假声词级标注。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：根治强混高音与低音区二次谐波倍频锁死、升级连续多帧高八度参考轨清洗(v4)、优化抗外放压缩的乐句级感情动态评分与自然颤音计数，并在复盘页新增一键可复制实测诊断日志。",
                               "minOSVersion": min_os
                           }
                       ],

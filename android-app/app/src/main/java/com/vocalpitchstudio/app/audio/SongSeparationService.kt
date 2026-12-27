@@ -44,7 +44,7 @@ import kotlin.math.tanh
  * - 人声能量比 + 同步歌词时段双重过滤纯前奏/间奏，背景音乐绝不生成跟唱音高条
  */
 object SongSeparationService {
-    const val CURRENT_ANALYSIS_VERSION = 3
+    const val CURRENT_ANALYSIS_VERSION = 4
     private const val N_FFT = 2048
     private const val HOP_SIZE = 512
 
@@ -1017,13 +1017,15 @@ object SongSeparationService {
         return out
     }
 
-    /** 清理离线参考人声 F0 中偶发的二次谐波 (+12 半音) 或次谐波 (-12 半音) 跳变毛刺 */
+    /** 清理离线参考人声 F0 中偶发及连续多帧的二次谐波 (+12 半音) 或次谐波 (-12 半音) 跳变毛刺 */
     fun cleanReferenceOctaveOutliers(frames: List<PitchFrame>): List<PitchFrame> {
         val confidentMidis = frames
             .mapNotNull { if (it.isVoiced && it.midi > 0.0 && it.confidence >= 0.70) it.midi else null }
             .sorted()
         if (confidentMidis.size < 20) return frames
+        val songP10 = confidentMidis[(confidentMidis.size * 0.10).toInt()]
         val songMedian = confidentMidis[confidentMidis.size / 2]
+        val songP90 = confidentMidis[min(confidentMidis.lastIndex, (confidentMidis.size * 0.90).toInt())]
 
         val out = frames.toMutableList()
         val n = out.size
@@ -1043,12 +1045,14 @@ object SongSeparationService {
                 songMedian
             }
             val diffLocal = fr.midi - localMed
-            if ((abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96) ||
-                (fr.midi > songMedian + 16.5 && abs((fr.midi - 12.0) - localMed) <= 4.0)
-            ) {
-                val fixedM = fr.midi - 12.0
-                out[i] = fr.copy(midi = fixedM, frequency = PitchMath.midiToFreq(fixedM))
-            } else if (abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songMedian + 14.0) {
+            val foldedDown = fr.midi - 12.0
+            val isLocalHarmonicSpike = abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96
+            val isSustainedHighHarmonic = fr.midi > songP90 + 7.5 &&
+                foldedDown in (songP10 - 2.0)..(songP90 + 3.5) &&
+                fr.midi >= 77.0
+            if (isLocalHarmonicSpike || isSustainedHighHarmonic) {
+                out[i] = fr.copy(midi = foldedDown, frequency = PitchMath.midiToFreq(foldedDown))
+            } else if (abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songP90 + 6.0) {
                 val fixedM = fr.midi + 12.0
                 out[i] = fr.copy(midi = fixedM, frequency = PitchMath.midiToFreq(fixedM))
             }

@@ -1,5 +1,8 @@
 import AVFoundation
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 private enum ReviewAudioMode: String, CaseIterable, Identifiable {
     case mine = "听我的"
@@ -30,6 +33,9 @@ struct VocalReportView: View {
     @State private var showOriginalTrack: Bool = true
     @State private var showMyTrack: Bool = true
     @State private var showRulesSheet: Bool = false
+    @State private var showDebugLogSheet: Bool = false
+    @State private var debugLogText: String = ""
+    @State private var copiedDebugLog: Bool = false
     @State private var showDeleteAudioAlert: Bool = false
 
     // 全曲连续双轨同步播放状态
@@ -147,6 +153,9 @@ struct VocalReportView: View {
         .sheet(isPresented: $showRulesSheet) {
             scoringFormulaSheet
         }
+        .sheet(isPresented: $showDebugLogSheet) {
+            debugLogSheet
+        }
         .alert("删除本场干声录音？", isPresented: $showDeleteAudioAlert) {
             Button("取消", role: .cancel) {}
             Button("删除干声", role: .destructive) {
@@ -181,18 +190,35 @@ struct VocalReportView: View {
                     .lineLimit(1)
             }
             Spacer()
-            Button {
-                showRulesSheet = true
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "info.circle")
-                    Text("评分规则")
+            HStack(spacing: 6) {
+                Button {
+                    debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: reference)
+                    copiedDebugLog = false
+                    showDebugLogSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                        Text("日志")
+                    }
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(KTVTheme.neonAmber.opacity(0.18), in: Capsule())
+                    .foregroundStyle(KTVTheme.neonAmber)
                 }
-                .font(.caption2.bold())
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
-                .foregroundStyle(KTVTheme.neonCyan)
+                Button {
+                    showRulesSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "info.circle")
+                        Text("规则")
+                    }
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
+                    .foregroundStyle(KTVTheme.neonCyan)
+                }
             }
             .buttonStyle(.plain)
         }
@@ -1124,6 +1150,36 @@ struct VocalReportView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 11))
         )
+    }
+
+    private var debugLogSheet: some View {
+        NavigationStack {
+            ScrollView([.vertical, .horizontal]) {
+                Text(debugLogText)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(Color.black.opacity(0.92))
+            .foregroundStyle(Color(red: 0.86, green: 0.94, blue: 1.0))
+            .navigationTitle("实测诊断日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showDebugLogSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(copiedDebugLog ? "✓ 已复制" : "一键复制") {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = debugLogText
+                        #endif
+                        copiedDebugLog = true
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 
     private var scoringFormulaSheet: some View {

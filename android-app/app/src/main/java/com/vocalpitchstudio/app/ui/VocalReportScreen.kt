@@ -1,5 +1,8 @@
 package com.vocalpitchstudio.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
@@ -48,11 +51,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
+import com.vocalpitchstudio.app.audio.VocalScoringEngine
 import com.vocalpitchstudio.app.audio.VoiceDemoLabService
 import com.vocalpitchstudio.app.model.DiagnosisItem
 import com.vocalpitchstudio.app.model.PhraseEvaluation
@@ -106,6 +111,9 @@ fun VocalReportScreen(
     var showOriginal by remember { mutableStateOf(true) }
     var showMine by remember { mutableStateOf(true) }
     var showRulesDialog by remember { mutableStateOf(false) }
+    var showDebugLogDialog by remember { mutableStateOf(false) }
+    var debugLogText by remember { mutableStateOf("") }
+    var copiedDebugLog by remember { mutableStateOf(false) }
     var showDeleteAudioDialog by remember { mutableStateOf(false) }
 
     // v2.0 低调试验区：我的音色满分示范版（默认折叠在报告底部）
@@ -364,6 +372,42 @@ fun VocalReportScreen(
         )
     }
 
+    if (showDebugLogDialog) {
+        AlertDialog(
+            onDismissRequest = { showDebugLogDialog = false },
+            title = { Text("实测诊断日志", fontWeight = FontWeight.Bold) },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF0A0F1E))
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        debugLogText,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFFDBEAFE),
+                        lineHeight = 14.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("VocalPitchStudioDebugLog", debugLogText))
+                    copiedDebugLog = true
+                }) { Text(if (copiedDebugLog) "✓ 已复制" else "一键复制", color = KTVColors.NeonCyan) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDebugLogDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+
     if (showRulesDialog) {
         AlertDialog(
             onDismissRequest = { showRulesDialog = false },
@@ -433,17 +477,34 @@ fun VocalReportScreen(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                "ⓘ 评分规则",
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                color = KTVColors.NeonCyan,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(KTVColors.NeonCyan.copy(alpha = 0.16f))
-                    .clickable { showRulesDialog = true }
-                    .padding(horizontal = 9.dp, vertical = 5.dp)
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "🪵 日志",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = KTVColors.NeonAmber,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(KTVColors.NeonAmber.copy(alpha = 0.16f))
+                        .clickable {
+                            debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report, reference)
+                            copiedDebugLog = false
+                            showDebugLogDialog = true
+                        }
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                )
+                Text(
+                    "ⓘ 规则",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = KTVColors.NeonCyan,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(KTVColors.NeonCyan.copy(alpha = 0.16f))
+                        .clickable { showRulesDialog = true }
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                )
+            }
         }
 
         // 双 Tab 切换器
