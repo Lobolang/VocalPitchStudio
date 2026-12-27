@@ -42,6 +42,16 @@ struct VocalReportView: View {
     @State private var wasPlayingBeforeScrub: Bool = false
     @State private var syncTimer: Timer?
 
+    // v2.0 低调试验区：我的音色满分示范版（含 BGM 回放，默认折叠在报告底部）
+    @State private var showTimbreLab: Bool = false
+    @State private var seedVCServerURL: String = VoiceDemoLabService.savedServerURL
+    @State private var isGeneratingDemo: Bool = false
+    @State private var labStatusText: String?
+    @State private var generatedDemo: VoiceDemoLabService.GeneratedDemo?
+    @State private var demoPlayer: AVAudioPlayer?
+    @State private var isPlayingDemo: Bool = false
+    @State private var demoPlayWithBgm: Bool = true
+
     private let warmOrange = Color(red: 0.99, green: 0.57, blue: 0.24)
     private let mixPurple = Color(red: 0.72, green: 0.45, blue: 0.98)
 
@@ -58,6 +68,11 @@ struct VocalReportView: View {
 
     private var originalVocalsURL: URL? {
         let url = library.vocalsURL(for: report.songId)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private var accompanimentAudioURL: URL? {
+        let url = library.accompanimentURL(for: report.songId)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
@@ -115,6 +130,7 @@ struct VocalReportView: View {
         }
         .onDisappear {
             tearDownPlayers()
+            cleanUpDemoLab()
             library.deleteTemporaryReviewFile(at: tempUserAudioURL)
         }
         .sheet(isPresented: $showRulesSheet) {
@@ -630,8 +646,229 @@ struct VocalReportView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+
+                // 5. 低调折叠的实验室入口（仅本次有临时干声时可生成，不喧宾夺主）
+                discreetTimbreLabSection
             }
             .padding()
+        }
+    }
+
+    private var discreetTimbreLabSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { showTimbreLab.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("🧪 实验室 · 我的音色满分版（含BGM）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.62))
+                    Spacer()
+                    Text(showTimbreLab ? "收起 ▾" : "试验 ▸")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 11))
+                .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.white.opacity(0.08), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+
+            if showTimbreLab {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("连接你电脑的开源 Seed-VC（RTX 显卡免费本地跑），用本次干声作音色样本，按原唱六维唱功重唱并混入原曲 BGM 回放。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 6) {
+                        TextField("Seed-VC 地址，如 http://192.168.1.8:7865", text: $seedVCServerURL)
+                            .font(.caption2.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                        Button("保存") {
+                            VoiceDemoLabService.savedServerURL = seedVCServerURL
+                            labStatusText = "✓ 已保存服务地址"
+                        }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(KTVTheme.neonCyan.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(KTVTheme.neonCyan)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            runSeedVCDemo()
+                        } label: {
+                            Text(isGeneratingDemo ? "生成中…" : "✨ AI音色替换+BGM")
+                                .font(.caption2.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(KTVTheme.neonPink.opacity(0.24), in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(KTVTheme.neonPink.opacity(0.55), lineWidth: 0.9))
+                                .foregroundStyle(KTVTheme.neonPink)
+                        }
+                        .disabled(isGeneratingDemo || !hasTempUserAudio || originalVocalsURL == nil || accompanimentAudioURL == nil)
+
+                        Button {
+                            runOfflineMixDemo()
+                        } label: {
+                            Text("离线BGM混音")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                        .disabled(isGeneratingDemo || !hasTempUserAudio || accompanimentAudioURL == nil)
+                    }
+
+                    if !hasTempUserAudio {
+                        Text("历史报告不保留干声，请重新唱完一曲后在当次报告里体验。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let status = labStatusText {
+                        Text(status)
+                            .font(.caption2)
+                            .foregroundStyle(KTVTheme.neonAmber)
+                    }
+
+                    if let demo = generatedDemo {
+                        HStack(spacing: 8) {
+                            Button {
+                                toggleDemoPlayback(demo)
+                            } label: {
+                                Label(isPlayingDemo ? "暂停试听" : "播放 \(demo.engineLabel)", systemImage: isPlayingDemo ? "pause.fill" : "play.fill")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(KTVTheme.neonGreen.opacity(0.24), in: Capsule())
+                                    .foregroundStyle(KTVTheme.neonGreen)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                demoPlayWithBgm.toggle()
+                                if isPlayingDemo {
+                                    stopDemoPlayback()
+                                    toggleDemoPlayback(demo)
+                                }
+                            } label: {
+                                Text(demoPlayWithBgm ? "🎵 含BGM" : "🎙 纯人声")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .background(Color.white.opacity(0.10), in: Capsule())
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(11)
+                .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 11))
+                .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.white.opacity(0.08), lineWidth: 0.8))
+            }
+        }
+    }
+
+    private func runSeedVCDemo() {
+        guard let uURL = tempUserAudioURL, let vURL = originalVocalsURL, let bURL = accompanimentAudioURL else { return }
+        VoiceDemoLabService.savedServerURL = seedVCServerURL
+        pausePlayback()
+        stopDemoPlayback()
+        isGeneratingDemo = true
+        labStatusText = "准备上传至 Seed-VC 服务…"
+        let addr = seedVCServerURL
+        Task {
+            do {
+                let res = try await VoiceDemoLabService.generateWithSeedVC(
+                    serverBaseURL: addr,
+                    userVoiceURL: uURL,
+                    originalVocalsURL: vURL,
+                    accompanimentURL: bURL
+                ) { msg in
+                    Task { @MainActor in labStatusText = msg }
+                }
+                generatedDemo = res
+                labStatusText = "✓ 生成完成（退出报告自动清理临时音频）"
+            } catch {
+                labStatusText = error.localizedDescription
+            }
+            isGeneratingDemo = false
+        }
+    }
+
+    private func runOfflineMixDemo() {
+        guard let uURL = tempUserAudioURL, let bURL = accompanimentAudioURL else { return }
+        pausePlayback()
+        stopDemoPlayback()
+        isGeneratingDemo = true
+        labStatusText = "正在本地对齐延迟并混入 BGM…"
+        let lag = report.estimatedLatencyMs
+        Task.detached {
+            do {
+                let res = try VoiceDemoLabService.generateOfflineBgmMix(
+                    userVoiceURL: uURL,
+                    accompanimentURL: bURL,
+                    latencyMs: lag
+                )
+                await MainActor.run {
+                    generatedDemo = res
+                    labStatusText = "✓ 已生成离线 BGM 混音试听"
+                    isGeneratingDemo = false
+                }
+            } catch {
+                await MainActor.run {
+                    labStatusText = "混音失败：\(error.localizedDescription)"
+                    isGeneratingDemo = false
+                }
+            }
+        }
+    }
+
+    private func toggleDemoPlayback(_ demo: VoiceDemoLabService.GeneratedDemo) {
+        if isPlayingDemo {
+            stopDemoPlayback()
+            return
+        }
+        pausePlayback()
+        let url = demoPlayWithBgm ? demo.fullMixURL : demo.vocalOnlyURL
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+            try AVAudioSession.sharedInstance().setActive(true)
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.prepareToPlay()
+            p.play()
+            demoPlayer = p
+            isPlayingDemo = true
+        } catch {
+            labStatusText = "播放失败：\(error.localizedDescription)"
+            stopDemoPlayback()
+        }
+    }
+
+    private func stopDemoPlayback() {
+        demoPlayer?.stop()
+        demoPlayer = nil
+        isPlayingDemo = false
+    }
+
+    private func cleanUpDemoLab() {
+        stopDemoPlayback()
+        if let d = generatedDemo {
+            if d.vocalOnlyURL != tempUserAudioURL {
+                try? FileManager.default.removeItem(at: d.vocalOnlyURL)
+            }
+            try? FileManager.default.removeItem(at: d.fullMixURL)
+            generatedDemo = nil
         }
     }
 

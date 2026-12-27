@@ -1,0 +1,81 @@
+package com.vocalpitchstudio.app
+
+import com.vocalpitchstudio.app.audio.VocalCueAnalyzer
+import com.vocalpitchstudio.app.audio.VocalCueSheet
+import com.vocalpitchstudio.app.audio.VocalDynamicLevel
+import com.vocalpitchstudio.app.audio.VocalSlideKind
+import com.vocalpitchstudio.app.model.NoteBlock
+import com.vocalpitchstudio.app.model.PitchFrame
+import com.vocalpitchstudio.app.model.PitchMath
+import com.vocalpitchstudio.app.model.ReferenceAnalysis
+import com.vocalpitchstudio.app.model.VocalPhrase
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.sin
+
+class VocalCueAnalyzerTest {
+
+    @Test
+    fun detectsBreathFalsettoStrongVibratoSlideAndEnvelope() {
+        val frames = ArrayList<PitchFrame>()
+        for (i in 0 until 80) {
+            val t = 1.0 + i * 0.01
+            val vib = 0.35 * sin(2.0 * PI * 5.5 * (t - 1.0))
+            val midi = 67.0 + vib
+            frames.add(PitchFrame(t, PitchMath.midiToFreq(midi), midi, 0.92, -12.0, true))
+        }
+        for (i in 0 until 60) {
+            val t = 1.8 + i * 0.01
+            frames.add(PitchFrame(t, 0.0, 0.0, 0.05, -68.0, false))
+        }
+        for (i in 0 until 70) {
+            val t = 2.4 + i * 0.01
+            frames.add(PitchFrame(t, PitchMath.midiToFreq(72.0), 72.0, 0.88, -24.0, true))
+        }
+        for (i in 0 until 55) {
+            val t = 3.15 + i * 0.01
+            val m = if (i < 4) 60.0 + i * 0.5 else 62.0
+            frames.add(PitchFrame(t, PitchMath.midiToFreq(m), m, 0.90, -17.0, true))
+        }
+
+        val n1 = NoteBlock(1.0, 1.8, 67.0)
+        val n2 = NoteBlock(2.4, 3.1, 72.0)
+        val n3 = NoteBlock(3.15, 3.7, 62.0)
+
+        val ref = ReferenceAnalysis(
+            songId = "test-cue",
+            title = "Test Cue Song",
+            duration = 4.0,
+            sampleRate = 44100,
+            hopSeconds = 0.01,
+            estimatedBpm = 90.0,
+            estimatedKey = "C Major",
+            separationMode = "onnx_mdx",
+            frames = frames,
+            phrases = listOf(VocalPhrase(0, 1.0, 3.7, "测试乐句", listOf(n1, n2, n3)))
+        )
+
+        val sheet = VocalCueAnalyzer.analyze(ref)
+
+        assertTrue(sheet.breathPoints.size >= 2)
+        assertTrue(sheet.breathPoints.any { it.time in 1.8..2.4 && it.isDeepBreath })
+
+        val cue1 = sheet.noteCues[VocalCueSheet.noteKey(n1)]
+        assertNotNull(cue1)
+        assertEquals(VocalDynamicLevel.STRONG, cue1?.dynamicLevel)
+        assertEquals(true, cue1?.hasVibrato)
+
+        val cue2 = sheet.noteCues[VocalCueSheet.noteKey(n2)]
+        assertNotNull(cue2)
+        assertEquals(true, cue2?.isFalsetto)
+        assertEquals(true, cue2?.isPeakNote)
+
+        val cue3 = sheet.noteCues[VocalCueSheet.noteKey(n3)]
+        assertEquals(VocalSlideKind.UP, cue3?.slideKind)
+
+        assertTrue(sheet.envelopeValue(1.4) > sheet.envelopeValue(2.1) + 0.3f)
+    }
+}

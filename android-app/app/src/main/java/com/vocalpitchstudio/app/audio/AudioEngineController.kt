@@ -98,8 +98,23 @@ class AudioEngineController(private val cacheDir: File? = null) {
     private val _playbackRate = MutableStateFlow(1.0f)
     val playbackRate: StateFlow<Float> = _playbackRate.asStateFlow()
 
+    // v2.0 扒唱 A–B 区间循环状态
+    private val _isABLoopEnabled = MutableStateFlow(false)
+    val isABLoopEnabled: StateFlow<Boolean> = _isABLoopEnabled.asStateFlow()
+
+    private val _loopPointA = MutableStateFlow(0.0)
+    val loopPointA: StateFlow<Double> = _loopPointA.asStateFlow()
+
+    private val _loopPointB = MutableStateFlow(0.0)
+    val loopPointB: StateFlow<Double> = _loopPointB.asStateFlow()
+
+    private val _loopIterationCount = MutableStateFlow(1)
+    val loopIterationCount: StateFlow<Int> = _loopIterationCount.asStateFlow()
+
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+    private var hasAppliedCustomPlaybackParams = false
 
     private val sampleRate = 44_100
     private val frameSize = 2048
@@ -167,8 +182,23 @@ class AudioEngineController(private val cacheDir: File? = null) {
     }
 
     fun setPlaybackRate(rate: Float) {
-        _playbackRate.value = rate.coerceIn(0.75f, 1.25f)
+        _playbackRate.value = rate.coerceIn(0.65f, 1.25f)
         applyPlaybackParams()
+    }
+
+    fun setABLoop(a: Double, b: Double, enabled: Boolean) {
+        val dur = max(1.0, _songDuration.value)
+        val clampedA = a.coerceIn(0.0, max(0.0, dur - 0.8))
+        val clampedB = b.coerceIn(clampedA + 0.8, max(clampedA + 0.8, dur))
+        _loopPointA.value = clampedA
+        _loopPointB.value = clampedB
+        _isABLoopEnabled.value = enabled
+        _loopIterationCount.value = 1
+    }
+
+    fun clearABLoop() {
+        _isABLoopEnabled.value = false
+        _loopIterationCount.value = 1
     }
 
     fun clearHistory() {
@@ -186,13 +216,14 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
     private fun applyPlaybackParams() {
         val needParams = abs(_pitchShiftSemitones.value) > 0.01f || abs(_playbackRate.value - 1.0f) > 0.01f
-        if (!needParams) return
+        if (!needParams && !hasAppliedCustomPlaybackParams) return
         val pitchFactor = 2.0.pow(_pitchShiftSemitones.value / 12.0).toFloat().coerceIn(0.5f, 2.0f)
         val speedFactor = _playbackRate.value.coerceIn(0.5f, 2.0f)
         listOfNotNull(accPlayer, vocalPlayer).forEach { mp ->
             runCatching {
                 if (mp.isPlaying) {
                     mp.playbackParams = PlaybackParams().setPitch(pitchFactor).setSpeed(speedFactor)
+                    hasAppliedCustomPlaybackParams = needParams
                 }
             }
         }
@@ -344,6 +375,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
                 accPlayer = acc
                 vocalPlayer = voc
+                hasAppliedCustomPlaybackParams = false
                 _songDuration.value = acc.duration / 1000.0
                 _currentTime.value = 0.0
 
@@ -366,7 +398,16 @@ class AudioEngineController(private val cacheDir: File? = null) {
                             } else {
                                 min((System.currentTimeMillis() - wallStart) / 1000.0, 0.25)
                             }
-                            _currentTime.value = t.coerceIn(0.0, _songDuration.value)
+                            val clampedT = t.coerceIn(0.0, _songDuration.value)
+                            _currentTime.value = clampedT
+
+                            // v2.0 扒唱 A–B 区间自动无缝循环回跳
+                            val b = _loopPointB.value
+                            val a = _loopPointA.value
+                            if (_isABLoopEnabled.value && b > a + 0.6 && clampedT >= b - 0.04) {
+                                _loopIterationCount.value = _loopIterationCount.value + 1
+                                seekSingAlong(a)
+                            }
                         }
                         delay(16L)
                     }

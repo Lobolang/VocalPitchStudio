@@ -48,6 +48,8 @@ import com.vocalpitchstudio.app.audio.AndroidRoutingMode
 import com.vocalpitchstudio.app.audio.AudioEngineController
 import com.vocalpitchstudio.app.audio.ScoringConfig
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
+import com.vocalpitchstudio.app.audio.VocalCueAnalyzer
+import com.vocalpitchstudio.app.audio.VocalCueSheet
 import com.vocalpitchstudio.app.audio.VocalScoringEngine
 import com.vocalpitchstudio.app.model.LRCLyrics
 import com.vocalpitchstudio.app.model.PitchMath
@@ -69,8 +71,17 @@ fun SingStudioScreen(
 ) {
     val scope = rememberCoroutineScope()
     var analysis by remember { mutableStateOf(repo.loadAnalysis(song.id)) }
+    val cueSheet = remember(analysis) { VocalCueAnalyzer.analyze(analysis) }
     var lyrics by remember { mutableStateOf<LRCLyrics?>(repo.loadLyrics(song.id)) }
     var allowOctaveShift by remember { mutableStateOf(true) }
+
+    // v2.0 扒唱精练（A–B 循环）与原唱细节标注开关
+    var isStudyMode by remember { mutableStateOf(false) }
+    var showBreathCues by remember { mutableStateOf(true) }
+    var showExpressionCues by remember { mutableStateOf(true) }
+    var studyAudioPreset by remember { mutableStateOf("vocal") } // "vocal" | "mix" | "bgm"
+    var pointA by remember { mutableDoubleStateOf(0.0) }
+    var pointB by remember { mutableDoubleStateOf(8.0) }
 
     val isRunning by audio.isRunning.collectAsState()
     val isPlayingSong by audio.isPlayingSong.collectAsState()
@@ -86,6 +97,8 @@ fun SingStudioScreen(
     val guideVolume by audio.guideVocalVolume.collectAsState()
     val pitchShift by audio.pitchShiftSemitones.collectAsState()
     val playbackRate by audio.playbackRate.collectAsState()
+    val isABLoopEnabled by audio.isABLoopEnabled.collectAsState()
+    val loopCount by audio.loopIterationCount.collectAsState()
 
     var lastScoredPhrase by remember { mutableIntStateOf(-1) }
     var liveRating by remember { mutableStateOf<String?>(null) }
@@ -125,6 +138,53 @@ fun SingStudioScreen(
         wasPlayingBeforeScrub = false
     }
 
+    fun syncABToEngine(enabled: Boolean = isStudyMode) {
+        audio.setABLoop(pointA, pointB, enabled)
+    }
+
+    fun applyStudyAudioPreset(preset: String) {
+        studyAudioPreset = preset
+        when (preset) {
+            "vocal" -> {
+                audio.setAccompanimentVolume(0f)
+                audio.setGuideVocalVolume(1.0f)
+            }
+            "mix" -> {
+                audio.setAccompanimentVolume(0.30f)
+                audio.setGuideVocalVolume(1.0f)
+            }
+            else -> {
+                audio.setAccompanimentVolume(0.95f)
+                audio.setGuideVocalVolume(0f)
+            }
+        }
+    }
+
+    fun lockCurrentPhraseForAB(autoSeek: Boolean = true) {
+        val phrases = analysis?.phrases.orEmpty()
+        val cur = currentTime
+        if (phrases.isNotEmpty()) {
+            val target = phrases.firstOrNull { cur in (it.startTime - 0.4)..(it.endTime + 0.4) }
+                ?: phrases.firstOrNull { it.startTime >= cur }
+                ?: phrases.last()
+            pointA = kotlin.math.max(0.0, target.startTime - 0.25)
+            pointB = kotlin.math.min(totalDur, kotlin.math.max(pointA + 1.5, target.endTime + 0.3))
+        } else {
+            pointA = kotlin.math.max(0.0, cur)
+            pointB = kotlin.math.min(totalDur, pointA + 6.0)
+        }
+        syncABToEngine(true)
+        if (autoSeek && isPlayingSong) performSeek(pointA)
+    }
+
+    LaunchedEffect(analysis) {
+        val first = analysis?.phrases?.firstOrNull()
+        if (first != null) {
+            pointA = kotlin.math.max(0.0, first.startTime - 0.25)
+            pointB = kotlin.math.min(totalDur, kotlin.math.max(pointA + 2.0, first.endTime + 0.25))
+        }
+    }
+
     val lrcPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
@@ -148,27 +208,30 @@ fun SingStudioScreen(
         onFinishedReport(report, ref, tempReviewFile)
     }
 
-    LaunchedEffect(currentTime, isPaused) {
+    LaunchedEffect(currentTime, isPaused, isStudyMode, isABLoopEnabled) {
         if (!isDraggingProgress) dragProgressTime = currentTime
         if (isPaused) return@LaunchedEffect
-        val phrases = analysis?.phrases ?: return@LaunchedEffect
-        val done = phrases.lastOrNull { it.endTime <= currentTime - 0.1 && it.index > lastScoredPhrase }
-        if (done != null) {
-            lastScoredPhrase = done.index
-            val (sc, rt) = VocalScoringEngine.evaluateRealtimePhrase(
-                done, history, pitchShift.toDouble(), allowOctaveShift
-            )
-            liveScore = sc
-            liveRating = rt
-            combo = if (rt == "Perfect" || rt == "Great" || rt == "Good") combo + 1 else 0
+        if (!isStudyMode) {
+            val phrases = analysis?.phrases ?: return@LaunchedEffect
+            val done = phrases.lastOrNull { it.endTime <= currentTime - 0.1 && it.index > lastScoredPhrase }
+            if (done != null) {
+                lastScoredPhrase = done.index
+                val (sc, rt) = VocalScoringEngine.evaluateRealtimePhrase(
+                    done, history, pitchShift.toDouble(), allowOctaveShift
+                )
+                liveScore = sc
+                liveRating = rt
+                combo = if (rt == "Perfect" || rt == "Great" || rt == "Good") combo + 1 else 0
+            }
         }
-        if (isPlayingSong && songDuration > 1.0 && currentTime >= songDuration - 0.15) {
+        if (!isABLoopEnabled && isPlayingSong && songDuration > 1.0 && currentTime >= songDuration - 0.15) {
             finishAndScore()
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
+            audio.clearABLoop()
             if (audio.isRunning.value) audio.stop()
             if (!navigatedToReport) repo.deleteTemporaryReviewFile(tempReviewFile)
         }
@@ -247,6 +310,52 @@ fun SingStudioScreen(
             )
         }
 
+        // 1.5 模式切换：正常跟唱 / 扒唱精练 (A-B)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(11.dp))
+                .background(Color.Black.copy(alpha = 0.35f))
+                .border(0.8.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(11.dp))
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (!isStudyMode) KTVColors.AccentBrush else androidx.compose.ui.graphics.SolidColor(Color.Transparent))
+                    .clickable {
+                        isStudyMode = false
+                        audio.clearABLoop()
+                        audio.setPlaybackRate(1.0f)
+                        audio.setAccompanimentVolume(1.0f)
+                        audio.setGuideVocalVolume(0f)
+                    }
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("🎤 正常跟唱", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = if (!isStudyMode) Color.White else Color.White.copy(alpha = 0.65f))
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isStudyMode) KTVColors.AccentBrush else androidx.compose.ui.graphics.SolidColor(Color.Transparent))
+                    .clickable {
+                        isStudyMode = true
+                        lockCurrentPhraseForAB(autoSeek = false)
+                        applyStudyAudioPreset(studyAudioPreset)
+                        if (kotlin.math.abs(playbackRate - 1.0f) < 0.02f) audio.setPlaybackRate(0.75f)
+                        syncABToEngine(true)
+                    }
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("🔁 扒唱精练 (A-B)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = if (isStudyMode) Color.White else Color.White.copy(alpha = 0.65f))
+            }
+        }
+
         // 2. 同步滚动歌词卡（点击可弹出选句跳转进度）
         GlassCard(
             modifier = Modifier
@@ -320,6 +429,12 @@ fun SingStudioScreen(
                 keyTransposeSemitones = pitchShift.toDouble(),
                 allowOctaveShift = allowOctaveShift,
                 isFullscreen = false,
+                cueSheet = cueSheet,
+                showBreathCues = showBreathCues,
+                showExpressionCues = showExpressionCues,
+                abLoopRange = if (isStudyMode) (pointA to pointB) else null,
+                onToggleBreathCues = { showBreathCues = !showBreathCues },
+                onToggleExpressionCues = { showExpressionCues = !showExpressionCues },
                 onScrubStart = { beginKtvScrub() },
                 onSeek = { target -> finishKtvScrub(target) },
                 onToggleFullscreen = { showFullscreenRoll = true },
@@ -408,16 +523,85 @@ fun SingStudioScreen(
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(fmtSec(shownTime), fontSize = 10.sp, color = KTVColors.TextSecondary)
-                Text(
-                    if (isDraggingProgress) "松手跳转到 ${fmtSec(dragProgressTime)}" else "拖动进度条 / 点歌词选句跳转",
-                    fontSize = 10.sp,
-                    color = if (isDraggingProgress) KTVColors.NeonAmber else KTVColors.TextSecondary
-                )
+                if (isDraggingProgress) {
+                    Text(fmtSec(dragProgressTime), fontSize = 10.sp, color = KTVColors.NeonAmber)
+                }
                 Text(fmtSec(totalDur), fontSize = 10.sp, color = KTVColors.TextSecondary)
             }
         }
 
-        // 5. 独立调音台（背景音乐开关 + 原唱引导开关 + 伴奏量 + 升降调 + 语速）
+        // 5. 扒唱 A-B 控制台 或 正常调音台
+        if (isStudyMode) {
+            val emeraldA = Color(0xFF34D399)
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("🔁 A–B 区间 ${fmtSecDeci(pointA)} → ${fmtSecDeci(pointB)}", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Text(
+                            "第 $loopCount 遍",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = emeraldA,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(emeraldA.copy(alpha = 0.2f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StudyMiniPill("🎙 纯原唱", studyAudioPreset == "vocal", KTVColors.NeonPink, Modifier.weight(1f)) { applyStudyAudioPreset("vocal") }
+                        StudyMiniPill("🎵 原唱+轻伴", studyAudioPreset == "mix", KTVColors.NeonPink, Modifier.weight(1f)) { applyStudyAudioPreset("mix") }
+                        StudyMiniPill("🎹 纯伴奏", studyAudioPreset == "bgm", KTVColors.NeonPink, Modifier.weight(1f)) { applyStudyAudioPreset("bgm") }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0.65f, 0.75f, 0.85f, 1.0f).forEach { sp ->
+                            StudyMiniPill(
+                                String.format("%.2gx", sp),
+                                kotlin.math.abs(playbackRate - sp) < 0.02f,
+                                KTVColors.NeonCyan,
+                                Modifier.weight(1f)
+                            ) { audio.setPlaybackRate(sp) }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StudyMiniPill("📍 设A", false, emeraldA, Modifier.weight(1f)) {
+                            pointA = currentTime.coerceIn(0.0, kotlin.math.max(0.0, pointB - 0.8))
+                            syncABToEngine(true)
+                        }
+                        StudyMiniPill("📍 设B", false, KTVColors.NeonPink, Modifier.weight(1f)) {
+                            pointB = currentTime.coerceIn(pointA + 0.8, totalDur)
+                            syncABToEngine(true)
+                        }
+                        StudyMiniPill("🎯 锁当前句", false, KTVColors.NeonCyan, Modifier.weight(1f)) { lockCurrentPhraseForAB(true) }
+                        StudyMiniPill("↺ 重听A", false, KTVColors.NeonAmber, Modifier.weight(1f)) { performSeek(pointA) }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("A", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = emeraldA)
+                        Slider(
+                            value = pointA.toFloat().coerceIn(0f, (totalDur - 0.8).coerceAtLeast(0.1).toFloat()),
+                            onValueChange = { v ->
+                                pointA = v.toDouble().coerceAtMost(pointB - 0.8)
+                                syncABToEngine(true)
+                            },
+                            valueRange = 0f..(totalDur - 0.8).coerceAtLeast(0.1).toFloat(),
+                            modifier = Modifier.weight(1f).height(24.dp),
+                            colors = SliderDefaults.colors(thumbColor = emeraldA, activeTrackColor = emeraldA)
+                        )
+                        Text("B", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonPink)
+                        Slider(
+                            value = pointB.toFloat().coerceIn(0.8f.coerceAtMost(totalDur.toFloat()), totalDur.toFloat()),
+                            onValueChange = { v ->
+                                pointB = v.toDouble().coerceAtLeast(pointA + 0.8)
+                                syncABToEngine(true)
+                            },
+                            valueRange = 0.8f.coerceAtMost(totalDur.toFloat())..totalDur.toFloat(),
+                            modifier = Modifier.weight(1f).height(24.dp),
+                            colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)
+                        )
+                    }
+                }
+            }
+        } else {
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -501,6 +685,7 @@ fun SingStudioScreen(
                     )
                 }
             }
+        }
         }
 
         // 6. 底部主操作按钮（开始 / ⏸暂停继续 + ✨完成打分）
@@ -642,11 +827,36 @@ fun SingStudioScreen(
                     keyTransposeSemitones = pitchShift.toDouble(),
                     allowOctaveShift = allowOctaveShift,
                     isFullscreen = true,
+                    cueSheet = cueSheet,
+                    showBreathCues = showBreathCues,
+                    showExpressionCues = showExpressionCues,
+                    abLoopRange = if (isStudyMode) (pointA to pointB) else null,
+                    onToggleBreathCues = { showBreathCues = !showBreathCues },
+                    onToggleExpressionCues = { showExpressionCues = !showExpressionCues },
                     onScrubStart = { beginKtvScrub() },
                     onSeek = { target -> finishKtvScrub(target) },
                     onToggleFullscreen = { showFullscreenRoll = false },
                     modifier = Modifier.fillMaxWidth().weight(1f)
                 )
+
+                if (isStudyMode) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StudyMiniPill(String.format("%.2gx", playbackRate), true, KTVColors.NeonCyan, Modifier.weight(1f)) {
+                            val next = when {
+                                playbackRate < 0.7f -> 0.75f
+                                playbackRate < 0.8f -> 0.85f
+                                playbackRate < 0.95f -> 1.0f
+                                else -> 0.65f
+                            }
+                            audio.setPlaybackRate(next)
+                        }
+                        StudyMiniPill("🎯 锁当前句", false, KTVColors.NeonCyan, Modifier.weight(1f)) { lockCurrentPhraseForAB(true) }
+                        StudyMiniPill("↺ 重听A", false, KTVColors.NeonAmber, Modifier.weight(1f)) { performSeek(pointA) }
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
@@ -780,7 +990,35 @@ private fun ToggleChip(
     }
 }
 
+@Composable
+private fun StudyMiniPill(
+    text: String,
+    active: Boolean,
+    tint: Color,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (active) tint.copy(alpha = 0.32f) else Color.White.copy(alpha = 0.08f))
+            .border(if (active) 1.2.dp else 0.8.dp, if (active) tint else tint.copy(alpha = 0.32f), RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = if (active) Color.White else tint, maxLines = 1)
+    }
+}
+
 private fun fmtSec(sec: Double): String {
     val s = sec.toInt().coerceAtLeast(0)
     return "${s / 60}:${String.format("%02d", s % 60)}"
+}
+
+private fun fmtSecDeci(sec: Double): String {
+    val c = sec.coerceAtLeast(0.0)
+    val s = c.toInt()
+    val d = ((c - s) * 10).toInt().coerceIn(0, 9)
+    return "${s / 60}:${String.format("%02d", s % 60)}.$d"
 }

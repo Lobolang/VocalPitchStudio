@@ -23,6 +23,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -35,16 +37,19 @@ import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
+import com.vocalpitchstudio.app.audio.VoiceDemoLabService
 import com.vocalpitchstudio.app.model.DiagnosisItem
 import com.vocalpitchstudio.app.model.PhraseEvaluation
 import com.vocalpitchstudio.app.model.PitchFrame
@@ -52,6 +57,7 @@ import com.vocalpitchstudio.app.model.PitchMath
 import com.vocalpitchstudio.app.model.ReferenceAnalysis
 import com.vocalpitchstudio.app.model.VocalReport
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
@@ -80,14 +86,27 @@ fun VocalReportScreen(
     tempUserWavFile: File? = null,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val hasTempMine = tempUserWavFile?.exists() == true
     val origVocalsFile = repo.vocalsFile(report.songId).takeIf { it.exists() }
+    val accBgmFile = repo.accompanimentFile(report.songId).takeIf { it.exists() }
     val canPlayAny = hasTempMine || origVocalsFile != null
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showOriginal by remember { mutableStateOf(true) }
     var showMine by remember { mutableStateOf(true) }
     var showRulesDialog by remember { mutableStateOf(false) }
+
+    // v2.0 低调试验区：我的音色满分示范版（默认折叠在报告底部）
+    var showTimbreLab by remember { mutableStateOf(false) }
+    var seedVcUrl by remember { mutableStateOf(VoiceDemoLabService.loadServerUrl(context)) }
+    var isGeneratingDemo by remember { mutableStateOf(false) }
+    var labStatus by remember { mutableStateOf<String?>(null) }
+    var generatedDemo by remember { mutableStateOf<VoiceDemoLabService.GeneratedDemo?>(null) }
+    var demoPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var isPlayingDemo by remember { mutableStateOf(false) }
+    var demoPlayWithBgm by remember { mutableStateOf(true) }
 
     var audioMode by remember {
         mutableStateOf(
@@ -242,9 +261,16 @@ fun VocalReportScreen(
         onDispose {
             runCatching { minePlayer?.stop(); minePlayer?.release() }
             runCatching { origPlayer?.stop(); origPlayer?.release() }
+            runCatching { demoPlayer?.stop(); demoPlayer?.release() }
             minePlayer = null
             origPlayer = null
+            demoPlayer = null
             isPlaying = false
+            isPlayingDemo = false
+            generatedDemo?.let { d ->
+                if (d.vocalOnlyFile != tempUserWavFile) runCatching { d.vocalOnlyFile.delete() }
+                runCatching { d.fullMixFile.delete() }
+            }
             repo.deleteTemporaryReviewFile(tempUserWavFile)
         }
     }
@@ -772,6 +798,210 @@ fun VocalReportScreen(
                             Text("✨ 声乐诊断与提升建议", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
                             report.summaryAdvice.forEach { tip ->
                                 Text("• $tip", fontSize = 13.sp, color = Color.White.copy(alpha = 0.9f))
+                            }
+                        }
+                    }
+                }
+
+                // 5. 低调折叠的实验室入口（放在报告最底部，不喧宾夺主）
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(Color.White.copy(alpha = 0.04f))
+                        .border(0.8.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(11.dp))
+                        .padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showTimbreLab = !showTimbreLab },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("🧪 实验室 · 我的音色满分版（含BGM）", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White.copy(alpha = 0.65f))
+                        Text(if (showTimbreLab) "收起 ▾" else "试验 ▸", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                    }
+
+                    if (showTimbreLab) {
+                        Text(
+                            "连接你电脑的开源 Seed-VC（RTX 显卡免费本地跑），用本次干声作音色样本，按原唱六维唱功重唱并混入原曲 BGM 回放。",
+                            fontSize = 10.5.sp,
+                            color = KTVColors.TextSecondary
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = seedVcUrl,
+                                onValueChange = { seedVcUrl = it },
+                                singleLine = true,
+                                placeholder = { Text("http://192.168.1.8:7865", fontSize = 11.sp, color = KTVColors.TextSecondary) },
+                                modifier = Modifier.weight(1f),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    focusedBorderColor = KTVColors.NeonCyan,
+                                    unfocusedBorderColor = Color.White.copy(alpha = 0.16f)
+                                )
+                            )
+                            Text(
+                                "保存",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KTVColors.NeonCyan,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(KTVColors.NeonCyan.copy(alpha = 0.2f))
+                                    .clickable {
+                                        VoiceDemoLabService.saveServerUrl(context, seedVcUrl)
+                                        labStatus = "✓ 已保存服务地址"
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(KTVColors.NeonPink.copy(alpha = if (!isGeneratingDemo && hasTempMine && origVocalsFile != null && accBgmFile != null) 0.24f else 0.08f))
+                                    .border(0.9.dp, KTVColors.NeonPink.copy(alpha = 0.5f), RoundedCornerShape(9.dp))
+                                    .clickable(enabled = !isGeneratingDemo && hasTempMine && origVocalsFile != null && accBgmFile != null) {
+                                        val uFile = tempUserWavFile ?: return@clickable
+                                        val vFile = origVocalsFile ?: return@clickable
+                                        val bFile = accBgmFile ?: return@clickable
+                                        VoiceDemoLabService.saveServerUrl(context, seedVcUrl)
+                                        pausePlayback()
+                                        runCatching { demoPlayer?.stop(); demoPlayer?.release() }
+                                        demoPlayer = null
+                                        isPlayingDemo = false
+                                        isGeneratingDemo = true
+                                        labStatus = "准备上传至 Seed-VC 服务…"
+                                        scope.launch {
+                                            runCatching {
+                                                VoiceDemoLabService.generateWithSeedVC(
+                                                    cacheDir = context.cacheDir,
+                                                    serverBaseUrl = seedVcUrl,
+                                                    userVoiceFile = uFile,
+                                                    originalVocalsFile = vFile,
+                                                    accompanimentFile = bFile,
+                                                    onStatus = { msg -> labStatus = msg }
+                                                )
+                                            }.onSuccess { res ->
+                                                generatedDemo = res
+                                                labStatus = "✓ 生成完成（退出报告自动清理）"
+                                            }.onFailure { err ->
+                                                labStatus = err.message ?: "生成失败"
+                                            }
+                                            isGeneratingDemo = false
+                                        }
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(if (isGeneratingDemo) "生成中…" else "✨ AI音色替换+BGM", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonPink)
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .clickable(enabled = !isGeneratingDemo && hasTempMine && accBgmFile != null) {
+                                        val uFile = tempUserWavFile ?: return@clickable
+                                        val bFile = accBgmFile ?: return@clickable
+                                        pausePlayback()
+                                        runCatching { demoPlayer?.stop(); demoPlayer?.release() }
+                                        demoPlayer = null
+                                        isPlayingDemo = false
+                                        isGeneratingDemo = true
+                                        labStatus = "正在本地对齐延迟并混入 BGM…"
+                                        scope.launch {
+                                            runCatching {
+                                                VoiceDemoLabService.generateOfflineBgmMix(
+                                                    cacheDir = context.cacheDir,
+                                                    userVoiceFile = uFile,
+                                                    accompanimentFile = bFile,
+                                                    latencyMs = report.estimatedLatencyMs
+                                                )
+                                            }.onSuccess { res ->
+                                                generatedDemo = res
+                                                labStatus = "✓ 已生成离线 BGM 混音试听"
+                                            }.onFailure { err ->
+                                                labStatus = "混音失败：${err.message}"
+                                            }
+                                            isGeneratingDemo = false
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("离线BGM混音", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.8f))
+                            }
+                        }
+
+                        if (!hasTempMine) {
+                            Text("历史报告不保留干声，请唱完一曲后在当次报告体验。", fontSize = 10.sp, color = KTVColors.TextSecondary)
+                        }
+                        labStatus?.let { st ->
+                            Text(st, fontSize = 10.5.sp, color = KTVColors.NeonAmber)
+                        }
+
+                        generatedDemo?.let { demo ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    if (isPlayingDemo) "⏸ 暂停试听" else "▶ 播放 ${demo.engineLabel}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KTVColors.NeonGreen,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(KTVColors.NeonGreen.copy(alpha = 0.22f))
+                                        .clickable {
+                                            if (isPlayingDemo) {
+                                                runCatching { demoPlayer?.stop(); demoPlayer?.release() }
+                                                demoPlayer = null
+                                                isPlayingDemo = false
+                                            } else {
+                                                pausePlayback()
+                                                val f = if (demoPlayWithBgm) demo.fullMixFile else demo.vocalOnlyFile
+                                                runCatching {
+                                                    val mp = MediaPlayer().apply {
+                                                        setAudioAttributes(mediaAttrs())
+                                                        setDataSource(f.absolutePath)
+                                                        prepare()
+                                                        setOnCompletionListener {
+                                                            isPlayingDemo = false
+                                                        }
+                                                        start()
+                                                    }
+                                                    demoPlayer = mp
+                                                    isPlayingDemo = true
+                                                }.onFailure { err ->
+                                                    labStatus = "播放失败：${err.message}"
+                                                }
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                                Text(
+                                    if (demoPlayWithBgm) "🎵 含BGM" else "🎙 纯人声",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.1f))
+                                        .clickable {
+                                            demoPlayWithBgm = !demoPlayWithBgm
+                                            if (isPlayingDemo) {
+                                                runCatching { demoPlayer?.stop(); demoPlayer?.release() }
+                                                demoPlayer = null
+                                                isPlayingDemo = false
+                                            }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
                             }
                         }
                     }

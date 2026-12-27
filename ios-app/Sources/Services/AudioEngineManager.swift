@@ -55,6 +55,11 @@ public final class AudioEngineManager {
     public var playbackRate: Float = 1.0 {
         didSet { updateTimePitchNodes() }
     }
+    // v2.0 扒唱 A–B 区间循环状态
+    public var isABLoopEnabled: Bool = false
+    public var loopPointA: Double = 0.0
+    public var loopPointB: Double = 0.0
+    public var loopIterationCount: Int = 1
     public var lastErrorMessage: String?
 
     // MARK: - Private Audio Graph
@@ -145,8 +150,24 @@ public final class AudioEngineManager {
         let cents = pitchShiftSemitones * 100.0
         accompanimentTimePitch.pitch = cents
         vocalTimePitch.pitch = cents
-        accompanimentTimePitch.rate = playbackRate
-        vocalTimePitch.rate = playbackRate
+        let safeRate = max(0.5, min(1.5, playbackRate))
+        accompanimentTimePitch.rate = safeRate
+        vocalTimePitch.rate = safeRate
+    }
+
+    public func setABLoop(a: Double, b: Double, enabled: Bool) {
+        let dur = max(1.0, songDuration)
+        let clampedA = max(0.0, min(dur - 0.8, a))
+        let clampedB = max(clampedA + 0.8, min(dur, b))
+        loopPointA = clampedA
+        loopPointB = clampedB
+        isABLoopEnabled = enabled
+        loopIterationCount = 1
+    }
+
+    public func clearABLoop() {
+        isABLoopEnabled = false
+        loopIterationCount = 1
     }
 
     /// 自动检测当前是否连接了有线/蓝牙耳机（无耳机外放时自动建议启用硬件 AEC 防串音，避免录到手机伴奏误算分）
@@ -661,6 +682,14 @@ public final class AudioEngineManager {
                     // 音频节点预热兜底时钟，保证进度条绝不会卡死在 0:00
                     let elapsed = self.seekOffsetSec + (Date().timeIntervalSince(start) - self.pausedAccumulatedSec) * Double(self.playbackRate)
                     self.currentTime = max(0, min(self.songDuration, elapsed))
+                }
+
+                // v2.0 扒唱 A–B 区间自动无缝循环回跳
+                if self.isABLoopEnabled && self.loopPointB > self.loopPointA + 0.6 {
+                    if self.currentTime >= self.loopPointB - 0.04 {
+                        self.loopIterationCount += 1
+                        self.seekSingAlong(to: self.loopPointA)
+                    }
                 }
             }
         }

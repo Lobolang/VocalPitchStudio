@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：支持国内直连在线搜歌下载+自动AI人声分离、全轴可拖动竖线选进度(拖动自动暂停不卡顿)、魅K同款六维评分与全曲三模式合听复盘。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：新增扒唱精练(A-B区间慢放循环)、原唱气口/假声/强弱波浪/颤音/滑音转音自动标注、唱功报告低调实验室(Seed-VC音色替换+BGM回放)，并保留全屏与魅K 1000分制复盘。",
                               "minOSVersion": min_os
                           }
                       ],

@@ -14,11 +14,20 @@ struct SingStudioView: View {
     @Environment(SongLibraryStore.self) private var library
 
     @State private var analysis: ReferenceAnalysis?
+    @State private var cueSheet: VocalCueSheet = .empty
     @State private var lyrics: LRCLyrics?
     @State private var allowOctaveShift: Bool = true
     @State private var showLRCImporter: Bool = false
     @State private var isSearchingLyrics: Bool = false
     @State private var lyricsNotice: String?
+
+    // v2.0 扒唱精练（A–B 循环）与原唱唱法标注状态
+    @State private var isStudyMode: Bool = false
+    @State private var showBreathCues: Bool = true
+    @State private var showExpressionCues: Bool = true
+    @State private var studyAudioPreset: String = "vocal" // "vocal" | "mix" | "bgm"
+    @State private var pointA: Double = 0.0
+    @State private var pointB: Double = 8.0
 
     // 实时单句反馈与 Combo 状态
     @State private var lastScoredPhraseIndex: Int = -1
@@ -38,14 +47,17 @@ struct SingStudioView: View {
             ZStack {
                 KTVTheme.backgroundGradient.ignoresSafeArea()
 
-                VStack(spacing: 11) {
+                VStack(spacing: 9) {
                     // 1. 顶部歌曲信息、导入 LRC 与收音模式
                     topBar
+
+                    // 1.5 模式切换：正常跟唱 / 扒唱精练 (A-B)
+                    modeSwitcherBar
 
                     // 2. 同步歌词显示区（MP3 内嵌歌词 / .lrc / 乐句提示）
                     lyricsPanel
 
-                    // 3. 60/120fps KTV 音高卷帘（高亮当前 Key + 自动追音 + 左右滑进度 + 一键全屏）
+                    // 3. 60/120fps KTV 音高卷帘（原唱气口/假声/强弱/颤音/滑音标注 + A–B 幕布 + 全屏）
                     ZStack(alignment: .topLeading) {
                         let allNotes = analysis?.phrases.flatMap(\.notes) ?? []
                         let totalDur = audio.songDuration > 0 ? audio.songDuration : song.duration
@@ -57,11 +69,17 @@ struct SingStudioView: View {
                             keyTransposeSemitones: Double(audio.pitchShiftSemitones),
                             allowOctaveShift: allowOctaveShift,
                             isFullscreen: false,
+                            cueSheet: cueSheet,
+                            showBreathCues: showBreathCues,
+                            showExpressionCues: showExpressionCues,
+                            abLoopRange: isStudyMode ? (pointA, pointB) : nil,
+                            onToggleBreathCues: { showBreathCues.toggle() },
+                            onToggleExpressionCues: { showExpressionCues.toggle() },
                             onScrubStart: { beginKtvScrub() },
                             onSeek: { target in finishKtvScrub(to: target) },
                             onToggleFullscreen: { showFullscreenRoll = true }
                         )
-                        .frame(maxHeight: 225)
+                        .frame(maxHeight: 220)
 
                         if audio.isPaused {
                             Text("已暂停 · 点击下方继续")
@@ -98,8 +116,12 @@ struct SingStudioView: View {
                     // 4. 播放进度条
                     progressBar
 
-                    // 5. 独立调音台（背景音乐开关 + 原唱引导开关 + 伴奏音量 + 升降调）
-                    mixerConsole
+                    // 5. 正常模式显示调音台 / 扒唱模式显示 A–B 精练控制台
+                    if isStudyMode {
+                        abStudyConsole
+                    } else {
+                        mixerConsole
+                    }
 
                     if let err = audio.lastErrorMessage {
                         Text(err)
@@ -117,6 +139,7 @@ struct SingStudioView: View {
             }
             .onAppear {
                 analysis = library.loadAnalysis(for: song.id)
+                cueSheet = VocalCueAnalyzer.analyze(reference: analysis)
                 lyrics = library.loadLyrics(for: song.id)
                 audio.refreshAutoRoutingMode()
                 audio.pitchShiftSemitones = 0
@@ -125,9 +148,12 @@ struct SingStudioView: View {
                 audio.isGuideVocalEnabled = false
                 audio.accompanimentVolume = 1.0
                 audio.guideVocalVolume = 0.65
+                audio.clearABLoop()
                 audio.updateVolumes()
+                initDefaultABRange()
             }
             .onDisappear {
+                audio.clearABLoop()
                 if audio.isRunning {
                     audio.stop()
                 }
@@ -142,8 +168,10 @@ struct SingStudioView: View {
                     sliderTime = newTime
                 }
                 guard !audio.isPaused else { return }
-                checkPhraseCompletion(at: newTime)
-                if audio.isPlayingSong && audio.songDuration > 1.0 && newTime >= audio.songDuration - 0.15 {
+                if !isStudyMode {
+                    checkPhraseCompletion(at: newTime)
+                }
+                if !audio.isABLoopEnabled && audio.isPlayingSong && audio.songDuration > 1.0 && newTime >= audio.songDuration - 0.15 {
                     finishAndGenerateReport()
                 }
             }
@@ -162,6 +190,7 @@ struct SingStudioView: View {
                     library.attachLRC(from: url, to: song)
                     lyrics = library.loadLyrics(for: song.id)
                     analysis = library.loadAnalysis(for: song.id)
+                    cueSheet = VocalCueAnalyzer.analyze(reference: analysis)
                 }
             }
             .navigationDestination(item: $finishedReport) { report in
@@ -216,6 +245,7 @@ struct SingStudioView: View {
                         if ok {
                             lyrics = library.loadLyrics(for: song.id)
                             analysis = library.loadAnalysis(for: song.id)
+                            cueSheet = VocalCueAnalyzer.analyze(reference: analysis)
                             lyricsNotice = "✓ 已自动匹配精准同步歌词并过滤间奏"
                         } else {
                             lyricsNotice = "暂未搜到该歌曲歌词，可手动导入 .lrc"
@@ -391,14 +421,239 @@ struct SingStudioView: View {
             HStack {
                 Text(formatTime(shownTime))
                 Spacer()
-                Text(isDraggingSlider ? "松手跳转到 \(formatTime(sliderTime))" : "拖动进度条 / 点歌词选句跳转")
-                    .foregroundStyle(isDraggingSlider ? KTVTheme.neonAmber : .secondary)
+                if isDraggingSlider {
+                    Text(formatTime(sliderTime))
+                        .foregroundStyle(KTVTheme.neonAmber)
+                }
                 Spacer()
                 Text(formatTime(totalDur))
             }
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
         }
+    }
+
+    private var modeSwitcherBar: some View {
+        HStack(spacing: 4) {
+            Button {
+                switchToNormalMode()
+            } label: {
+                Text("🎤 正常跟唱")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(!isStudyMode ? KTVTheme.accentGradient : LinearGradient(colors: [.clear], startPoint: .leading, endPoint: .trailing))
+                    .foregroundStyle(!isStudyMode ? .white : .white.opacity(0.65))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                switchToStudyMode()
+            } label: {
+                Text("🔁 扒唱精练 (A-B)")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(isStudyMode ? KTVTheme.accentGradient : LinearGradient(colors: [.clear], startPoint: .leading, endPoint: .trailing))
+                    .foregroundStyle(isStudyMode ? .white : .white.opacity(0.65))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(3)
+        .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.white.opacity(0.10), lineWidth: 0.8))
+    }
+
+    private var abStudyConsole: some View {
+        let totalDur = max(2.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+        let emerald = Color(red: 0.20, green: 0.83, blue: 0.60)
+        return GlassCard {
+            VStack(spacing: 8) {
+                HStack {
+                    Text("🔁 A–B 区间 \(formatTimeDeci(pointA)) → \(formatTimeDeci(pointB))")
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text("第 \(audio.loopIterationCount) 遍")
+                        .font(.caption2.bold().monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(emerald.opacity(0.20), in: Capsule())
+                        .foregroundStyle(emerald)
+                }
+
+                // 1. 听音三选一：纯原唱清唱 / 原唱+轻伴奏 / 纯伴奏跟唱
+                HStack(spacing: 6) {
+                    studyPill("🎙 纯原唱", active: studyAudioPreset == "vocal", tint: KTVTheme.neonPink) {
+                        applyStudyAudioPreset("vocal")
+                    }
+                    studyPill("🎵 原唱+轻伴", active: studyAudioPreset == "mix", tint: KTVTheme.neonPink) {
+                        applyStudyAudioPreset("mix")
+                    }
+                    studyPill("🎹 纯伴奏", active: studyAudioPreset == "bgm", tint: KTVTheme.neonPink) {
+                        applyStudyAudioPreset("bgm")
+                    }
+                }
+
+                // 2. 变速不变调四档速选
+                HStack(spacing: 6) {
+                    ForEach([Float(0.65), Float(0.75), Float(0.85), Float(1.0)], id: \.self) { sp in
+                        let active = abs(audio.playbackRate - sp) < 0.02
+                        studyPill(String(format: "%.2gx", sp), active: active, tint: KTVTheme.neonCyan) {
+                            audio.playbackRate = sp
+                        }
+                    }
+                }
+
+                // 3. 设 A / 设 B / 锁当前句 / 重听 A
+                HStack(spacing: 6) {
+                    studyPill("📍 设A", active: false, tint: emerald) {
+                        let cur = audio.currentTime
+                        pointA = max(0, min(cur, pointB - 0.8))
+                        syncABLoopToEngine()
+                    }
+                    studyPill("📍 设B", active: false, tint: KTVTheme.neonPink) {
+                        let cur = audio.currentTime
+                        pointB = min(totalDur, max(cur, pointA + 0.8))
+                        syncABLoopToEngine()
+                    }
+                    studyPill("🎯 锁当前句", active: false, tint: KTVTheme.neonCyan) {
+                        lockCurrentPhraseForAB()
+                    }
+                    studyPill("↺ 重听A", active: false, tint: KTVTheme.neonAmber) {
+                        performSeek(to: pointA)
+                    }
+                }
+
+                // 4. A / B 微调滑块
+                HStack(spacing: 6) {
+                    Text("A").font(.caption2.bold()).foregroundStyle(emerald)
+                    Slider(
+                        value: Binding(
+                            get: { min(pointA, max(0, totalDur - 0.8)) },
+                            set: { v in
+                                pointA = min(v, pointB - 0.8)
+                                syncABLoopToEngine()
+                            }
+                        ),
+                        in: 0...max(0.8, totalDur - 0.8)
+                    )
+                    .tint(emerald)
+
+                    Text("B").font(.caption2.bold()).foregroundStyle(KTVTheme.neonPink)
+                    Slider(
+                        value: Binding(
+                            get: { max(pointB, pointA + 0.8) },
+                            set: { v in
+                                pointB = max(v, pointA + 0.8)
+                                syncABLoopToEngine()
+                            }
+                        ),
+                        in: 0.8...totalDur
+                    )
+                    .tint(KTVTheme.neonPink)
+                }
+            }
+        }
+    }
+
+    private func studyPill(_ title: String, active: Bool, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.bold())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(active ? tint.opacity(0.32) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? tint : tint.opacity(0.32), lineWidth: active ? 1.2 : 0.8))
+                .foregroundStyle(active ? .white : tint)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func initDefaultABRange() {
+        let totalDur = max(2.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+        if let first = analysis?.phrases.first {
+            pointA = max(0, first.startTime - 0.25)
+            pointB = min(totalDur, max(pointA + 2.0, first.endTime + 0.25))
+        } else {
+            pointA = 0.0
+            pointB = min(totalDur, 8.0)
+        }
+    }
+
+    private func switchToNormalMode() {
+        isStudyMode = false
+        audio.clearABLoop()
+        audio.playbackRate = 1.0
+        audio.isAccompanimentEnabled = true
+        audio.accompanimentVolume = 1.0
+        audio.isGuideVocalEnabled = false
+        audio.updateVolumes()
+    }
+
+    private func switchToStudyMode() {
+        isStudyMode = true
+        lockCurrentPhraseForAB(autoSeek: false)
+        applyStudyAudioPreset(studyAudioPreset)
+        if abs(audio.playbackRate - 1.0) < 0.02 {
+            audio.playbackRate = 0.75
+        }
+        syncABLoopToEngine()
+    }
+
+    private func applyStudyAudioPreset(_ preset: String) {
+        studyAudioPreset = preset
+        switch preset {
+        case "vocal":
+            audio.isAccompanimentEnabled = false
+            audio.isGuideVocalEnabled = true
+            audio.guideVocalVolume = 1.0
+        case "mix":
+            audio.isAccompanimentEnabled = true
+            audio.accompanimentVolume = 0.30
+            audio.isGuideVocalEnabled = true
+            audio.guideVocalVolume = 1.0
+        default:
+            audio.isAccompanimentEnabled = true
+            audio.accompanimentVolume = 0.95
+            audio.isGuideVocalEnabled = false
+        }
+        audio.updateVolumes()
+    }
+
+    private func lockCurrentPhraseForAB(autoSeek: Bool = true) {
+        let totalDur = max(2.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+        let cur = audio.currentTime
+        if let phrases = analysis?.phrases, !phrases.isEmpty {
+            let target = phrases.first(where: { cur >= $0.startTime - 0.4 && cur <= $0.endTime + 0.4 })
+                ?? phrases.first(where: { $0.startTime >= cur })
+                ?? phrases.last!
+            pointA = max(0.0, target.startTime - 0.25)
+            pointB = min(totalDur, max(pointA + 1.5, target.endTime + 0.3))
+        } else {
+            pointA = max(0.0, cur)
+            pointB = min(totalDur, pointA + 6.0)
+        }
+        syncABLoopToEngine()
+        if autoSeek && audio.isPlayingSong {
+            performSeek(to: pointA)
+        }
+    }
+
+    private func syncABLoopToEngine() {
+        audio.setABLoop(a: pointA, b: pointB, enabled: isStudyMode)
+    }
+
+    private func formatTimeDeci(_ sec: Double) -> String {
+        let clamped = max(0, sec)
+        let m = Int(clamped) / 60
+        let s = Int(clamped) % 60
+        let d = Int((clamped - floor(clamped)) * 10)
+        return String(format: "%d:%02d.%d", m, s, d)
     }
 
     private var mixerConsole: some View {
@@ -697,11 +952,29 @@ struct SingStudioView: View {
                     keyTransposeSemitones: Double(audio.pitchShiftSemitones),
                     allowOctaveShift: allowOctaveShift,
                     isFullscreen: true,
+                    cueSheet: cueSheet,
+                    showBreathCues: showBreathCues,
+                    showExpressionCues: showExpressionCues,
+                    abLoopRange: isStudyMode ? (pointA, pointB) : nil,
+                    onToggleBreathCues: { showBreathCues.toggle() },
+                    onToggleExpressionCues: { showExpressionCues.toggle() },
                     onScrubStart: { beginKtvScrub() },
                     onSeek: { target in finishKtvScrub(to: target) },
                     onToggleFullscreen: { showFullscreenRoll = false }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if isStudyMode {
+                    HStack(spacing: 6) {
+                        studyPill(String(format: "%.2gx", audio.playbackRate), active: true, tint: KTVTheme.neonCyan) {
+                            let next: Float = audio.playbackRate < 0.7 ? 0.75 : (audio.playbackRate < 0.8 ? 0.85 : (audio.playbackRate < 0.95 ? 1.0 : 0.65))
+                            audio.playbackRate = next
+                        }
+                        studyPill("🎯 锁当前句", active: false, tint: KTVTheme.neonCyan) { lockCurrentPhraseForAB() }
+                        studyPill("↺ 重听A", active: false, tint: KTVTheme.neonAmber) { performSeek(to: pointA) }
+                    }
+                    .padding(.horizontal, 14)
+                }
 
                 progressBar
                     .padding(.horizontal, 14)
