@@ -44,7 +44,7 @@ import kotlin.math.tanh
  * - 人声能量比 + 同步歌词时段双重过滤纯前奏/间奏，背景音乐绝不生成跟唱音高条
  */
 object SongSeparationService {
-    const val CURRENT_ANALYSIS_VERSION = 4
+    const val CURRENT_ANALYSIS_VERSION = 5
     private const val N_FFT = 2048
     private const val HOP_SIZE = 512
 
@@ -916,7 +916,7 @@ object SongSeparationService {
         val frameSize = 2048
         val tracker = RealtimePitchTracker(
             frameSize = frameSize,
-            minFrequency = 65.0,
+            minFrequency = 82.0,
             maxFrequency = 1200.0,
             clarityThreshold = if (isAiSeparated) 0.46 else 0.60,
             rmsDbThreshold = rmsDbThreshold
@@ -1017,15 +1017,22 @@ object SongSeparationService {
         return out
     }
 
-    /** 清理离线参考人声 F0 中偶发及连续多帧的二次谐波 (+12 半音) 或次谐波 (-12 半音) 跳变毛刺 */
+    /**
+     * v5 双向参考人声倍频/次谐波/齿音离群清洗：
+     * 1) 清理局部及连续高八度 (+12 / +24) 谐波与高音区齿音假尖刺 (如男声歌里冒出的 C6/C#6/D6)；
+     * 2) 清理局部及连续低次谐波 (-12 / -19 / -24，如合唱和声或贝斯触发的 D2/D#2/G#2/A#2/D3 暴跌)；
+     * 3) 最后做 3 帧连续有声中值平滑，确保参考蓝条与 K 歌评分基准 100% 干净贴合真实旋律。
+     */
     fun cleanReferenceOctaveOutliers(frames: List<PitchFrame>): List<PitchFrame> {
         val confidentMidis = frames
             .mapNotNull { if (it.isVoiced && it.midi > 0.0 && it.confidence >= 0.70) it.midi else null }
             .sorted()
         if (confidentMidis.size < 20) return frames
-        val songP10 = confidentMidis[(confidentMidis.size * 0.10).toInt()]
-        val songMedian = confidentMidis[confidentMidis.size / 2]
-        val songP80 = confidentMidis[min(confidentMidis.lastIndex, (confidentMidis.size * 0.80).toInt())]
+        val vocalCore = confidentMidis.filter { it in 48.0..78.0 }
+        val statsBase = if (vocalCore.size >= (confidentMidis.size * 0.55).toInt()) vocalCore else confidentMidis
+        val songP15 = statsBase[(statsBase.size * 0.15).toInt()]
+        val songMedian = statsBase[statsBase.size / 2]
+        val songP85 = statsBase[min(statsBase.lastIndex, (statsBase.size * 0.85).toInt())]
 
         val out = frames.toMutableList()
         val n = out.size
@@ -1034,28 +1041,86 @@ object SongSeparationService {
             if (!fr.isVoiced || fr.midi <= 0.0) continue
             val lo = max(0, i - 35)
             val hi = min(n - 1, i + 35)
-            val neighbors = ArrayList<Double>(40)
+            val cleanNeighbors = ArrayList<Double>(40)
             for (j in lo..hi) {
-                if (j != i && out[j].isVoiced && out[j].midi > 0.0) neighbors.add(out[j].midi)
+                if (j != i && out[j].isVoiced && out[j].midi > 0.0) {
+                    val m = out[j].midi
+                    if (m in (songP15 - 5.0)..(songP85 + 7.5)) cleanNeighbors.add(m)
+                }
             }
-            val localMed = if (neighbors.size >= 6) {
-                neighbors.sort()
-                neighbors[neighbors.size / 2]
+            val localMed = if (cleanNeighbors.size >= 6) {
+                cleanNeighbors.sort()
+                cleanNeighbors[cleanNeighbors.size / 2]
             } else {
                 songMedian
             }
+
             val diffLocal = fr.midi - localMed
-            val foldedDown = fr.midi - 12.0
-            val isLocalHarmonicSpike = abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96
-            val isSustainedHighHarmonic = fr.midi > songP80 + 8.0 &&
-                foldedDown in (songP10 - 2.0)..(songP80 + 5.5) &&
-                fr.midi >= 77.0
-            if (isLocalHarmonicSpike || isSustainedHighHarmonic) {
-                out[i] = fr.copy(midi = foldedDown, frequency = PitchMath.midiToFreq(foldedDown))
-            } else if (abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songP80 + 8.0) {
-                val fixedM = fr.midi + 12.0
-                out[i] = fr.copy(midi = fixedM, frequency = PitchMath.midiToFreq(fixedM))
+            val foldedDown12 = fr.midi - 12.0
+            val foldedDown24 = fr.midi - 24.0
+            val foldedUp12 = fr.midi + 12.0
+            val foldedUp24 = fr.midi + 24.0
+            val foldedUp19 = fr.midi + 19.02
+
+            val isLocalHighSpike = abs(diffLocal - 12.0) <= 1.8 && fr.confidence < 0.96
+            val isSustainedHighHarmonic = fr.midi >= 77.0 &&
+                fr.midi > songP85 + 7.0 &&
+                foldedDown12 in (songP15 - 3.0)..(songP85 + 8.0)
+
+            when {
+                fr.midi >= 80.0 && fr.confidence < 0.72 && fr.midi > songP85 + 12.0 -> {
+                    out[i] = fr.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
+                }
+                isLocalHighSpike || isSustainedHighHarmonic -> {
+                    out[i] = fr.copy(midi = foldedDown12, frequency = PitchMath.midiToFreq(foldedDown12))
+                }
+                fr.midi >= 80.0 && fr.midi > songP85 + 14.0 -> {
+                    if (foldedDown24 in (songP15 - 3.0)..(songP85 + 5.0) && abs(foldedDown24 - localMed) <= 5.0 && fr.confidence >= 0.76) {
+                        out[i] = fr.copy(midi = foldedDown24, frequency = PitchMath.midiToFreq(foldedDown24))
+                    } else {
+                        out[i] = fr.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
+                    }
+                }
+                abs(diffLocal + 12.0) <= 1.8 && fr.confidence < 0.96 && foldedUp12 <= songP85 + 8.0 -> {
+                    out[i] = fr.copy(midi = foldedUp12, frequency = PitchMath.midiToFreq(foldedUp12))
+                }
+                abs(diffLocal + 24.0) <= 2.2 && fr.confidence < 0.96 && foldedUp24 <= songP85 + 8.0 -> {
+                    out[i] = fr.copy(midi = foldedUp24, frequency = PitchMath.midiToFreq(foldedUp24))
+                }
+                abs(diffLocal + 19.02) <= 1.6 && fr.confidence < 0.92 && foldedUp19 <= songP85 + 6.0 -> {
+                    out[i] = fr.copy(midi = foldedUp19, frequency = PitchMath.midiToFreq(foldedUp19))
+                }
+                fr.midi < songP15 - 6.5 && fr.midi < 53.0 -> {
+                    var bestFold: Double? = null
+                    var bestDist = Double.POSITIVE_INFINITY
+                    for (cand in doubleArrayOf(foldedUp12, foldedUp24)) {
+                        if (cand in (songP15 - 2.5)..(songP85 + 3.0)) {
+                            val d = abs(cand - localMed)
+                            if (d < bestDist) {
+                                bestDist = d
+                                bestFold = cand
+                            }
+                        }
+                    }
+                    if (bestFold != null) {
+                        out[i] = fr.copy(midi = bestFold, frequency = PitchMath.midiToFreq(bestFold))
+                    }
+                }
             }
+        }
+
+        if (n >= 3) {
+            val smoothed = out.toMutableList()
+            for (i in 1 until n - 1) {
+                if (out[i - 1].isVoiced && out[i].isVoiced && out[i + 1].isVoiced) {
+                    val a = out[i - 1].midi; val b = out[i].midi; val c = out[i + 1].midi
+                    val med = max(min(a, b), min(max(a, b), c))
+                    if (abs(med - b) > 0.01) {
+                        smoothed[i] = out[i].copy(midi = med, frequency = PitchMath.midiToFreq(med))
+                    }
+                }
+            }
+            return smoothed
         }
         return out
     }
@@ -1076,7 +1141,7 @@ object SongSeparationService {
 
         return frames.map { fr ->
             if (!fr.isVoiced || fr.midi <= 0.0) return@map fr
-            if (fr.frequency < 72.0) return@map fr.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
+            if (fr.frequency < 82.0) return@map fr.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
 
             val envIdx = if (vocalDominanceEnv.isEmpty()) 0 else (fr.time / envBlockSec).toInt().coerceIn(0, vocalDominanceEnv.lastIndex)
             val domRatio = if (vocalDominanceEnv.isEmpty()) 0.5f else vocalDominanceEnv[envIdx]
@@ -1337,14 +1402,11 @@ object SongSeparationService {
         var silenceCount = 0
         val gapFrames = max(1, (minSilenceGap / hopSeconds).roundToInt())
 
-        fun finalizeBucket() {
-            val firstV = bucket.indexOfFirst { it.isVoiced }
-            val lastV = bucket.indexOfLast { it.isVoiced }
-            if (firstV < 0 || lastV < 0) {
-                bucket.clear()
-                return
-            }
-            val trimmed = bucket.subList(firstV, lastV + 1)
+        fun emitTrimmedSlice(slice: List<PitchFrame>) {
+            val firstV = slice.indexOfFirst { it.isVoiced }
+            val lastV = slice.indexOfLast { it.isVoiced }
+            if (firstV < 0 || lastV < 0) return
+            val trimmed = slice.subList(firstV, lastV + 1)
             val startT = trimmed.first().time
             val endT = trimmed.last().time + hopSeconds
             if (endT - startT >= minPhraseDuration) {
@@ -1360,6 +1422,24 @@ object SongSeparationService {
                         )
                     )
                 }
+            }
+        }
+
+        fun finalizeBucket() {
+            val firstV = bucket.indexOfFirst { it.isVoiced }
+            val lastV = bucket.indexOfLast { it.isVoiced }
+            if (firstV < 0 || lastV < 0) {
+                bucket.clear()
+                return
+            }
+            val trimmed = bucket.subList(firstV, lastV + 1).toList()
+            val startT = trimmed.first().time
+            val endT = trimmed.last().time + hopSeconds
+            if (lrc != null && (endT - startT) > 8.5) {
+                val subSlices = splitLongPhraseWithLyrics(trimmed, hopSeconds, lrc)
+                for (sub in subSlices) emitTrimmedSlice(sub)
+            } else {
+                emitTrimmedSlice(trimmed)
             }
             bucket.clear()
         }
@@ -1379,6 +1459,62 @@ object SongSeparationService {
         }
         if (bucket.isNotEmpty()) finalizeBucket()
         return phrases
+    }
+
+    /** 结合 LRC 歌词行时间戳在 ±0.35s 内的静音/弱音气口处智能拆分 >8.5s 超长副歌连句 */
+    private fun splitLongPhraseWithLyrics(
+        frames: List<PitchFrame>,
+        hopSeconds: Double,
+        lrc: LRCLyrics
+    ): List<List<PitchFrame>> {
+        if (frames.size <= 20) return listOf(frames)
+        val totalEnd = frames.last().time + hopSeconds
+        val candidateTimes = lrc.singingLines()
+            .map { it.time }
+            .filter { it >= frames.first().time + 3.0 && it <= totalEnd - 2.0 }
+        if (candidateTimes.isEmpty()) return listOf(frames)
+
+        val slices = ArrayList<List<PitchFrame>>()
+        var curStartIdx = 0
+        for (tLrc in candidateTimes) {
+            val curStartTime = frames[curStartIdx].time
+            val elapsed = tLrc - curStartTime
+            val remaining = totalEnd - tLrc
+            if (elapsed < 3.2 || remaining < 2.0) continue
+
+            var bestIdx = -1
+            var bestUnvoicedDist = Double.POSITIVE_INFINITY
+            var quietestIdx = -1
+            var quietestDb = Double.POSITIVE_INFINITY
+            for (i in (curStartIdx + 10) until (frames.size - 10)) {
+                val ft = frames[i].time
+                if (ft < tLrc - 0.35) continue
+                if (ft > tLrc + 0.35) break
+                if (!frames[i].isVoiced) {
+                    val dist = abs(ft - tLrc)
+                    if (dist < bestUnvoicedDist) {
+                        bestUnvoicedDist = dist
+                        bestIdx = i
+                    }
+                }
+                if (frames[i].rmsDb < quietestDb) {
+                    quietestDb = frames[i].rmsDb
+                    quietestIdx = i
+                }
+            }
+
+            val splitIdx = when {
+                bestIdx > curStartIdx -> bestIdx
+                quietestIdx > curStartIdx && elapsed >= 6.0 -> quietestIdx
+                else -> continue
+            }
+            slices.add(frames.subList(curStartIdx, splitIdx))
+            curStartIdx = splitIdx
+        }
+        if (curStartIdx < frames.size) {
+            slices.add(frames.subList(curStartIdx, frames.size))
+        }
+        return if (slices.isEmpty()) listOf(frames) else slices
     }
 
     fun estimateKey(frames: List<PitchFrame>): String {

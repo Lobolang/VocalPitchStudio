@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：根治强混高音与低音区二次谐波倍频锁死、升级连续多帧高八度参考轨清洗(v4)、优化抗外放压缩的乐句级感情动态评分与自然颤音计数，并在复盘页新增一键可复制实测诊断日志。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：全面升级全局 SWIPE+MPM 谐波筛分音高引擎与二阶高通滤波（根治合唱/贝斯次谐波暴跌与弱基频倍频锁死）、参考轨双向清洗升级至 v5 并支持超长副歌按歌词智能拆句、升级抗外放压限的 Spearman 情感动态评分与快速换音容差，双端永久保留一键复制实测诊断日志。",
                               "minOSVersion": min_os
                           }
                       ],

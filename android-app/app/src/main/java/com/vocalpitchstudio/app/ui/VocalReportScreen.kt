@@ -416,7 +416,7 @@ fun VocalReportScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("• 音准 (满分 300 分)：自动延迟对齐 + 跨八度适配 + 自然颤音容差，剔除起音与倍频毛刺帧后按句长加权。", fontSize = 12.sp)
                     Text("• 节奏 (满分 200 分)：基于整句音高与发声包络联合对齐测算进拍偏移（±95ms 满分，兼容抒情微弹性节奏，区分抢拍与拖拍）。", fontSize = 12.sp)
-                    Text("• 感情 (满分 150 分)：60% 强弱起伏与原唱相关性 + 40% 整曲动态跨度 (dB)。", fontSize = 12.sp)
+                    Text("• 感情 (满分 150 分)：55% 强弱起伏与原唱趋势相关度 + 45% 整曲动态跨度 (dB)。", fontSize = 12.sp)
                     Text("• 气息 (满分 150 分)：针对 ≥0.30s 长音抵消自然颤音后测算中段稳音度与尾段掉高泄气幅度。", fontSize = 12.sp)
                     Text("• 吐字 (满分 100 分)：40% 字头起音分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。", fontSize = 12.sp)
                     Text("• 技巧 (满分 100 分)：基础分 + 人声乐句内自然颤音 + 滑音/转音 + 有效音域跨度加分。", fontSize = 12.sp)
@@ -487,7 +487,12 @@ fun VocalReportScreen(
                         .clip(CircleShape)
                         .background(KTVColors.NeonAmber.copy(alpha = 0.16f))
                         .clickable {
-                            debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report, reference)
+                            val verLabel = runCatching {
+                                val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+                                val buildNo = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi)
+                                "v${pi.versionName ?: "2.3.0"} Build $buildNo"
+                            }.getOrDefault("v2.3.0 Build 23")
+                            debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report, reference, verLabel)
                             copiedDebugLog = false
                             showDebugLogDialog = true
                         }

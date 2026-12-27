@@ -331,8 +331,115 @@ final class VocalScoringEngineTests: XCTestCase {
         let log = VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: ref)
         XCTAssertTrue(log.contains("VocalPitchStudio Debug Log"))
         XCTAssertTrue(log.contains("RawDiff"))
+        XCTAssertTrue(log.contains("SubOct & High"))
         XCTAssertTrue(log.contains("RefMidi"))
         XCTAssertTrue(log.contains("UsrMidi"))
         XCTAssertTrue(log.contains("Lowest Phrases"))
+    }
+
+    func testV230SwipeResistsSubharmonicHarmonyDropAndBidirectionalCleaner() {
+        let sr = 44_100.0
+        let n = 2048
+        let tracker = RealtimePitchTracker(frameSize: n)
+
+        // 1. 合唱三度/五度和声 + 低音贝斯串扰（复现《爱错》D#4 掉 D#2 -2400¢ 与 G#3 掉 G#2 -1200¢）：SWIPE+MPM 必须锁主唱基频！
+        let lead1 = 311.13 // D#4
+        var chorusSamples = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let t = Double(i) / sr
+            let v = 0.8 * sin(2 * .pi * lead1 * t) + 0.7 * sin(2 * .pi * 2 * lead1 * t) + 0.45 * sin(2 * .pi * 3 * lead1 * t)
+                + 0.4 * sin(2 * .pi * 392.0 * t) + 0.3 * sin(2 * .pi * 784.0 * t) + 0.4 * sin(2 * .pi * 80.0 * t)
+            chorusSamples[i] = Float(v * 0.25)
+        }
+        let fr1 = tracker.detectSingleFrame(samples: chorusSamples, sampleRate: sr, timestamp: 0)
+        XCTAssertTrue(fr1.isVoiced)
+        XCTAssertLessThan(abs(1200.0 * log2(fr1.frequency / lead1)), 35.0, "合唱三度和声不应掉到 D#2 次谐波，实测 \(fr1.frequency)Hz")
+
+        let lead2 = 207.65 // G#3
+        var fifthSamples = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let t = Double(i) / sr
+            let v = 0.75 * sin(2 * .pi * lead2 * t) + 0.85 * sin(2 * .pi * 2 * lead2 * t) + 0.5 * sin(2 * .pi * 3 * lead2 * t)
+                + 0.38 * sin(2 * .pi * 311.13 * t) + 0.3 * sin(2 * .pi * 622.25 * t)
+            fifthSamples[i] = Float(v * 0.25)
+        }
+        let fr2 = tracker.detectSingleFrame(samples: fifthSamples, sampleRate: sr, timestamp: 0)
+        XCTAssertTrue(fr2.isVoiced)
+        XCTAssertLessThan(abs(1200.0 * log2(fr2.frequency / lead2)), 35.0, "五度和声不应掉到 G#2 次谐波，实测 \(fr2.frequency)Hz")
+
+        // 2. v5 双向参考清洗：既能把持续高潮 D6(86) 折回 D5(74)，也能把持续低次谐波 G#2(44)/D#2(39) 折回 G#3(56)/D#4(63)，并清掉男声 C#6 齿音
+        var mixedRef: [PitchFrame] = []
+        for k in 0..<500 {
+            let m: Double
+            let conf: Double
+            if k >= 100 && k < 150 {
+                m = 44.0; conf = 0.85 // 连续 0.5s 掉低八度 G#2
+            } else if k >= 200 && k < 210 {
+                m = 39.0; conf = 0.82 // 短时 -24 次谐波 D#2（真音 D#4 = 63）
+            } else if k >= 180 && k < 230 {
+                m = 63.0; conf = 0.92 // D#4 乐句上下文
+            } else if k >= 300 && k < 350 {
+                m = 86.0; conf = 0.88 // 连续高潮 +12 二次谐波 D6（真音 D5 = 74）
+            } else if k >= 420 && k < 425 {
+                m = 85.0; conf = 0.65 // 齿音擦音假 C#6
+            } else {
+                m = (k % 80 < 40) ? 58.0 : 68.0 // 正常音域 A#3–G#4 (p85=68, 74 <= 68+8=76)
+                conf = 0.92
+            }
+            mixedRef.append(PitchFrame(time: Double(k) * 0.01, frequency: PitchMath.midiToFreq(m), midi: m, confidence: conf, rmsDb: -15, isVoiced: true))
+        }
+        let cleaned = CoreMLSeparationService.cleanReferenceOctaveOutliers(frames: mixedRef)
+        XCTAssertEqual(cleaned[125].midi, 56.0, accuracy: 0.3, "连续 G#2 次谐波段应被折回 G#3")
+        XCTAssertEqual(cleaned[205].midi, 63.0, accuracy: 0.3, "D#2 (-24) 次谐波应被折回 D#4")
+        XCTAssertEqual(cleaned[325].midi, 74.0, accuracy: 0.3, "高潮 D6 谐波段应被折回 D5")
+        XCTAssertFalse(cleaned[422].isVoiced, "低清晰度超高频齿音 C#6 应被滤除")
+
+        // 3. LRC 智能拆分 >8.5s 超长副歌连句
+        let lrc = LRCParser.parse("[00:00.00]第一句歌词\n[00:05.00]第二句歌词\n[00:10.00]第三句歌词\n[00:15.00]第四句歌词")
+        let longChorus = (0..<1800).map { k -> PitchFrame in
+            let t = Double(k) * 0.01
+            let isDip = (abs(t - 5.0) < 0.08) || (abs(t - 10.0) < 0.08) || (abs(t - 15.0) < 0.08)
+            return PitchFrame(time: t, frequency: PitchMath.midiToFreq(64.0), midi: 64.0, confidence: 0.9, rmsDb: isDip ? -38.0 : -14.0, isVoiced: !isDip)
+        }
+        let splitPhrases = CoreMLSeparationService.segmentPhrases(frames: longChorus, hopSeconds: 0.01, lrc: lrc)
+        XCTAssertGreaterThanOrEqual(splitPhrases.count, 3, "18 秒超长副歌应按歌词气口自然拆分为多句，实测 \(splitPhrases.count)")
+
+        // 4. 快速换音 ±20ms 容差不会给持续跑调放水，且平淡无动态演唱的感情分仍明显低于真实起伏演唱
+        let hop = 0.01
+        var refF: [PitchFrame] = []
+        var fastJitterGood: [PitchFrame] = []
+        var offKeyFlat: [PitchFrame] = []
+        for i in 0..<1000 {
+            let t = Double(i) * hop
+            let pIdx = Int(t / 2.5)
+            let localT = t - Double(pIdx) * 2.5
+            if localT >= 0.3 && localT <= 2.2 {
+                // 每 0.25s 换一次音的快速 R&B 旋律，各句强弱梯度明显 (-21, -17, -13, -10 dB)
+                let noteStep = Int((localT - 0.3) / 0.25)
+                let rm = 60.0 + Double((noteStep % 2 == 0) ? 0 : 5)
+                let db = -21.0 + Double(pIdx) * 3.6
+                refF.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(rm), midi: rm, confidence: 0.95, rmsDb: db, isVoiced: true, articulationClarity: 0.7))
+                // 正常快歌演唱：音准完全准确，仅换音微早 20ms + 外放非线性压缩动态
+                let uIdx = min(999, i + 2)
+                let uLocal = (Double(uIdx) * hop) - Double(pIdx) * 2.5
+                let uStep = max(0, Int((uLocal - 0.3) / 0.25))
+                let umGood = 60.0 + Double((uStep % 2 == 0) ? 0 : 5)
+                let uDbComp = -16.0 + tanh((db + 16.0) / 5.0) * 5.2
+                fastJitterGood.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(umGood), midi: umGood, confidence: 0.92, rmsDb: uDbComp, isVoiced: true, articulationClarity: 0.7))
+                // 跑调 +2.5 半音 + 毫无强弱变化的平淡演唱
+                offKeyFlat.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(rm + 2.5), midi: rm + 2.5, confidence: 0.92, rmsDb: -18.0, isVoiced: true, articulationClarity: 0.7))
+            } else {
+                let s = PitchFrame(time: t, frequency: 0, midi: 0, confidence: 0, rmsDb: -80, isVoiced: false)
+                refF.append(s); fastJitterGood.append(s); offKeyFlat.append(s)
+            }
+        }
+        let phs = CoreMLSeparationService.segmentPhrases(frames: refF, hopSeconds: hop)
+        let refObj = ReferenceAnalysis(songId: "v230-rnb", title: "快速R&B与区分度回归", duration: 10.0, sampleRate: 44100, hopSeconds: hop, estimatedBpm: 96, estimatedKey: "C Major", separationMode: "ai_mdx", frames: refF, phrases: phs, analysisVersion: CoreMLSeparationService.currentAnalysisVersion)
+        let goodRep = VocalScoringEngine.evaluatePerformance(reference: refObj, userFrames: fastJitterGood)
+        let badRep = VocalScoringEngine.evaluatePerformance(reference: refObj, userFrames: offKeyFlat, config: ScoringConfig(allowOctaveShift: false))
+        XCTAssertGreaterThanOrEqual(goodRep.dimensions.pitch, 95.0, "20ms 换音微差不应误扣快歌音准，实测 \(goodRep.dimensions.pitch)")
+        XCTAssertGreaterThanOrEqual(goodRep.dimensions.expression, 90.0, "非线性压缩但强弱走势一致应得高感情分，实测 \(goodRep.dimensions.expression)")
+        XCTAssertLessThan(badRep.dimensions.pitch, 25.0, "持续跑调 +2.5 半音绝不可放水，实测 \(badRep.dimensions.pitch)")
+        XCTAssertLessThan(badRep.dimensions.expression, 65.0, "平淡无强弱对比演唱感情分必须明显偏低，实测 \(badRep.dimensions.expression)")
     }
 }

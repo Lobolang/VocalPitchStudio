@@ -18,7 +18,7 @@ public struct SeparationProgress: Sendable {
 /// - 零模型 DSP 降级模式：在尚未导入 CoreML 模型包时，自动使用 vDSP 频域 STFT 中置人声软掩码分离
 ///   + 高精度多帧 MPM F0 提取，确保项目在 Xcode 中零依赖立即可编译实测全流程！
 public final class CoreMLSeparationService: Sendable {
-    public static let currentAnalysisVersion: Int = 4
+    public static let currentAnalysisVersion: Int = 5
 
     private let targetSampleRate: Double = 44_100
     private let nFFT: Int = 2048
@@ -88,10 +88,10 @@ public final class CoreMLSeparationService: Sendable {
         if let f0Model = loadOptionalCoreMLModel(named: "PitchExtractor_SwiftF0") {
             frames = extractF0WithCoreML(mono: monoVocal, sampleRate: sampleRate, hopSamples: f0Hop, rmsDbThreshold: adaptiveRmsDb, model: f0Model)
         } else {
-            // AI 纯人声轨底噪极低：放宽清晰度至 0.46、高频上限 1200Hz（覆盖至 D6 避免超高频乐器/谐波串扰）
+            // AI 纯人声轨底噪极低：minFrequency 提至 82Hz (E2) 杜绝低音贝斯/底鼓 73Hz 假 D2 残影，高频上限 1200Hz
             let tracker = RealtimePitchTracker(
                 frameSize: 2048,
-                minFrequency: 65.0,
+                minFrequency: 82.0,
                 maxFrequency: 1200.0,
                 clarityThreshold: isAiSeparated ? 0.46 : 0.60,
                 rmsDbThreshold: adaptiveRmsDb
@@ -1161,64 +1161,129 @@ public final class CoreMLSeparationService: Sendable {
         return out
     }
 
-    /// 清理离线参考人声 F0 中偶发及连续多帧的二次谐波 (+12 半音) 或次谐波 (-12 半音) 跳变毛刺
+    /// v5 双向参考人声倍频/次谐波/齿音离群清洗：
+    /// 1) 清理局部及连续高八度 (+12 / +24) 谐波与高音区齿音假尖刺 (如男声歌里冒出的 C6/C#6/D6)；
+    /// 2) 清理局部及连续低次谐波 (-12 / -19 / -24，如合唱和声或贝斯触发的 D2/D#2/G#2/A#2/D3 暴跌)；
+    /// 3) 最后做 3 帧连续有声中值平滑，确保参考蓝条与 K 歌评分基准 100% 干净贴合真实旋律。
     public static func cleanReferenceOctaveOutliers(frames: [PitchFrame]) -> [PitchFrame] {
         let confidentMidis = frames.compactMap { ($0.isVoiced && $0.midi > 0 && $0.confidence >= 0.70) ? $0.midi : nil }.sorted()
         guard confidentMidis.count >= 20 else { return frames }
-        let songP10 = confidentMidis[Int(Double(confidentMidis.count) * 0.10)]
-        let songMedian = confidentMidis[confidentMidis.count / 2]
-        let songP80 = confidentMidis[min(confidentMidis.count - 1, Int(Double(confidentMidis.count) * 0.80))]
+        let vocalCore = confidentMidis.filter { $0 >= 48.0 && $0 <= 78.0 }
+        let statsBase = (vocalCore.count >= Int(Double(confidentMidis.count) * 0.55)) ? vocalCore : confidentMidis
+        let songP15 = statsBase[Int(Double(statsBase.count) * 0.15)]
+        let songMedian = statsBase[statsBase.count / 2]
+        let songP85 = statsBase[min(statsBase.count - 1, Int(Double(statsBase.count) * 0.85))]
 
         var out = frames
         let n = out.count
         for i in 0..<n {
             let fr = out[i]
             guard fr.isVoiced && fr.midi > 0 else { continue }
-            // 收集 ±35 帧（±0.35s）内的近邻中位数
+            // 优先用 ±35 帧（±0.35s）内位于合理音域的近邻中位数，避免连续次谐波段污染自身局部参考
             let lo = max(0, i - 35)
             let hi = min(n - 1, i + 35)
-            var neighbors: [Double] = []
-            neighbors.reserveCapacity(40)
+            var cleanNeighbors: [Double] = []
+            cleanNeighbors.reserveCapacity(40)
             for j in lo...hi where j != i && out[j].isVoiced && out[j].midi > 0 {
-                neighbors.append(out[j].midi)
+                let m = out[j].midi
+                if m >= songP15 - 5.0 && m <= songP85 + 7.5 {
+                    cleanNeighbors.append(m)
+                }
             }
             let localMed: Double
-            if neighbors.count >= 6 {
-                neighbors.sort()
-                localMed = neighbors[neighbors.count / 2]
+            if cleanNeighbors.count >= 6 {
+                cleanNeighbors.sort()
+                localMed = cleanNeighbors[cleanNeighbors.count / 2]
             } else {
                 localMed = songMedian
             }
 
             let diffLocal = fr.midi - localMed
-            let foldedDown = fr.midi - 12.0
-            // 1) 局部突跳 +12 半音；2) 连续多帧（>0.35s，即使全曲占比达 15%+）高出全曲 p80 超过 8.0 半音（如 C6/D6/A#5）且降八度后落回真实音域！
-            let isLocalHarmonicSpike = (abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96)
-            let isSustainedHighHarmonic = (fr.midi > songP80 + 8.0)
-                && (foldedDown >= songP10 - 2.0 && foldedDown <= songP80 + 5.5)
-                && (fr.midi >= 77.0) // >= F5 才按全曲 p80 强约束折回，保护真实男/女高音 E4–E5
-            if isLocalHarmonicSpike || isSustainedHighHarmonic {
+            let foldedDown12 = fr.midi - 12.0
+            let foldedDown24 = fr.midi - 24.0
+            let foldedUp12 = fr.midi + 12.0
+            let foldedUp24 = fr.midi + 24.0
+            let foldedUp19 = fr.midi + 19.02
+
+            // A. 高频齿音擦音 (B5–D6 低清晰度) / 高八度二次谐波 (+12) / 四次谐波 (+24) 清理
+            let isLocalHighSpike = (abs(diffLocal - 12.0) <= 1.8 && fr.confidence < 0.96)
+            let isSustainedHighHarmonic = (fr.midi >= 77.0)
+                && (fr.midi > songP85 + 7.0)
+                && (foldedDown12 >= songP15 - 3.0 && foldedDown12 <= songP85 + 8.0)
+
+            if fr.midi >= 80.0 && fr.confidence < 0.72 && fr.midi > songP85 + 12.0 {
+                // 超高频低清晰度齿音擦音 (s/sh/x 假 C6/C#6/D6 尖刺)，直接置为非发声
+                out[i] = PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
+            } else if isLocalHighSpike || isSustainedHighHarmonic {
                 out[i] = PitchFrame(
-                    time: fr.time,
-                    frequency: PitchMath.midiToFreq(foldedDown),
-                    midi: foldedDown,
-                    confidence: fr.confidence,
-                    rmsDb: fr.rmsDb,
-                    isVoiced: true,
-                    articulationClarity: fr.articulationClarity
+                    time: fr.time, frequency: PitchMath.midiToFreq(foldedDown12), midi: foldedDown12,
+                    confidence: fr.confidence, rmsDb: fr.rmsDb, isVoiced: true, articulationClarity: fr.articulationClarity
                 )
-            } else if abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songP80 + 8.0 {
-                let fixedM = fr.midi + 12.0
-                out[i] = PitchFrame(
-                    time: fr.time,
-                    frequency: PitchMath.midiToFreq(fixedM),
-                    midi: fixedM,
-                    confidence: fr.confidence,
-                    rmsDb: fr.rmsDb,
-                    isVoiced: true,
-                    articulationClarity: fr.articulationClarity
-                )
+            } else if fr.midi >= 80.0 && fr.midi > songP85 + 14.0 {
+                if foldedDown24 >= songP15 - 3.0 && foldedDown24 <= songP85 + 5.0 && abs(foldedDown24 - localMed) <= 5.0 && fr.confidence >= 0.76 {
+                    out[i] = PitchFrame(
+                        time: fr.time, frequency: PitchMath.midiToFreq(foldedDown24), midi: foldedDown24,
+                        confidence: fr.confidence, rmsDb: fr.rmsDb, isVoiced: true, articulationClarity: fr.articulationClarity
+                    )
+                } else {
+                    // 男声/中低音歌曲中冒出的超高频齿音擦音 (B5–D6)，直接置为非发声
+                    out[i] = PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
+                }
             }
+            // B. 低次谐波 (-12 / -19 / -24，如合唱和声/撕裂音/贝斯串扰导致的 D2/D#2/G#2/A#2/D3 暴跌) 清理
+            else if abs(diffLocal + 12.0) <= 1.8 && fr.confidence < 0.96 && foldedUp12 <= songP85 + 8.0 {
+                out[i] = PitchFrame(
+                    time: fr.time, frequency: PitchMath.midiToFreq(foldedUp12), midi: foldedUp12,
+                    confidence: fr.confidence, rmsDb: fr.rmsDb, isVoiced: true, articulationClarity: fr.articulationClarity
+                )
+            } else if abs(diffLocal + 24.0) <= 2.2 && fr.confidence < 0.96 && foldedUp24 <= songP85 + 8.0 {
+                out[i] = PitchFrame(
+                    time: fr.time, frequency: PitchMath.midiToFreq(foldedUp24), midi: foldedUp24,
+                    confidence: fr.confidence, rmsDb: fr.rmsDb, isVoiced: true, articulationClarity: fr.articulationClarity
+                )
+            } else if abs(diffLocal + 19.02) <= 1.6 && fr.confidence < 0.92 && foldedUp19 <= songP85 + 6.0 {
+                out[i] = PitchFrame(
+                    time: fr.time, frequency: PitchMath.midiToFreq(foldedUp19), midi: foldedUp19,
+                    confidence: fr.confidence, rmsDb: fr.rmsDb, isVoiced: true, articulationClarity: fr.articulationClarity
+                )
+            } else if fr.midi < songP15 - 6.5 && fr.midi < 53.0 {
+                // 连续次谐波段：选择最贴近当前乐句真实音区的 +12 或 +24 折回
+                var bestFold: Double?
+                var bestDist = Double.infinity
+                for cand in [foldedUp12, foldedUp24] {
+                    if cand >= songP15 - 2.5 && cand <= songP85 + 3.0 {
+                        let d = abs(cand - localMed)
+                        if d < bestDist {
+                            bestDist = d
+                            bestFold = cand
+                        }
+                    }
+                }
+                if let fixedM = bestFold {
+                    out[i] = PitchFrame(
+                        time: fr.time, frequency: PitchMath.midiToFreq(fixedM), midi: fixedM,
+                        confidence: fr.confidence, rmsDb: fr.rmsDb, isVoiced: true, articulationClarity: fr.articulationClarity
+                    )
+                }
+            }
+        }
+
+        // 清洗后做 3 帧连续有声中值平滑，抹平残余单帧跳刺
+        if n >= 3 {
+            var smoothed = out
+            for i in 1..<(n - 1) {
+                if out[i - 1].isVoiced && out[i].isVoiced && out[i + 1].isVoiced {
+                    let a = out[i - 1].midi, b = out[i].midi, c = out[i + 1].midi
+                    let med = max(min(a, b), min(max(a, b), c))
+                    if abs(med - b) > 0.01 {
+                        smoothed[i] = PitchFrame(
+                            time: out[i].time, frequency: PitchMath.midiToFreq(med), midi: med,
+                            confidence: out[i].confidence, rmsDb: out[i].rmsDb, isVoiced: true, articulationClarity: out[i].articulationClarity
+                        )
+                    }
+                }
+            }
+            return smoothed
         }
         return out
     }
@@ -1278,7 +1343,7 @@ public final class CoreMLSeparationService: Sendable {
 
         return frames.map { fr in
             guard fr.isVoiced && fr.midi > 0 else { return fr }
-            if fr.frequency < 72.0 {
+            if fr.frequency < 82.0 {
                 return PitchFrame(time: fr.time, frequency: 0, midi: 0, confidence: 0, rmsDb: fr.rmsDb, isVoiced: false)
             }
 
@@ -1502,13 +1567,10 @@ public final class CoreMLSeparationService: Sendable {
         var silenceCount = 0
         let gapThreshold = max(1, Int((minSilenceGap / hopSeconds).rounded()))
 
-        func finalizeBucket() {
-            guard let firstV = bucket.firstIndex(where: { $0.isVoiced }),
-                  let lastV = bucket.lastIndex(where: { $0.isVoiced }) else {
-                bucket.removeAll(keepingCapacity: true)
-                return
-            }
-            let trimmed = Array(bucket[firstV...lastV])
+        func emitTrimmedSlice(_ slice: [PitchFrame]) {
+            guard let firstV = slice.firstIndex(where: { $0.isVoiced }),
+                  let lastV = slice.lastIndex(where: { $0.isVoiced }) else { return }
+            let trimmed = Array(slice[firstV...lastV])
             let startT = trimmed.first!.time
             let endT = trimmed.last!.time + hopSeconds
             if endT - startT >= minPhraseDuration {
@@ -1523,6 +1585,25 @@ public final class CoreMLSeparationService: Sendable {
                         notes: notes
                     ))
                 }
+            }
+        }
+
+        func finalizeBucket() {
+            guard let firstV = bucket.firstIndex(where: { $0.isVoiced }),
+                  let lastV = bucket.lastIndex(where: { $0.isVoiced }) else {
+                bucket.removeAll(keepingCapacity: true)
+                return
+            }
+            let trimmed = Array(bucket[firstV...lastV])
+            let startT = trimmed.first!.time
+            let endT = trimmed.last!.time + hopSeconds
+            if let lrc, (endT - startT) > 8.5 {
+                let subSlices = splitLongPhraseWithLyrics(trimmed, hopSeconds: hopSeconds, lrc: lrc)
+                for sub in subSlices {
+                    emitTrimmedSlice(sub)
+                }
+            } else {
+                emitTrimmedSlice(trimmed)
             }
             bucket.removeAll(keepingCapacity: true)
         }
@@ -1542,6 +1623,68 @@ public final class CoreMLSeparationService: Sendable {
         }
         if !bucket.isEmpty { finalizeBucket() }
         return phrases
+    }
+
+    /// 当高潮副歌因气口过短/混响粘连形成 >8.5s 超长连句（如 88 秒不换句）时，
+    /// 结合 LRC 歌词行时间戳在 ±0.35s 内的静音/弱音气口处智能拆句，兼顾实时跟唱结算与逐句复盘体验。
+    private static func splitLongPhraseWithLyrics(
+        _ frames: [PitchFrame],
+        hopSeconds: Double,
+        lrc: LRCLyrics
+    ) -> [[PitchFrame]] {
+        guard frames.count > 20 else { return [frames] }
+        let totalEnd = frames.last!.time + hopSeconds
+        let candidateTimes = lrc.singingLines
+            .map(\.time)
+            .filter { $0 >= frames.first!.time + 3.0 && $0 <= totalEnd - 2.0 }
+        guard !candidateTimes.isEmpty else { return [frames] }
+
+        var slices: [[PitchFrame]] = []
+        var curStartIdx = 0
+        for tLrc in candidateTimes {
+            let curStartTime = frames[curStartIdx].time
+            let elapsed = tLrc - curStartTime
+            let remaining = totalEnd - tLrc
+            guard elapsed >= 3.2 && remaining >= 2.0 else { continue }
+
+            // 在 [tLrc - 0.35s, tLrc + 0.35s] 内寻找最优切分点（优先无声帧，其次能量最低气口帧）
+            var bestIdx = -1
+            var bestUnvoicedDist = Double.infinity
+            var quietestIdx = -1
+            var quietestDb = Double.infinity
+            for i in (curStartIdx + 10)..<(frames.count - 10) {
+                let ft = frames[i].time
+                if ft < tLrc - 0.35 { continue }
+                if ft > tLrc + 0.35 { break }
+                if !frames[i].isVoiced {
+                    let dist = abs(ft - tLrc)
+                    if dist < bestUnvoicedDist {
+                        bestUnvoicedDist = dist
+                        bestIdx = i
+                    }
+                }
+                if frames[i].rmsDb < quietestDb {
+                    quietestDb = frames[i].rmsDb
+                    quietestIdx = i
+                }
+            }
+
+            let splitIdx: Int
+            if bestIdx > curStartIdx {
+                splitIdx = bestIdx
+            } else if quietestIdx > curStartIdx && elapsed >= 6.0 {
+                splitIdx = quietestIdx
+            } else {
+                continue
+            }
+
+            slices.append(Array(frames[curStartIdx..<splitIdx]))
+            curStartIdx = splitIdx
+        }
+        if curStartIdx < frames.count {
+            slices.append(Array(frames[curStartIdx..<frames.count]))
+        }
+        return slices.isEmpty ? [frames] : slices
     }
 
     public static func estimateKey(frames: [PitchFrame]) -> String {

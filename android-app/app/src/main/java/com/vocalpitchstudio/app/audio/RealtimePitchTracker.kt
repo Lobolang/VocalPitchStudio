@@ -28,23 +28,25 @@ class RealtimePitchTracker(
     private var prevMidi: Double? = null
     private var pendingOnsetMidi: Double? = null
     private var unvoicedGap: Int = 0
+    private var stableStreak: Int = 0
     private val recentMidis = ArrayDeque<Double>(4)
 
     fun resetState() {
         prevMidi = null
         pendingOnsetMidi = null
         unvoicedGap = 0
+        stableStreak = 0
         recentMidis.clear()
     }
 
     fun processRealtimeFrame(samples: FloatArray, sampleRate: Double, timestamp: Double): PitchFrame {
-        val isContinuing = prevMidi != null && unvoicedGap <= 8
+        val isContinuing = prevMidi != null && unvoicedGap <= 8 && stableStreak >= 2
         var frame = detectSingleFrame(
             samples = samples,
             sampleRate = sampleRate,
             timestamp = timestamp,
             hintMidi = if (isContinuing) prevMidi else null,
-            clarityBonus = if (isContinuing) -0.12 else 0.0,
+            clarityBonus = if (isContinuing) -0.10 else 0.0,
             rmsBonusDb = if (isContinuing) -6.0 else 0.0
         )
         if (!frame.isVoiced || frame.midi <= 0.0) {
@@ -52,6 +54,7 @@ class RealtimePitchTracker(
             if (unvoicedGap > 3) pendingOnsetMidi = null
             if (unvoicedGap > 12) {
                 prevMidi = null
+                stableStreak = 0
                 recentMidis.clear()
             }
             return frame
@@ -67,18 +70,31 @@ class RealtimePitchTracker(
             }
         }
 
+        // 仅当连续稳定建立 ≥3 帧且当前帧置信度偏低 (< 0.84) 时才拦截孤立 ±12 八度抖动，
+        // 绝不再让首帧误检反锁整句高置信度真音，同时严控纠正结果不出 [minFrequency, maxFrequency]！
         val prev = prevMidi
-        if (prev != null && unvoicedGap <= 10) {
+        if (prev != null && unvoicedGap <= 8 && stableStreak >= 3 && frame.confidence < 0.84) {
             val diff = frame.midi - prev
-            if (abs(diff - 12.0) < 1.4 && frame.confidence < 0.96) {
+            if (abs(diff - 12.0) < 1.4) {
                 val fixed = frame.midi - 12.0
-                frame = frame.copy(midi = fixed, frequency = PitchMath.midiToFreq(fixed))
-            } else if (abs(diff + 12.0) < 1.4 && frame.confidence < 0.96) {
+                val fixedHz = PitchMath.midiToFreq(fixed)
+                if (fixedHz in minFrequency..maxFrequency) {
+                    frame = frame.copy(midi = fixed, frequency = fixedHz)
+                }
+            } else if (abs(diff + 12.0) < 1.4) {
                 val fixed = frame.midi + 12.0
-                frame = frame.copy(midi = fixed, frequency = PitchMath.midiToFreq(fixed))
+                val fixedHz = PitchMath.midiToFreq(fixed)
+                if (fixedHz in minFrequency..maxFrequency) {
+                    frame = frame.copy(midi = fixed, frequency = fixedHz)
+                }
             }
         }
 
+        if (prev != null && abs(frame.midi - prev) <= 5.0) {
+            stableStreak = min(stableStreak + 1, 20)
+        } else {
+            stableStreak = 1
+        }
         prevMidi = frame.midi
         unvoicedGap = 0
 
@@ -102,22 +118,33 @@ class RealtimePitchTracker(
         val n = min(samples.size, frameSize)
         if (n < 256) return PitchFrame(timestamp, 0.0, 0.0, 0.0, -90.0, false)
 
-        // 1. 65Hz 高通滤波（去除喷麦、手持低频震动与低音喇叭串音，提升气声/假声与弱音捕获率）
-        val rc = 1.0 / (2.0 * kotlin.math.PI * 65.0)
-        val dt = 1.0 / max(8000.0, sampleRate)
-        val alpha = rc / (rc + dt)
+        // 1. 二阶 Butterworth 高通滤波（12 dB/oct 滚降，强力削减底鼓/贝斯/喷麦低频串音，人声主音区几乎零衰减）
+        val fc = (minFrequency * 0.92).coerceIn(68.0, 90.0)
+        val w0 = 2.0 * kotlin.math.PI * fc / max(8000.0, sampleRate)
+        val cosW0 = kotlin.math.cos(w0)
+        val sinW0 = kotlin.math.sin(w0)
+        val alpha = sinW0 / sqrt(2.0)
+        val a0 = 1.0 + alpha
+        val b0 = ((1.0 + cosW0) * 0.5) / a0
+        val b1 = -(1.0 + cosW0) / a0
+        val b2 = b0
+        val a1 = (-2.0 * cosW0) / a0
+        val a2 = (1.0 - alpha) / a0
+
         val centered = DoubleArray(n)
         val cumsum = DoubleArray(n)
-        var prevIn = samples[0].toDouble()
-        var prevOut = 0.0
+        var x1 = samples[0].toDouble()
+        var x2 = x1
+        var y1 = 0.0
+        var y2 = 0.0
         var runningSq = 0.0
         for (i in 0 until n) {
-            val cur = samples[i].toDouble()
-            val y = alpha * (prevOut + cur - prevIn)
-            centered[i] = y
-            prevIn = cur
-            prevOut = y
-            runningSq += y * y
+            val x0 = samples[i].toDouble()
+            val y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            centered[i] = y0
+            x2 = x1; x1 = x0
+            y2 = y1; y1 = y0
+            runningSq += y0 * y0
             cumsum[i] = runningSq
         }
 
@@ -128,7 +155,7 @@ class RealtimePitchTracker(
             return PitchFrame(timestamp, 0.0, 0.0, 0.0, rmsDb, false)
         }
 
-        // FFT 快速计算自相关，并顺带统计 1800–6000Hz 唇齿咬字明亮度
+        // 2. FFT 快速计算自相关，顺带保留 0–4800Hz 幅度谱供 SWIPE 谐波筛分 + 1800–6000Hz 咬字明亮度
         val re = DoubleArray(fftLength)
         val im = DoubleArray(fftLength)
         for (i in 0 until n) re[i] = centered[i]
@@ -137,12 +164,22 @@ class RealtimePitchTracker(
         var artBandPower = 0.0
         val binHz = sampleRate / fftLength.toDouble()
         val halfFft = fftLength / 2
+        val maxSpecBin = min(halfFft - 1, (4800.0 / binHz).toInt() + 2)
+        val ampSpec = DoubleArray(maxSpecBin + 1)
+        val minSpecBin = max(1, (minFrequency / binHz).toInt())
+        var maxSpecAmp = 1e-12
+
         for (i in 0 until fftLength) {
             val p = re[i] * re[i] + im[i] * im[i]
             re[i] = p
             im[i] = 0.0
             if (i in 1 until halfFft) {
                 val f = i * binHz
+                if (i <= maxSpecBin) {
+                    val a = sqrt(p)
+                    ampSpec[i] = a
+                    if (i >= minSpecBin && a > maxSpecAmp) maxSpecAmp = a
+                }
                 if (f in 150.0..7000.0) {
                     vocalBandPower += p
                     if (f in 1800.0..6000.0) artBandPower += p
@@ -198,33 +235,88 @@ class RealtimePitchTracker(
             return PitchFrame(timestamp, 0.0, 0.0, max(0.0, maxPeakVal), rmsDb, false)
         }
 
-        val cutoff = 0.92 * maxPeakVal
-        var chosen = if (hintMidi != null) {
-            keyMaxima.firstOrNull { peak ->
-                if (peak.second < 0.90 * maxPeakVal) return@firstOrNull false
-                val f = sampleRate / peak.first.toDouble()
-                f in minFrequency..maxFrequency && abs(PitchMath.freqToMidi(f) - hintMidi) <= 3.0
-            } ?: keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()
-        } else {
-            keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()
+        // 3. SWIPE + MPM 联合谐波筛分选峰：
+        // 既靠 3f0/5f0 奇次谐波拦住手机外放弱基频触发的 +12 二次谐波，
+        // 又靠整数倍谐波能量压制合唱和声/撕裂音/贝斯触发的 -12/-19/-24 次谐波暴跌！
+        fun peakAmp(freqHz: Double): Double {
+            if (freqHz <= 0.0 || freqHz >= 4800.0) return 0.0
+            val center = freqHz / binHz
+            val tolBins = max(1.5, (freqHz * 0.042) / binHz)
+            val lo = max(1, kotlin.math.floor(center - tolBins).toInt())
+            val hi = min(maxSpecBin, kotlin.math.ceil(center + tolBins).toInt())
+            if (lo > hi) return 0.0
+            var best = 0.0
+            for (b in lo..hi) {
+                if (ampSpec[b] > best) best = ampSpec[b]
+            }
+            return best / maxSpecAmp
         }
 
-        // 倍周期基频校验：若 2*tau（真实基频）自相关峰显著强于当前峰（高出 > 0.035），则判定当前峰为二次谐波并切回基频
-        val doubleTau = chosen.first * 2
-        if (doubleTau < maxTau) {
-            val tol = max(2, kotlin.math.round(doubleTau * 0.06).toInt())
-            val fundPeak = keyMaxima
-                .filter { abs(it.first - doubleTau) <= tol }
-                .maxByOrNull { it.second }
-            if (fundPeak != null && fundPeak.second > chosen.second + 0.035) {
-                chosen = fundPeak
+        val hWeights = doubleArrayOf(1.00, 0.68, 0.52, 0.42, 0.35, 0.30)
+        val hhWeights = doubleArrayOf(0.95, 0.65, 0.48)
+        fun swipeScore(f: Double): Double {
+            var numH = 0.0; var denH = 0.0
+            for (idx in hWeights.indices) {
+                val hf = (idx + 1) * f
+                if (hf >= 4600.0) break
+                numH += hWeights[idx] * peakAmp(hf)
+                denH += hWeights[idx]
+            }
+            val harm = numH / max(1e-9, denH)
+
+            var numHH = 0.0; var denHH = 0.0
+            for (idx in hhWeights.indices) {
+                val hhf = (idx + 0.5) * f
+                if (hhf < minFrequency * 0.6 || hhf >= 4600.0) continue
+                numHH += hhWeights[idx] * peakAmp(hhf)
+                denHH += hhWeights[idx]
+            }
+            val halfHarm = if (denHH > 0.0) numHH / denHH else 0.0
+            return harm - 0.55 * halfHarm
+        }
+
+        val anchor = keyMaxima.firstOrNull { it.second >= 0.84 * maxPeakVal } ?: keyMaxima.first()
+        val candMap = LinkedHashMap<Int, Pair<Int, Double>>()
+        for (p in keyMaxima) {
+            if (p.second >= 0.76 * maxPeakVal) candMap[p.first] = p
+        }
+        candMap[anchor.first] = anchor
+        for (mult in doubleArrayOf(0.5, 2.0)) {
+            val targetTau = anchor.first * mult
+            if (targetTau >= minTau && targetTau < maxTau) {
+                val tol = max(2, kotlin.math.round(targetTau * 0.06).toInt())
+                val bestNear = keyMaxima
+                    .filter { abs(it.first - targetTau) <= tol && it.second >= 0.68 * maxPeakVal }
+                    .maxByOrNull { it.second }
+                if (bestNear != null) candMap[bestNear.first] = bestNear
             }
         }
+
+        var chosen = anchor
+        var bestCombined = Double.NEGATIVE_INFINITY
+        for (cand in candMap.values) {
+            val f = sampleRate / cand.first.toDouble()
+            if (f < minFrequency || f > maxFrequency) continue
+            val nsdfNorm = cand.second / maxPeakVal
+            val specS = swipeScore(f)
+            val m = PitchMath.freqToMidi(f)
+            val hintBonus = if (hintMidi != null && abs(m - hintMidi) <= 3.0) 0.04 else 0.0
+            val total = 0.45 * nsdfNorm + 0.55 * specS + hintBonus
+            if (total > bestCombined) {
+                bestCombined = total
+                chosen = cand
+            }
+        }
+
         val (refinedTau, refinedClarity) = parabolicInterpolation(nsdf, chosen.first)
         if (refinedTau <= 0.0) return PitchFrame(timestamp, 0.0, 0.0, 0.0, rmsDb, false)
 
         val freq = sampleRate / refinedTau
         if (freq < minFrequency || freq > maxFrequency) {
+            return PitchFrame(timestamp, 0.0, 0.0, refinedClarity, rmsDb, false)
+        }
+        // 高于 A5 (880Hz) 拦截低清晰度齿音擦音 (s/sh/x 假 C6/D6 尖刺)，真高音/纯假声清晰度高不受影响
+        if (freq > 880.0 && refinedClarity < max(0.62, effectiveClarity + 0.14)) {
             return PitchFrame(timestamp, 0.0, 0.0, refinedClarity, rmsDb, false)
         }
         if (rmsDb < effectiveRmsGate) {

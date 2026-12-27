@@ -136,17 +136,74 @@ def mpm_pitch_frame(
     if not key_maxima:
         return 0.0, 0.0, rms_db, False
 
-    # 选取第一个达到全局最高峰 k * n_max 的显著主峰（抑制倍频/半倍频误判）
+    # 选取 SWIPE + MPM 联合最高分主峰（同时抑制弱基频 +12 二次谐波与合唱/贝斯 -12/-19/-24 次谐波）
     n_max = max(val for _, val in key_maxima)
     if n_max < clarity_threshold:
         return 0.0, float(max(0.0, n_max)), rms_db, False
 
-    cutoff = 0.88 * n_max
-    chosen_idx, chosen_val = key_maxima[0]
-    for idx, val in key_maxima:
-        if val >= cutoff:
-            chosen_idx, chosen_val = idx, val
-            break
+    bin_hz = sample_rate / float(n_fft)
+    max_spec_bin = min(len(spec) - 1, int(4800.0 / bin_hz) + 2)
+    amp_spec = np.abs(spec[: max_spec_bin + 1])
+    min_spec_bin = max(1, int(min_freq / bin_hz))
+    max_spec_amp = float(np.max(amp_spec[min_spec_bin:])) + 1e-12
+
+    def peak_amp(freq_hz: float) -> float:
+        if freq_hz <= 0.0 or freq_hz >= 4800.0:
+            return 0.0
+        center = freq_hz / bin_hz
+        tol_bins = max(1.5, (freq_hz * 0.042) / bin_hz)
+        lo = max(1, int(math.floor(center - tol_bins)))
+        hi = min(max_spec_bin, int(math.ceil(center + tol_bins)))
+        if lo > hi:
+            return 0.0
+        return float(np.max(amp_spec[lo : hi + 1])) / max_spec_amp
+
+    h_weights = (1.00, 0.68, 0.52, 0.42, 0.35, 0.30)
+    hh_weights = (0.95, 0.65, 0.48)
+
+    def swipe_score(f_hz: float) -> float:
+        num_h = den_h = 0.0
+        for idx, w in enumerate(h_weights):
+            hf = (idx + 1) * f_hz
+            if hf >= 4600.0:
+                break
+            num_h += w * peak_amp(hf)
+            den_h += w
+        harm = num_h / max(1e-9, den_h)
+        num_hh = den_hh = 0.0
+        for idx, w in enumerate(hh_weights):
+            hhf = (idx + 0.5) * f_hz
+            if hhf < min_freq * 0.6 or hhf >= 4600.0:
+                continue
+            num_hh += w * peak_amp(hhf)
+            den_hh += w
+        half_harm = (num_hh / den_hh) if den_hh > 0.0 else 0.0
+        return harm - 0.55 * half_harm
+
+    anchor = next((p for p in key_maxima if p[1] >= 0.84 * n_max), key_maxima[0])
+    cand_map = {anchor[0]: anchor}
+    for p in key_maxima:
+        if p[1] >= 0.76 * n_max:
+            cand_map[p[0]] = p
+    for mult in (0.5, 2.0):
+        t_tau = anchor[0] * mult
+        if min_tau <= t_tau < max_tau:
+            tol = max(2, round(t_tau * 0.06))
+            near = [p for p in key_maxima if abs(p[0] - t_tau) <= tol and p[1] >= 0.68 * n_max]
+            if near:
+                best_n = max(near, key=lambda x: x[1])
+                cand_map[best_n[0]] = best_n
+
+    chosen_idx, chosen_val = anchor
+    best_total = -1e9
+    for c_tau, c_val in cand_map.values():
+        f_c = sample_rate / float(c_tau)
+        if f_c < min_freq or f_c > max_freq:
+            continue
+        total = 0.45 * (c_val / n_max) + 0.55 * swipe_score(f_c)
+        if total > best_total:
+            best_total = total
+            chosen_idx, chosen_val = c_tau, c_val
 
     refined_tau, refined_clarity = _parabolic_interpolation(nsdf, chosen_idx)
     if refined_tau <= 0:
@@ -154,6 +211,8 @@ def mpm_pitch_frame(
 
     freq = float(sample_rate / refined_tau)
     if freq < min_freq or freq > max_freq:
+        return 0.0, float(refined_clarity), rms_db, False
+    if freq > 880.0 and refined_clarity < max(0.62, clarity_threshold + 0.14):
         return 0.0, float(refined_clarity), rms_db, False
 
     return freq, float(min(1.0, max(0.0, refined_clarity))), rms_db, True

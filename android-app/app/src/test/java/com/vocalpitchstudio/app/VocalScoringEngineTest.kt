@@ -286,8 +286,98 @@ class VocalScoringEngineTest {
         val log = VocalScoringEngine.buildDebugDiagnosticLog(report, ref)
         assertTrue(log.contains("VocalPitchStudio Debug Log"))
         assertTrue(log.contains("RawDiff"))
+        assertTrue(log.contains("SubOct & High"))
         assertTrue(log.contains("RefMidi"))
         assertTrue(log.contains("UsrMidi"))
         assertTrue(log.contains("Lowest Phrases"))
+    }
+
+    @Test
+    fun testV230SwipeResistsSubharmonicHarmonyDropAndBidirectionalCleaner() {
+        val sr = 44_100.0
+        val n = 2048
+        val tracker = RealtimePitchTracker(frameSize = n)
+
+        val lead1 = 311.13
+        val chorusSamples = FloatArray(n) { i ->
+            val t = i / sr
+            val v = 0.8 * sin(2 * PI * lead1 * t) + 0.7 * sin(2 * PI * 2 * lead1 * t) + 0.45 * sin(2 * PI * 3 * lead1 * t) +
+                0.4 * sin(2 * PI * 392.0 * t) + 0.3 * sin(2 * PI * 784.0 * t) + 0.4 * sin(2 * PI * 80.0 * t)
+            (v * 0.25).toFloat()
+        }
+        val fr1 = tracker.detectSingleFrame(chorusSamples, sr, 0.0)
+        assertTrue(fr1.isVoiced)
+        assertTrue("Expected D#4, got ${fr1.frequency}Hz", abs(1200.0 * log2(fr1.frequency / lead1)) < 35.0)
+
+        val lead2 = 207.65
+        val fifthSamples = FloatArray(n) { i ->
+            val t = i / sr
+            val v = 0.75 * sin(2 * PI * lead2 * t) + 0.85 * sin(2 * PI * 2 * lead2 * t) + 0.5 * sin(2 * PI * 3 * lead2 * t) +
+                0.38 * sin(2 * PI * 311.13 * t) + 0.3 * sin(2 * PI * 622.25 * t)
+            (v * 0.25).toFloat()
+        }
+        val fr2 = tracker.detectSingleFrame(fifthSamples, sr, 0.0)
+        assertTrue(fr2.isVoiced)
+        assertTrue("Expected G#3, got ${fr2.frequency}Hz", abs(1200.0 * log2(fr2.frequency / lead2)) < 35.0)
+
+        val mixedRef = List(500) { k ->
+            val (m, conf) = when {
+                k in 100 until 150 -> 44.0 to 0.85
+                k in 200 until 210 -> 39.0 to 0.82
+                k in 180 until 230 -> 63.0 to 0.92
+                k in 300 until 350 -> 86.0 to 0.88
+                k in 420 until 425 -> 85.0 to 0.65
+                else -> (if (k % 80 < 40) 58.0 else 68.0) to 0.92
+            }
+            PitchFrame(k * 0.01, PitchMath.midiToFreq(m), m, conf, -15.0, true)
+        }
+        val cleaned = SongSeparationService.cleanReferenceOctaveOutliers(mixedRef)
+        assertEquals(56.0, cleaned[125].midi, 0.3)
+        assertEquals(63.0, cleaned[205].midi, 0.3)
+        assertEquals(74.0, cleaned[325].midi, 0.3)
+        assertTrue("Expected sibilant C#6 unvoiced", !cleaned[422].isVoiced)
+
+        val lrc = LRCParser.parse("[00:00.00]第一句歌词\n[00:05.00]第二句歌词\n[00:10.00]第三句歌词\n[00:15.00]第四句歌词")
+        val longChorus = List(1800) { k ->
+            val t = k * 0.01
+            val isDip = abs(t - 5.0) < 0.08 || abs(t - 10.0) < 0.08 || abs(t - 15.0) < 0.08
+            PitchFrame(t, PitchMath.midiToFreq(64.0), 64.0, 0.9, if (isDip) -38.0 else -14.0, !isDip)
+        }
+        val splitPhrases = SongSeparationService.segmentPhrases(longChorus, 0.01, lrc)
+        assertTrue("Expected >= 3 split phrases, got ${splitPhrases.size}", splitPhrases.size >= 3)
+
+        val hop = 0.01
+        val refF = ArrayList<PitchFrame>(1000)
+        val fastGood = ArrayList<PitchFrame>(1000)
+        val offKeyFlat = ArrayList<PitchFrame>(1000)
+        for (i in 0 until 1000) {
+            val t = i * hop
+            val pIdx = (t / 2.5).toInt()
+            val localT = t - pIdx * 2.5
+            if (localT in 0.3..2.2) {
+                val noteStep = ((localT - 0.3) / 0.25).toInt()
+                val rm = 60.0 + if (noteStep % 2 == 0) 0.0 else 5.0
+                val db = -21.0 + pIdx * 3.6
+                refF.add(PitchFrame(t, PitchMath.midiToFreq(rm), rm, 0.95, db, true, 0.7))
+                val uIdx = minOf(999, i + 2)
+                val uLocal = uIdx * hop - pIdx * 2.5
+                val uStep = maxOf(0, ((uLocal - 0.3) / 0.25).toInt())
+                val umGood = 60.0 + if (uStep % 2 == 0) 0.0 else 5.0
+                val uDbComp = -16.0 + kotlin.math.tanh((db + 16.0) / 5.0) * 5.2
+                fastGood.add(PitchFrame(t, PitchMath.midiToFreq(umGood), umGood, 0.92, uDbComp, true, 0.7))
+                offKeyFlat.add(PitchFrame(t, PitchMath.midiToFreq(rm + 2.5), rm + 2.5, 0.92, -18.0, true, 0.7))
+            } else {
+                val s = PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false)
+                refF.add(s); fastGood.add(s); offKeyFlat.add(s)
+            }
+        }
+        val phs = SongSeparationService.segmentPhrases(refF, hop)
+        val refObj = ReferenceAnalysis("v230-rnb", "快速R&B与区分度回归", 10.0, 44100, hop, 96.0, "C Major", "ai_mdx", refF, phs, SongSeparationService.CURRENT_ANALYSIS_VERSION)
+        val goodRep = VocalScoringEngine.evaluatePerformance(refObj, fastGood)
+        val badRep = VocalScoringEngine.evaluatePerformance(refObj, offKeyFlat, ScoringConfig(allowOctaveShift = false))
+        assertTrue("Expected pitch >= 95, got ${goodRep.dimensions.pitch}", goodRep.dimensions.pitch >= 95.0)
+        assertTrue("Expected expression >= 90, got ${goodRep.dimensions.expression}", goodRep.dimensions.expression >= 90.0)
+        assertTrue("Expected offKey pitch < 25, got ${badRep.dimensions.pitch}", badRep.dimensions.pitch < 25.0)
+        assertTrue("Expected flat expression < 65, got ${badRep.dimensions.expression}", badRep.dimensions.expression < 65.0)
     }
 }

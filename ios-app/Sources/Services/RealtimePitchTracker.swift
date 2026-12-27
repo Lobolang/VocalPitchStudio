@@ -20,6 +20,7 @@ public final class RealtimePitchTracker {
     private var prevMidi: Double?
     private var pendingOnsetMidi: Double?
     private var unvoicedGap: Int = 0
+    private var stableStreak: Int = 0
     private var recentMidis: [Double] = []
 
     public init(
@@ -56,6 +57,7 @@ public final class RealtimePitchTracker {
         prevMidi = nil
         pendingOnsetMidi = nil
         unvoicedGap = 0
+        stableStreak = 0
         recentMidis.removeAll(keepingCapacity: true)
     }
 
@@ -68,14 +70,14 @@ public final class RealtimePitchTracker {
         timestamp: Double,
         dynamicRmsFloorDb: Double = -90.0
     ) -> PitchFrame {
-        let isContinuing = (prevMidi != nil && unvoicedGap <= 8)
+        let isContinuing = (prevMidi != nil && unvoicedGap <= 8 && stableStreak >= 2)
         let activeFloor = max(rmsDbThreshold, dynamicRmsFloorDb)
         var frame = detectSingleFrame(
             samples: samples,
             sampleRate: sampleRate,
             timestamp: timestamp,
             hintMidi: isContinuing ? prevMidi : nil,
-            clarityBonus: isContinuing ? -0.12 : 0.0,
+            clarityBonus: isContinuing ? -0.10 : 0.0,
             rmsBonusDb: isContinuing ? -6.0 : 0.0,
             overrideRmsThreshold: activeFloor
         )
@@ -87,6 +89,7 @@ public final class RealtimePitchTracker {
             }
             if unvoicedGap > 12 {
                 prevMidi = nil
+                stableStreak = 0
                 recentMidis.removeAll(keepingCapacity: true)
             }
             return frame
@@ -102,18 +105,32 @@ public final class RealtimePitchTracker {
             }
         }
 
-        // 八度跳变纠偏（严格抑制外放/弱基频触发的 +12 半音二次谐波跳变）
-        if let prev = prevMidi, unvoicedGap <= 10 {
+        // 仅当连续稳定建立 ≥3 帧且当前帧置信度偏低 (< 0.84) 时才拦截孤立 ±12 八度抖动，
+        // 绝不再让首帧误检反锁整句高置信度真音，同时严控纠正结果不出 [minFrequency, maxFrequency]！
+        if let prev = prevMidi, unvoicedGap <= 8, stableStreak >= 3, frame.confidence < 0.84 {
             let diff = frame.midi - prev
-            if abs(diff - 12.0) < 1.4 && frame.confidence < 0.96 {
-                frame.midi -= 12.0
-                frame.frequency = PitchMath.midiToFreq(frame.midi)
-            } else if abs(diff + 12.0) < 1.4 && frame.confidence < 0.96 {
-                frame.midi += 12.0
-                frame.frequency = PitchMath.midiToFreq(frame.midi)
+            if abs(diff - 12.0) < 1.4 {
+                let fixed = frame.midi - 12.0
+                let fixedHz = PitchMath.midiToFreq(fixed)
+                if fixedHz >= minFrequency && fixedHz <= maxFrequency {
+                    frame.midi = fixed
+                    frame.frequency = fixedHz
+                }
+            } else if abs(diff + 12.0) < 1.4 {
+                let fixed = frame.midi + 12.0
+                let fixedHz = PitchMath.midiToFreq(fixed)
+                if fixedHz >= minFrequency && fixedHz <= maxFrequency {
+                    frame.midi = fixed
+                    frame.frequency = fixedHz
+                }
             }
         }
 
+        if let prev = prevMidi, abs(frame.midi - prev) <= 5.0 {
+            stableStreak = min(stableStreak + 1, 20)
+        } else {
+            stableStreak = 1
+        }
         prevMidi = frame.midi
         unvoicedGap = 0
 
@@ -131,7 +148,7 @@ public final class RealtimePitchTracker {
         return frame
     }
 
-    /// 无状态单帧 MPM 音高检测（内置 65Hz 高通去喷麦/低频底噪 + 假声/弱音灵敏捕捉）
+    /// 无状态单帧 SWIPE + MPM 联合音高检测（二阶 Butterworth 高通 + 谐波筛分 + 齿音过滤）
     public func detectSingleFrame(
         samples: [Float],
         sampleRate: Double,
@@ -146,19 +163,30 @@ public final class RealtimePitchTracker {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: -90, isVoiced: false)
         }
 
-        // 1. 一阶 65Hz 高通滤波（去除直流偏移、呼吸喷麦、手持低频震动和低音喇叭串音，大幅提升自相关清晰度）
-        let rc = 1.0 / (2.0 * Double.pi * 65.0)
-        let dt = 1.0 / max(8000.0, sampleRate)
-        let alpha = Float(rc / (rc + dt))
+        // 1. 二阶 Butterworth 高通滤波（12 dB/oct 滚降，强力削减底鼓/贝斯/喷麦低频串音，人声主音区几乎零衰减）
+        let fc = min(90.0, max(68.0, minFrequency * 0.92))
+        let w0 = 2.0 * Double.pi * fc / max(8000.0, sampleRate)
+        let cosW0 = cos(w0)
+        let sinW0 = sin(w0)
+        let alpha = sinW0 / sqrt(2.0)
+        let a0 = 1.0 + alpha
+        let b0 = ((1.0 + cosW0) * 0.5) / a0
+        let b1 = -(1.0 + cosW0) / a0
+        let b2 = b0
+        let a1 = (-2.0 * cosW0) / a0
+        let a2 = (1.0 - alpha) / a0
+
         var centered = [Float](repeating: 0, count: n)
-        var prevIn: Float = samples[0]
-        var prevOut: Float = 0
+        var x1 = Double(samples[0])
+        var x2 = x1
+        var y1 = 0.0
+        var y2 = 0.0
         for i in 0..<n {
-            let cur = samples[i]
-            let y = alpha * (prevOut + cur - prevIn)
-            centered[i] = y
-            prevIn = cur
-            prevOut = y
+            let x0 = Double(samples[i])
+            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            centered[i] = Float(y0)
+            x2 = x1; x1 = x0
+            y2 = y1; y1 = y0
         }
 
         // 2. 计算高通后的有效人声 RMS dBFS
@@ -181,8 +209,8 @@ public final class RealtimePitchTracker {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: rmsDb, isVoiced: false)
         }
 
-        // 3. 利用 vDSP FFT 计算快速自相关 acf[0..<n] 并顺带提取 2–6kHz 咬字明亮度
-        let (acf, articulationClarity) = computeAutocorrelationAndClarityFFT(centered, sampleRate: sampleRate)
+        // 3. 利用 vDSP FFT 计算快速自相关 acf[0..<n]、2–6kHz 咬字明亮度与 0–4800Hz 幅度谱（零额外 FFT 开销）
+        let (acf, articulationClarity, ampSpec, maxSpecAmp) = computeAutocorrelationAndSpectrumFFT(centered, sampleRate: sampleRate)
 
         // 4. 计算前缀平方和以获得精确 NSDF(tau) = 2 * acf(tau) / m(tau)
         var sq = [Float](repeating: 0, count: n)
@@ -249,34 +277,81 @@ public final class RealtimePitchTracker {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: conf, rmsDb: rmsDb, isVoiced: false)
         }
 
-        // 抗二次谐波 MPM 选峰（0.92 阈值 + 2*tau 基频倍周期校验 + 严控 hintMidi 锁定门限 0.90）：
-        // 彻底根治外放低音弱基频/强混撕裂高音触发 +12 半音锁死整句的问题！
-        let cutoff = 0.92 * maxPeakVal
-        var chosen: (tau: Int, val: Double)
-        if let hint = hintMidi,
-           let continuousPeak = keyMaxima.first(where: { peak in
-               guard peak.val >= 0.90 * maxPeakVal else { return false }
-               let f = sampleRate / Double(peak.tau)
-               guard f >= minFrequency && f <= maxFrequency else { return false }
-               return abs(PitchMath.freqToMidi(f) - hint) <= 3.0
-           }) {
-            chosen = continuousPeak
-        } else {
-            chosen = keyMaxima.first(where: { $0.val >= cutoff }) ?? keyMaxima[0]
+        // 6. SWIPE + MPM 联合谐波筛分选峰：
+        // 既靠 3f0/5f0 奇次谐波拦住手机外放弱基频触发的 +12 二次谐波，
+        // 又靠整数倍谐波能量压制合唱和声/撕裂音/贝斯触发的 -12/-19/-24 次谐波暴跌！
+        let binHz = sampleRate / Double(fftLength)
+        let maxSpecBin = ampSpec.count - 1
+        func peakAmp(_ freqHz: Double) -> Double {
+            guard freqHz > 0 && freqHz < 4800.0 && maxSpecBin >= 1 else { return 0.0 }
+            let center = freqHz / binHz
+            let tolBins = max(1.5, (freqHz * 0.042) / binHz)
+            let lo = max(1, Int(floor(center - tolBins)))
+            let hi = min(maxSpecBin, Int(ceil(center + tolBins)))
+            guard lo <= hi else { return 0.0 }
+            var best = 0.0
+            for b in lo...hi where ampSpec[b] > best {
+                best = ampSpec[b]
+            }
+            return best / maxSpecAmp
         }
 
-        // 倍周期基频校验：若选中的峰在 2*tau（低八度真实基频）处存在明显更强的自相关峰（高出 > 0.035），
-        // 说明当前峰是二次谐波（+12 半音），立刻切回真实基频 2*tau！
-        let doubleTau = chosen.tau * 2
-        if doubleTau < maxTau {
-            let tol = max(2, Int((Double(doubleTau) * 0.06).rounded()))
-            if let fundPeak = keyMaxima
-                .filter({ abs($0.tau - doubleTau) <= tol })
-                .max(by: { $0.val < $1.val }),
-               fundPeak.val > chosen.val + 0.035 {
-                chosen = fundPeak
+        let hWeights: [Double] = [1.00, 0.68, 0.52, 0.42, 0.35, 0.30]
+        let hhWeights: [Double] = [0.95, 0.65, 0.48]
+        func swipeScore(_ f: Double) -> Double {
+            var numH = 0.0, denH = 0.0
+            for (idx, w) in hWeights.enumerated() {
+                let hf = Double(idx + 1) * f
+                if hf >= 4600.0 { break }
+                numH += w * peakAmp(hf)
+                denH += w
+            }
+            let harm = numH / max(1e-9, denH)
+
+            var numHH = 0.0, denHH = 0.0
+            for (idx, w) in hhWeights.enumerated() {
+                let hhf = (Double(idx) + 0.5) * f
+                if hhf < minFrequency * 0.6 || hhf >= 4600.0 { continue }
+                numHH += w * peakAmp(hhf)
+                denHH += w
+            }
+            let halfHarm = denHH > 0 ? (numHH / denHH) : 0.0
+            return harm - 0.55 * halfHarm
+        }
+
+        let anchor = keyMaxima.first(where: { $0.val >= 0.84 * maxPeakVal }) ?? keyMaxima[0]
+        var candByTau: [Int: (tau: Int, val: Double)] = [anchor.tau: anchor]
+        for p in keyMaxima where p.val >= 0.76 * maxPeakVal {
+            candByTau[p.tau] = p
+        }
+        for mult in [0.5, 2.0] {
+            let targetTau = Double(anchor.tau) * mult
+            if targetTau >= Double(minTau) && targetTau < Double(maxTau) {
+                let tol = max(2, Int((targetTau * 0.06).rounded()))
+                if let bestNear = keyMaxima
+                    .filter({ abs(Double($0.tau) - targetTau) <= Double(tol) && $0.val >= 0.68 * maxPeakVal })
+                    .max(by: { $0.val < $1.val }) {
+                    candByTau[bestNear.tau] = bestNear
+                }
             }
         }
+
+        var chosen = anchor
+        var bestCombined = -Double.infinity
+        for cand in candByTau.values {
+            let f = sampleRate / Double(cand.tau)
+            guard f >= minFrequency && f <= maxFrequency else { continue }
+            let nsdfNorm = cand.val / maxPeakVal
+            let specS = swipeScore(f)
+            let m = PitchMath.freqToMidi(f)
+            let hintBonus = (hintMidi != nil && abs(m - hintMidi!) <= 3.0) ? 0.04 : 0.0
+            let total = 0.45 * nsdfNorm + 0.55 * specS + hintBonus
+            if total > bestCombined {
+                bestCombined = total
+                chosen = cand
+            }
+        }
+
         let (refinedTau, refinedClarity) = parabolicInterpolation(nsdf, index: chosen.tau)
         guard refinedTau > 0 else {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: rmsDb, isVoiced: false)
@@ -284,6 +359,11 @@ public final class RealtimePitchTracker {
 
         let freq = sampleRate / refinedTau
         guard freq >= minFrequency && freq <= maxFrequency else {
+            return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: refinedClarity, rmsDb: rmsDb, isVoiced: false)
+        }
+
+        // 高于 A5 (880Hz) 拦截低清晰度齿音擦音 (s/sh/x 假 C6/D6 尖刺)，真高音/纯假声清晰度高不受影响
+        if freq > 880.0 && refinedClarity < max(0.62, effectiveClarity + 0.14) {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: refinedClarity, rmsDb: rmsDb, isVoiced: false)
         }
 
@@ -333,7 +413,7 @@ public final class RealtimePitchTracker {
         return frames
     }
 
-    private func computeAutocorrelationAndClarityFFT(_ x: [Float], sampleRate: Double) -> ([Float], Double) {
+    private func computeAutocorrelationAndSpectrumFFT(_ x: [Float], sampleRate: Double) -> ([Float], Double, [Double], Double) {
         let halfN = fftLength / 2
         var padded = [Float](repeating: 0, count: fftLength)
         for i in 0..<x.count { padded[i] = x[i] }
@@ -345,6 +425,10 @@ public final class RealtimePitchTracker {
         var vocalBandPower = 0.0
         var articulationBandPower = 0.0
         let binHz = sampleRate / Double(fftLength)
+        let maxSpecBin = min(halfN - 1, Int(4800.0 / binHz) + 2)
+        var ampSpec = [Double](repeating: 0, count: max(2, maxSpecBin + 1))
+        let minSpecBin = max(1, Int(minFrequency / binHz))
+        var maxSpecAmp = 1e-12
 
         realp.withUnsafeMutableBufferPointer { rBuf in
             imagp.withUnsafeMutableBufferPointer { iBuf in
@@ -358,7 +442,7 @@ public final class RealtimePitchTracker {
                 // 正向实数 FFT
                 vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
 
-                // 功率谱 |X(k)|^2：实部为 r^2 + i^2，虚部清零（并顺带统计 150–7000Hz vs 1800–6000Hz 咬字明亮度）
+                // 功率谱 |X(k)|^2：实部为 r^2 + i^2，虚部清零（同步提取 0–4800Hz 幅度谱与 1800–6000Hz 咬字明亮度）
                 let dc = rBuf[0]
                 let nyq = iBuf[0]
                 for k in 1..<halfN {
@@ -367,6 +451,13 @@ public final class RealtimePitchTracker {
                     let p = Double(r * r + im * im)
                     rBuf[k] = Float(p)
                     iBuf[k] = 0
+                    if k <= maxSpecBin {
+                        let a = sqrt(p)
+                        ampSpec[k] = a
+                        if k >= minSpecBin && a > maxSpecAmp {
+                            maxSpecAmp = a
+                        }
+                    }
                     let f = Double(k) * binHz
                     if f >= 150.0 && f <= 7000.0 {
                         vocalBandPower += p
@@ -398,9 +489,9 @@ public final class RealtimePitchTracker {
             var scale = energy / acf0
             var scaled = [Float](repeating: 0, count: x.count)
             vDSP_vsmul(result, 1, &scale, &scaled, 1, vDSP_Length(x.count))
-            return (scaled, clarityScore)
+            return (scaled, clarityScore, ampSpec, maxSpecAmp)
         }
-        return (Array(result.prefix(x.count)), clarityScore)
+        return (Array(result.prefix(x.count)), clarityScore, ampSpec, maxSpecAmp)
     }
 
     private func parabolicInterpolation(_ array: [Double], index: Int) -> (Double, Double) {

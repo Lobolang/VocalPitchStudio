@@ -228,7 +228,7 @@ public enum VocalScoringEngine {
         let rhythmDim = zip(phraseEvals, weights).reduce(0.0) { $0 + $1.0.rhythmScore * $1.1 } / weightSum
         let breathDim = zip(phraseEvals, weights).reduce(0.0) { $0 + $1.0.stabilityScore * $1.1 } / weightSum
 
-        // 表现力与情感 Expression（250ms 宏观包络平滑 + 乐句级强弱走势相关度，抗外放 AGC 压缩与房间混响干扰）
+        // 表现力与情感 Expression（250ms 宏观包络 + 乐句级 Pearson/Spearman 秩相关，抗外放 AGC 非线性压缩与房间混响）
         var rEnv: [Double] = []
         var uEnv: [Double] = []
         for i in 0..<numSteps where refSampled.voiced[i] && usrAligned.voiced[i] {
@@ -246,7 +246,7 @@ public enum VocalScoringEngine {
             if stdDev(rMacro) > 0.4 && stdDev(uMacro) > 0.4 {
                 bestCorr = pearsonCorrelation(rMacro, uMacro)
             }
-            // 同步测算乐句级平均响度走势（主歌柔 vs 副歌强），外放混响下比逐帧包络更忠实反映音乐强弱起伏
+            // 乐句级平均响度走势（Pearson + Spearman 秩相关：对非线性 AGC/扬声器压限不敏感，同时严判平淡无起伏）
             var phRefMeans: [Double] = []
             var phUsrMeans: [Double] = []
             for ph in phrases {
@@ -265,13 +265,18 @@ public enum VocalScoringEngine {
                 }
             }
             if phRefMeans.count >= 4 && stdDev(phRefMeans) > 0.4 && stdDev(phUsrMeans) > 0.4 {
-                bestCorr = max(bestCorr, pearsonCorrelation(phRefMeans, phUsrMeans))
+                bestCorr = max(bestCorr, max(
+                    pearsonCorrelation(phRefMeans, phUsrMeans),
+                    spearmanCorrelation(phRefMeans, phUsrMeans)
+                ))
             }
             let corrScore: Double
-            if stdDev(rEnv) > 0.5 && stdDev(uEnv) > 0.5 {
-                corrScore = max(0.0, min(100.0, (bestCorr + 0.25) * 100.0))
+            if stdDev(rEnv) <= 0.5 {
+                corrScore = 75.0
+            } else if stdDev(uEnv) <= 0.5 {
+                corrScore = 20.0
             } else {
-                corrScore = 70.0
+                corrScore = max(0.0, min(100.0, (bestCorr + 0.32) * 100.0))
             }
             let sortedU = uEnv.sorted()
             let p95 = sortedU[min(sortedU.count - 1, Int(Double(sortedU.count) * 0.95))]
@@ -283,7 +288,7 @@ public enum VocalScoringEngine {
             refDynRange = rp95 - rp10
             let targetDynSpan = min(15.0, max(9.0, refDynRange * 0.80))
             let dynScore = max(30.0, min(100.0, 50.0 + (userDynRange / targetDynSpan) * 50.0))
-            expressionDim = 0.60 * corrScore + 0.40 * dynScore
+            expressionDim = 0.55 * corrScore + 0.45 * dynScore
         } else {
             expressionDim = 0.0
         }
@@ -1069,6 +1074,30 @@ public enum VocalScoringEngine {
         return rawDiff
     }
 
+    /// ±20ms（±2 帧）音节换音过渡容差：
+    /// 稳音段前后参考音高完全一致，对跑调零放水；快速 R&B/流行换音瞬间避免 20ms 微时差误判 500–700¢ 悬崖扣分。
+    private static func localTransitionDiffSemitones(
+        index: Int,
+        userMidiVal: Double,
+        refMidi: [Double],
+        refVoiced: [Bool],
+        allowOctaveShift: Bool
+    ) -> Double {
+        var bestDiff = octaveAwareDiffSemitones(userMidiVal - refMidi[index], allowOctaveShift: allowOctaveShift)
+        var bestAbs = abs(bestDiff)
+        let lo = max(0, index - 2)
+        let hi = min(refMidi.count - 1, index + 2)
+        for k in lo...hi where k != index && refVoiced[k] && refMidi[k] > 0 {
+            let cand = octaveAwareDiffSemitones(userMidiVal - refMidi[k], allowOctaveShift: allowOctaveShift)
+            let ca = abs(cand)
+            if ca < bestAbs {
+                bestAbs = ca
+                bestDiff = cand
+            }
+        }
+        return bestDiff
+    }
+
     private static func evaluateSinglePhrase(
         phrase: VocalPhrase,
         prevPhraseEnd: Double,
@@ -1114,7 +1143,13 @@ public enum VocalScoringEngine {
         let signedCentBias: Double
         if !evalIndices.isEmpty {
             let signedCents = evalIndices.map {
-                octaveAwareDiffSemitones(userMidi[$0] - refMidi[$0], allowOctaveShift: allowOctaveShift) * 100.0
+                localTransitionDiffSemitones(
+                    index: $0,
+                    userMidiVal: userMidi[$0],
+                    refMidi: refMidi,
+                    refVoiced: refVoiced,
+                    allowOctaveShift: allowOctaveShift
+                ) * 100.0
             }
             let absCents = signedCents.map(abs)
             // 剔除最差 12% 瞬态起音/滑音/偶发倍频毛刺帧
@@ -1134,7 +1169,7 @@ public enum VocalScoringEngine {
             signedCentBias = 0
         }
 
-        // 节奏进唱偏移：整句音高+发声边界联合局部对齐（彻底杜绝句前伴奏/混响串音触发 -350ms 误判抢拍！）
+        // 节奏进唱偏移：整句音高+发声边界联合局部对齐（含零漂移轻正则与短碎句防串邻句保护）
         let onsetOffsetMs: Double
         let rhythmScore: Double
         if coverage >= 0.15 && !times.isEmpty {
@@ -1143,13 +1178,22 @@ public enum VocalScoringEngine {
             let winEnd = min(nextPhraseStart - 0.02, phrase.endTime + 0.25)
             let winStartIdx = max(0, Int((winStart / hopSeconds).rounded(.down)))
             let winEndIdx = min(n - 1, Int((winEnd / hopSeconds).rounded(.up)))
-            let maxPhraseLag = max(1, Int((0.32 / hopSeconds).rounded()))
+            let phraseDur = phrase.endTime - phrase.startTime
+            let maxLagSec: Double
+            if phraseDur < 0.90 {
+                let minGap = min(max(0.0, phrase.startTime - prevPhraseEnd), max(0.0, nextPhraseStart - phrase.endTime))
+                maxLagSec = min(0.32, max(0.14, minGap * 0.65))
+            } else {
+                maxLagSec = 0.32
+            }
+            let maxPhraseLag = max(1, Int((maxLagSec / hopSeconds).rounded()))
 
             var bestLag = 0
             var bestAlign = -Double.infinity
             if winStartIdx <= winEndIdx {
                 for lag in (-maxPhraseLag)...maxPhraseLag {
-                    var score = -Double(abs(lag)) * 0.002
+                    // 适度零偏正则 (-0.035/帧)，防止平长音句尾淡出漂移 -200ms，同时真实抢拖拍（每帧差 ~0.8）仍准确检出
+                    var score = -Double(abs(lag)) * 0.035
                     for i in winStartIdx...winEndIdx {
                         let j = i + lag
                         let uV = (j >= 0 && j < n) ? userVoiced[j] : false
@@ -1308,9 +1352,10 @@ public enum VocalScoringEngine {
         }
         if start >= 0 { segments.append((start, n)) }
 
-        let minVibFrames = max(20, Int((0.48 * fps).rounded()))
-        let minVibGapFrames = max(28, Int((1.10 * fps).rounded()))
+        let minVibFrames = max(24, Int((0.52 * fps).rounded()))
+        let minVibGapFrames = max(40, Int((1.60 * fps).rounded()))
         let glissFrames = max(8, Int((0.14 * fps).rounded()))
+        var lastGlobalVibEnd = -minVibGapFrames - 1
 
         for (segS, segE) in segments {
             let segLen = segE - segS
@@ -1344,11 +1389,10 @@ public enum VocalScoringEngine {
                 }
             }
 
-            // 2. 颤音检测（单音持续段约束 + 线性斜率约束 + 4.4–7.6Hz 周期能量检验 + 1.1s 最小间距，避免同一长乐句反复计次）
+            // 2. 颤音检测（全局最小间距 1.6s + 真实可听幅度 ≥±34¢ + 4.6–7.4Hz 周期纯净度，过滤抒情长音微抖误计）
             if segLen >= minVibFrames {
-                let win = min(segLen, Int((0.75 * fps).rounded()))
+                let win = min(segLen, Int((0.78 * fps).rounded()))
                 let step = max(1, Int((0.25 * fps).rounded()))
-                var lastVibEnd = -minVibGapFrames - 1
 
                 var offset = 0
                 while offset <= segLen - minVibFrames {
@@ -1359,22 +1403,22 @@ public enum VocalScoringEngine {
                         let slopePerSec = abs(slopePerFrame) * fps
                         let maxAbsRes = residualCents.map(abs).max() ?? 999.0
                         let ampCents = sqrt(2.0) * stdDev(residualCents)
-                        if slopePerSec <= 2.0 && maxAbsRes <= 140.0 && ampCents >= 26.0 && ampCents <= 125.0 {
+                        if slopePerSec <= 2.0 && maxAbsRes <= 140.0 && ampCents >= 34.0 && ampCents <= 125.0 {
                             var zeroCrossings = 0
                             var lastSign = 0
                             for c in residualCents {
-                                if abs(c) < 8.0 { continue }
+                                if abs(c) < 10.0 { continue }
                                 let sign = c > 0 ? 1 : -1
                                 if lastSign != 0 && sign != lastSign { zeroCrossings += 1 }
                                 lastSign = sign
                             }
                             let (peakFreq, bandRatio) = dominantVibratoFrequency(residualCents, hopSeconds: hopSeconds)
-                            if zeroCrossings >= 4 && peakFreq >= 4.4 && peakFreq <= 7.6 && bandRatio >= 0.58 {
+                            if zeroCrossings >= 5 && peakFreq >= 4.6 && peakFreq <= 7.4 && bandRatio >= 0.62 {
                                 let absStart = segS + offset
                                 let absEnd = segS + wEnd - 1
-                                if absStart > lastVibEnd + minVibGapFrames {
+                                if absStart > lastGlobalVibEnd + minVibGapFrames {
                                     vibratoCount += 1
-                                    lastVibEnd = absEnd
+                                    lastGlobalVibEnd = absEnd
                                     events.append(TechniqueEvent(
                                         kind: "vibrato",
                                         startTime: (times[absStart] * 1000).rounded() / 1000,
@@ -1496,6 +1540,27 @@ public enum VocalScoringEngine {
         return num / (sqrt(da * db) + 1e-12)
     }
 
+    private static func spearmanCorrelation(_ a: [Double], _ b: [Double]) -> Double {
+        let n = min(a.count, b.count)
+        guard n > 2 else { return 0 }
+        func ranks(_ vals: [Double]) -> [Double] {
+            let indexed = vals.prefix(n).enumerated().sorted { $0.element < $1.element }
+            var out = [Double](repeating: 0, count: n)
+            var i = 0
+            while i < n {
+                var j = i
+                while j + 1 < n && abs(indexed[j + 1].element - indexed[i].element) < 1e-9 {
+                    j += 1
+                }
+                let avgRank = 0.5 * Double(i + j) + 1.0
+                for k in i...j { out[indexed[k].offset] = avgRank }
+                i = j + 1
+            }
+            return out
+        }
+        return pearsonCorrelation(ranks(a), ranks(b))
+    }
+
     private static func round1(_ v: Double) -> Double {
         (v * 10.0).rounded() / 10.0
     }
@@ -1503,9 +1568,9 @@ public enum VocalScoringEngine {
     // MARK: - 应用内完整实测诊断日志（供真机测试一键复制排查音准/倍频/节奏/动态根因）
     public static func buildDebugDiagnosticLog(report: VocalReport, reference: ReferenceAnalysis?) -> String {
         var lines: [String] = []
-        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.1"
-        let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "22"
-        lines.append("=== VocalPitchStudio Debug Log (v\(appVer) Build \(appBuild)) ===")
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.0"
+        let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "23"
+        lines.append("=== VocalPitchStudio Debug Log (iOS v\(appVer) Build \(appBuild)) ===")
         lines.append("Song: \(report.title) | ID: \(report.songId)")
         if let ref = reference {
             lines.append("Ref: mode=\(ref.separationMode) ver=v\(ref.analysisVersion) dur=\(String(format: "%.1fs", ref.duration)) sr=\(ref.sampleRate) phrases=\(ref.phrases.count) frames=\(ref.frames.count)")
@@ -1546,19 +1611,28 @@ public enum VocalScoringEngine {
             lines.append("RefMidi: \(statsStr(rMidis))")
             lines.append("UsrMidi: \(statsStr(uMidis))")
 
-            var both = 0, exact50 = 0, octPlus = 0, octMinus = 0, otherErr = 0
+            var both = 0, exact50 = 0, octPlus = 0, octMinus = 0, oct24 = 0, otherErr = 0
             for i in 0..<n where refS.voiced[i] && usrS.voiced[i] {
                 both += 1
                 let diffC = (usrS.midi[i] - Double(report.octaveShiftSemitones) - refS.midi[i]) * 100.0
                 if abs(diffC) <= 50.0 { exact50 += 1 }
                 else if abs(diffC - 1200.0) <= 150.0 { octPlus += 1 }
                 else if abs(diffC + 1200.0) <= 150.0 { octMinus += 1 }
+                else if abs(abs(diffC) - 2400.0) <= 180.0 { oct24 += 1; otherErr += 1 }
                 else if abs(diffC) > 150.0 { otherErr += 1 }
             }
             let b = Double(max(1, both))
+            let refLowPct = Double(rMidis.filter { $0 < 48.0 }.count) * 100.0 / Double(max(1, rMidis.count))
+            let usrLowPct = Double(uMidis.filter { $0 < 48.0 }.count) * 100.0 / Double(max(1, uMidis.count))
+            let refHiPct = Double(rMidis.filter { $0 > 77.0 }.count) * 100.0 / Double(max(1, rMidis.count))
+            let usrHiPct = Double(uMidis.filter { $0 > 77.0 }.count) * 100.0 / Double(max(1, uMidis.count))
             lines.append(String(
-                format: "RawDiff(n=%d): within50c=%.1f%% | +12oct=%.1f%% | -12oct=%.1f%% | other>150c=%.1f%%",
-                both, Double(exact50) * 100 / b, Double(octPlus) * 100 / b, Double(octMinus) * 100 / b, Double(otherErr) * 100 / b
+                format: "RawDiff(n=%d): within50c=%.1f%% | +12oct=%.1f%% | -12oct=%.1f%% | ±24oct=%.1f%% | other>150c=%.1f%%",
+                both, Double(exact50) * 100 / b, Double(octPlus) * 100 / b, Double(octMinus) * 100 / b, Double(oct24) * 100 / b, Double(otherErr) * 100 / b
+            ))
+            lines.append(String(
+                format: "SubOct & High: ref<C3=%.1f%% usr<C3=%.1f%% | ref>F5=%.1f%% usr>F5=%.1f%%",
+                refLowPct, usrLowPct, refHiPct, usrHiPct
             ))
 
             lines.append("--- Lowest Phrases (up to 12) ---")
