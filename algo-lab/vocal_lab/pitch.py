@@ -163,36 +163,58 @@ def mpm_pitch_frame(
 
     def swipe_score(f_hz: float) -> float:
         num_h = den_h = 0.0
+        h_amps = [0.0] * 6
         for idx, w in enumerate(h_weights):
             hf = (idx + 1) * f_hz
             if hf >= 4600.0:
                 break
-            num_h += w * peak_amp(hf)
+            a = peak_amp(hf)
+            h_amps[idx] = a
+            num_h += w * a
             den_h += w
         harm = num_h / max(1e-9, den_h)
+
+        a1, a2, a3, a4, a5, a6 = h_amps
+        odd_sum = a1 + a3 + a5
+        even_sum = a2 + a4 + a6
+        phantom_penalty = 0.0
+        if even_sum > 0.35 and a1 < 0.26 * max(a2, 1e-6):
+            odd_even_ratio = odd_sum / max(even_sum, 1e-6)
+            if odd_even_ratio < 0.32 and not (a3 >= 0.15 and a5 >= 0.10):
+                phantom_penalty = 0.28 + (0.32 - odd_even_ratio) * 0.85
+        elif a1 < 0.06 and not (a3 >= 0.12 and a5 >= 0.10):
+            phantom_penalty = 0.25
+
+        hh_vals = [0.0] * 3
         num_hh = den_hh = 0.0
         for idx, w in enumerate(hh_weights):
             hhf = (idx + 0.5) * f_hz
             if hhf < min_freq * 0.6 or hhf >= 4600.0:
                 continue
-            num_hh += w * peak_amp(hhf)
+            a = peak_amp(hhf)
+            hh_vals[idx] = a
+            num_hh += w * a
             den_hh += w
         half_harm = (num_hh / den_hh) if den_hh > 0.0 else 0.0
-        return harm - 0.55 * half_harm
+        if hh_vals[0] < 0.18 * max(a1, 0.5) and not (hh_vals[1] >= 0.15 and hh_vals[2] >= 0.10):
+            half_harm *= 0.20
+        return harm - 0.55 * half_harm - phantom_penalty
 
     anchor = next((p for p in key_maxima if p[1] >= 0.84 * n_max), key_maxima[0])
-    cand_map = {anchor[0]: anchor}
+    best_peak = max(key_maxima, key=lambda x: x[1])
+    cand_map = {anchor[0]: anchor, best_peak[0]: best_peak}
     for p in key_maxima:
-        if p[1] >= 0.76 * n_max:
+        if p[1] >= 0.72 * n_max:
             cand_map[p[0]] = p
-    for mult in (0.5, 2.0):
-        t_tau = anchor[0] * mult
-        if min_tau <= t_tau < max_tau:
-            tol = max(2, round(t_tau * 0.06))
-            near = [p for p in key_maxima if abs(p[0] - t_tau) <= tol and p[1] >= 0.68 * n_max]
-            if near:
-                best_n = max(near, key=lambda x: x[1])
-                cand_map[best_n[0]] = best_n
+    for base in (anchor, best_peak):
+        for mult in (0.25, 1.0 / 3.0, 0.5, 2.0):
+            t_tau = base[0] * mult
+            if min_tau <= t_tau < max_tau:
+                tol = max(2, round(t_tau * 0.065))
+                near = [p for p in key_maxima if abs(p[0] - t_tau) <= tol and p[1] >= 0.58 * n_max]
+                if near:
+                    best_n = max(near, key=lambda x: x[1])
+                    cand_map[best_n[0]] = best_n
 
     chosen_idx, chosen_val = anchor
     best_total = -1e9
@@ -200,7 +222,7 @@ def mpm_pitch_frame(
         f_c = sample_rate / float(c_tau)
         if f_c < min_freq or f_c > max_freq:
             continue
-        total = 0.45 * (c_val / n_max) + 0.55 * swipe_score(f_c)
+        total = 0.42 * (c_val / n_max) + 0.58 * swipe_score(f_c)
         if total > best_total:
             best_total = total
             chosen_idx, chosen_val = c_tau, c_val

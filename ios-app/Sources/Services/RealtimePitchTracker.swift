@@ -300,38 +300,68 @@ public final class RealtimePitchTracker {
         let hhWeights: [Double] = [0.95, 0.65, 0.48]
         func swipeScore(_ f: Double) -> Double {
             var numH = 0.0, denH = 0.0
+            var hAmps = [Double](repeating: 0.0, count: 6)
             for (idx, w) in hWeights.enumerated() {
                 let hf = Double(idx + 1) * f
                 if hf >= 4600.0 { break }
-                numH += w * peakAmp(hf)
+                let a = peakAmp(hf)
+                hAmps[idx] = a
+                numH += w * a
                 denH += w
             }
             let harm = numH / max(1e-9, denH)
 
+            // 剔除和声拍频/次谐波伪峰（如三度/五度和声生成的 2*tau / 4*tau）：
+            // 若 >75% 能量集中在偶次谐波且基频极弱、又无完整 3f/5f 奇次泛音序列，说明真实基频在 2*f！
+            let a1 = hAmps[0], a2 = hAmps[1], a3 = hAmps[2], a4 = hAmps[3], a5 = hAmps[4], a6 = hAmps[5]
+            let oddSum = a1 + a3 + a5
+            let evenSum = a2 + a4 + a6
+            var phantomPenalty = 0.0
+            if evenSum > 0.35 && a1 < 0.26 * max(a2, 1e-6) {
+                let oddEvenRatio = oddSum / max(evenSum, 1e-6)
+                if oddEvenRatio < 0.32 && !(a3 >= 0.15 && a5 >= 0.10) {
+                    phantomPenalty = 0.28 + (0.32 - oddEvenRatio) * 0.85
+                }
+            } else if a1 < 0.06 && !(a3 >= 0.12 && a5 >= 0.10) {
+                phantomPenalty = 0.25
+            }
+
+            // 半整数谐波扣分（拦截弱基频 +12 二次谐波），但要求 0.5f 或完整 1.5f+2.5f 存在，避免单一五度和声误伤主唱
+            var hhVals = [Double](repeating: 0.0, count: 3)
             var numHH = 0.0, denHH = 0.0
             for (idx, w) in hhWeights.enumerated() {
                 let hhf = (Double(idx) + 0.5) * f
                 if hhf < minFrequency * 0.6 || hhf >= 4600.0 { continue }
-                numHH += w * peakAmp(hhf)
+                let a = peakAmp(hhf)
+                hhVals[idx] = a
+                numHH += w * a
                 denHH += w
             }
-            let halfHarm = denHH > 0 ? (numHH / denHH) : 0.0
-            return harm - 0.55 * halfHarm
+            var halfHarm = denHH > 0 ? (numHH / denHH) : 0.0
+            let hasOddSeries = (hhVals[1] >= 0.15 && hhVals[2] >= 0.10)
+            if hhVals[0] < 0.18 * max(a1, 0.5) && !hasOddSeries {
+                halfHarm *= 0.20
+            }
+            return harm - 0.55 * halfHarm - phantomPenalty
         }
 
         let anchor = keyMaxima.first(where: { $0.val >= 0.84 * maxPeakVal }) ?? keyMaxima[0]
-        var candByTau: [Int: (tau: Int, val: Double)] = [anchor.tau: anchor]
-        for p in keyMaxima where p.val >= 0.76 * maxPeakVal {
+        let bestPeak = keyMaxima.max(by: { $0.val < $1.val }) ?? anchor
+        var candByTau: [Int: (tau: Int, val: Double)] = [anchor.tau: anchor, bestPeak.tau: bestPeak]
+        for p in keyMaxima where p.val >= 0.72 * maxPeakVal {
             candByTau[p.tau] = p
         }
-        for mult in [0.5, 2.0] {
-            let targetTau = Double(anchor.tau) * mult
-            if targetTau >= Double(minTau) && targetTau < Double(maxTau) {
-                let tol = max(2, Int((targetTau * 0.06).rounded()))
-                if let bestNear = keyMaxima
-                    .filter({ abs(Double($0.tau) - targetTau) <= Double(tol) && $0.val >= 0.68 * maxPeakVal })
-                    .max(by: { $0.val < $1.val }) {
-                    candByTau[bestNear.tau] = bestNear
+        // 纳入 anchor 与 bestPeak 的 tau/4、tau/3、tau/2、2*tau 谐波/次谐波候选，确保真主唱不被 3*tau/4*tau 漏筛
+        for base in [anchor, bestPeak] {
+            for mult in [0.25, 1.0 / 3.0, 0.5, 2.0] {
+                let targetTau = Double(base.tau) * mult
+                if targetTau >= Double(minTau) && targetTau < Double(maxTau) {
+                    let tol = max(2, Int((targetTau * 0.065).rounded()))
+                    if let bestNear = keyMaxima
+                        .filter({ abs(Double($0.tau) - targetTau) <= Double(tol) && $0.val >= 0.58 * maxPeakVal })
+                        .max(by: { $0.val < $1.val }) {
+                        candByTau[bestNear.tau] = bestNear
+                    }
                 }
             }
         }
@@ -345,7 +375,7 @@ public final class RealtimePitchTracker {
             let specS = swipeScore(f)
             let m = PitchMath.freqToMidi(f)
             let hintBonus = (hintMidi != nil && abs(m - hintMidi!) <= 3.0) ? 0.04 : 0.0
-            let total = 0.45 * nsdfNorm + 0.55 * specS + hintBonus
+            let total = 0.42 * nsdfNorm + 0.58 * specS + hintBonus
             if total > bestCombined {
                 bestCombined = total
                 chosen = cand

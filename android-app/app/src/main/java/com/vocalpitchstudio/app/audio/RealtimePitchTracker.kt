@@ -256,39 +256,67 @@ class RealtimePitchTracker(
         val hhWeights = doubleArrayOf(0.95, 0.65, 0.48)
         fun swipeScore(f: Double): Double {
             var numH = 0.0; var denH = 0.0
+            val hAmps = DoubleArray(6)
             for (idx in hWeights.indices) {
                 val hf = (idx + 1) * f
                 if (hf >= 4600.0) break
-                numH += hWeights[idx] * peakAmp(hf)
+                val a = peakAmp(hf)
+                hAmps[idx] = a
+                numH += hWeights[idx] * a
                 denH += hWeights[idx]
             }
             val harm = numH / max(1e-9, denH)
 
+            // 剔除和声拍频/次谐波伪峰（偶次谐波占比 >75% 且基频弱、无 3f+5f 完整奇次泛音序列）
+            val a1 = hAmps[0]; val a2 = hAmps[1]; val a3 = hAmps[2]; val a4 = hAmps[3]; val a5 = hAmps[4]; val a6 = hAmps[5]
+            val oddSum = a1 + a3 + a5
+            val evenSum = a2 + a4 + a6
+            var phantomPenalty = 0.0
+            if (evenSum > 0.35 && a1 < 0.26 * max(a2, 1e-6)) {
+                val oddEvenRatio = oddSum / max(evenSum, 1e-6)
+                if (oddEvenRatio < 0.32 && !(a3 >= 0.15 && a5 >= 0.10)) {
+                    phantomPenalty = 0.28 + (0.32 - oddEvenRatio) * 0.85
+                }
+            } else if (a1 < 0.06 && !(a3 >= 0.12 && a5 >= 0.10)) {
+                phantomPenalty = 0.25
+            }
+
+            val hhVals = DoubleArray(3)
             var numHH = 0.0; var denHH = 0.0
             for (idx in hhWeights.indices) {
                 val hhf = (idx + 0.5) * f
                 if (hhf < minFrequency * 0.6 || hhf >= 4600.0) continue
-                numHH += hhWeights[idx] * peakAmp(hhf)
+                val a = peakAmp(hhf)
+                hhVals[idx] = a
+                numHH += hhWeights[idx] * a
                 denHH += hhWeights[idx]
             }
-            val halfHarm = if (denHH > 0.0) numHH / denHH else 0.0
-            return harm - 0.55 * halfHarm
+            var halfHarm = if (denHH > 0.0) numHH / denHH else 0.0
+            val hasOddSeries = hhVals[1] >= 0.15 && hhVals[2] >= 0.10
+            if (hhVals[0] < 0.18 * max(a1, 0.5) && !hasOddSeries) {
+                halfHarm *= 0.20
+            }
+            return harm - 0.55 * halfHarm - phantomPenalty
         }
 
         val anchor = keyMaxima.firstOrNull { it.second >= 0.84 * maxPeakVal } ?: keyMaxima.first()
+        val bestPeak = keyMaxima.maxByOrNull { it.second } ?: anchor
         val candMap = LinkedHashMap<Int, Pair<Int, Double>>()
-        for (p in keyMaxima) {
-            if (p.second >= 0.76 * maxPeakVal) candMap[p.first] = p
-        }
         candMap[anchor.first] = anchor
-        for (mult in doubleArrayOf(0.5, 2.0)) {
-            val targetTau = anchor.first * mult
-            if (targetTau >= minTau && targetTau < maxTau) {
-                val tol = max(2, kotlin.math.round(targetTau * 0.06).toInt())
-                val bestNear = keyMaxima
-                    .filter { abs(it.first - targetTau) <= tol && it.second >= 0.68 * maxPeakVal }
-                    .maxByOrNull { it.second }
-                if (bestNear != null) candMap[bestNear.first] = bestNear
+        candMap[bestPeak.first] = bestPeak
+        for (p in keyMaxima) {
+            if (p.second >= 0.72 * maxPeakVal) candMap[p.first] = p
+        }
+        for (base in listOf(anchor, bestPeak)) {
+            for (mult in doubleArrayOf(0.25, 1.0 / 3.0, 0.5, 2.0)) {
+                val targetTau = base.first * mult
+                if (targetTau >= minTau && targetTau < maxTau) {
+                    val tol = max(2, kotlin.math.round(targetTau * 0.065).toInt())
+                    val bestNear = keyMaxima
+                        .filter { abs(it.first - targetTau) <= tol && it.second >= 0.58 * maxPeakVal }
+                        .maxByOrNull { it.second }
+                    if (bestNear != null) candMap[bestNear.first] = bestNear
+                }
             }
         }
 
@@ -301,7 +329,7 @@ class RealtimePitchTracker(
             val specS = swipeScore(f)
             val m = PitchMath.freqToMidi(f)
             val hintBonus = if (hintMidi != null && abs(m - hintMidi) <= 3.0) 0.04 else 0.0
-            val total = 0.45 * nsdfNorm + 0.55 * specS + hintBonus
+            val total = 0.42 * nsdfNorm + 0.58 * specS + hintBonus
             if (total > bestCombined) {
                 bestCombined = total
                 chosen = cand
