@@ -44,14 +44,9 @@ if not exist ".venv\Scripts\python.exe" (
         echo [ERROR] Failed to install PyTorch CUDA.
         goto :fail
     )
-    ".venv\Scripts\pip.exe" install -r seed-vc-repo\requirements.txt
+    ".venv\Scripts\pip.exe" install -r requirements-clean.txt
     if errorlevel 1 (
-        echo [ERROR] Failed to install seed-vc requirements.
-        goto :fail
-    )
-    ".venv\Scripts\pip.exe" install fastapi uvicorn python-multipart
-    if errorlevel 1 (
-        echo [ERROR] Failed to install FastAPI/Uvicorn.
+        echo [ERROR] Failed to install dependencies from requirements-clean.txt.
         goto :fail
     )
 ) else (

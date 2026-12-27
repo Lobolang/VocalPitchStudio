@@ -46,6 +46,33 @@ def health():
     }
 
 
+def ensure_wav(src_path: Path, dst_wav: Path) -> Path:
+    """将 iPhone 上传的 .m4a / .aac / 任意音频转为标准 44.1kHz 16-bit PCM WAV，避免 Windows 缺少 ffmpeg 报错。"""
+    if src_path.suffix.lower() == ".wav":
+        return src_path
+    try:
+        import av
+        import numpy as np
+        import soundfile as sf
+
+        container = av.open(str(src_path))
+        stream = next(s for s in container.streams if s.type == "audio")
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=44100)
+        chunks = []
+        for frame in container.decode(stream):
+            for rf in resampler.resample(frame):
+                arr = rf.to_ndarray()
+                chunks.append(arr.reshape(-1))
+        container.close()
+        if chunks:
+            audio = np.concatenate(chunks)
+            sf.write(str(dst_wav), audio, 44100, subtype="PCM_16")
+            return dst_wav
+    except Exception:
+        pass
+    return src_path
+
+
 @app.post("/convert")
 async def convert_voice(
     ref_audio: UploadFile = File(...),
@@ -63,13 +90,16 @@ async def convert_voice(
 
     with tempfile.TemporaryDirectory(prefix="vps_svc_") as tmp:
         tmp_dir = Path(tmp)
-        ref_path = tmp_dir / f"ref_{ref_audio.filename or 'ref.wav'}"
-        src_path = tmp_dir / f"src_{source_audio.filename or 'src.wav'}"
+        ref_raw = tmp_dir / f"ref_{ref_audio.filename or 'ref.wav'}"
+        src_raw = tmp_dir / f"src_{source_audio.filename or 'src.wav'}"
         out_dir = tmp_dir / "out"
         out_dir.mkdir(exist_ok=True)
 
-        ref_path.write_bytes(await ref_audio.read())
-        src_path.write_bytes(await source_audio.read())
+        ref_raw.write_bytes(await ref_audio.read())
+        src_raw.write_bytes(await source_audio.read())
+
+        ref_path = ensure_wav(ref_raw, tmp_dir / "ref_pcm.wav")
+        src_path = ensure_wav(src_raw, tmp_dir / "src_pcm.wav")
 
         cmd = [
             sys.executable,
