@@ -79,9 +79,9 @@ private val REPORT_ORANGE = Color(0xFFFB923C)
 private val REPORT_PURPLE = Color(0xFFB873FA)
 
 /**
- * Android v1.7 魅K同款六维唱功复盘页：
+ * Android v2.2 六维唱功复盘页：
  * - Tab 0「🎧 音高对比复盘」：全曲连续播放 + 点击/拖动时间轴任意定位 + 听我的/听原唱/我+原唱合听三模式无缝秒切（自动补偿延迟）
- * - Tab 1「📊 六维雷达与诊断」：魅K六维（音准/节奏/感情/气息/吐字/技巧）+ 公开评分公式弹窗 + 分音区音准热力 + 逐曲实测诊断（一键跳回合听）
+ * - Tab 1「📊 六维雷达与诊断」：六维（音准/节奏/感情/气息/吐字/技巧）+ 公开评分公式弹窗 + 分音区音准热力 + 逐曲实测诊断（一键跳回合听）
  */
 @Composable
 fun VocalReportScreen(
@@ -367,15 +367,15 @@ fun VocalReportScreen(
     if (showRulesDialog) {
         AlertDialog(
             onDismissRequest = { showRulesDialog = false },
-            title = { Text("魅K同款 1000 分制评分规则", fontWeight = FontWeight.Bold) },
+            title = { Text("1000 分制六维评分规则", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("• 音准 (满分 300 分)：自动延迟对齐 + 跨八度适配 + 自然颤音容差，剔除起音毛刺帧后按句长加权。", fontSize = 12.sp)
-                    Text("• 节奏 (满分 200 分)：逐句实测进唱毫秒偏移（±60ms 满分，区分抢拍与拖拍）。", fontSize = 12.sp)
+                    Text("• 音准 (满分 300 分)：自动延迟对齐 + 跨八度适配 + 自然颤音容差，剔除起音与倍频毛刺帧后按句长加权。", fontSize = 12.sp)
+                    Text("• 节奏 (满分 200 分)：基于整句音高与发声包络联合对齐测算进拍偏移（±95ms 满分，兼容抒情微弹性节奏，区分抢拍与拖拍）。", fontSize = 12.sp)
                     Text("• 感情 (满分 150 分)：60% 强弱起伏与原唱相关性 + 40% 整曲动态跨度 (dB)。", fontSize = 12.sp)
-                    Text("• 气息 (满分 150 分)：针对 ≥0.30s 长音测算中段稳音度与尾段掉高泄气幅度。", fontSize = 12.sp)
+                    Text("• 气息 (满分 150 分)：针对 ≥0.30s 长音抵消自然颤音后测算中段稳音度与尾段掉高泄气幅度。", fontSize = 12.sp)
                     Text("• 吐字 (满分 100 分)：40% 字头起音分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。", fontSize = 12.sp)
-                    Text("• 技巧 (满分 100 分)：基础分 + 自然颤音 + 滑音/转音 + 有效音域跨度加分。", fontSize = 12.sp)
+                    Text("• 技巧 (满分 100 分)：基础分 + 人声乐句内自然颤音 + 滑音/转音 + 有效音域跨度加分。", fontSize = 12.sp)
                     Text("总分 = 六维实得分直加（SSS ≥950 / SS ≥900 / S ≥850 / A ≥750 / B ≥650）；开口率低于 30% 时按比例封顶防虚高。", fontSize = 11.sp, color = Color.Gray)
                 }
             },
@@ -730,9 +730,9 @@ fun VocalReportScreen(
                 }
             }
         } else {
-            // === Tab 1：魅K同款 1000分制总分 + 六维雷达 + 分音区实测热力 + 逐曲数据诊断 ===
+            // === Tab 1：1000分制总分 + 六维雷达 + 分音区实测热力 + 逐曲数据诊断 ===
             val diag = report.diagnostics
-            val breakdown = report.dimensions.meiKBreakdown()
+            val breakdown = report.dimensions.scoreBreakdown1000()
 
             Column(
                 modifier = Modifier
@@ -749,7 +749,7 @@ fun VocalReportScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
-                                Text("魅K 综合唱功总分", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.TextSecondary)
+                                Text("综合唱功总分", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.TextSecondary)
                                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                     Text("${report.totalScore1000}", fontSize = 40.sp, fontWeight = FontWeight.Black, color = KTVColors.NeonPink)
                                     Text("/ 1000 分", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.72f))

@@ -11,7 +11,7 @@ public struct ScoringConfig: Sendable {
     public init(
         allowOctaveShift: Bool = true,
         keyTransposeSemitones: Double = 0.0,
-        maxLatencySearchMs: Double = 300.0,
+        maxLatencySearchMs: Double = 350.0,
         transientIgnoreSec: Double = 0.08
     ) {
         self.allowOctaveShift = allowOctaveShift
@@ -21,7 +21,7 @@ public struct ScoringConfig: Sendable {
     }
 }
 
-/// 魅 KTV 式多维唱功评分引擎（与 Python `vocal_lab/scoring.py` 数学等价）：
+/// 多维唱功评分引擎（与 Python `vocal_lab/scoring.py` 数学等价）：
 /// - 支持实时逐帧音准评级与单句即时结算（跟唱中 < 2ms 零卡顿）
 /// - 支持全曲结束后的延迟自动对齐、男女跨八度自适应、6 维雷达图评分、颤音/滑音检出与逐句问题定位
 public enum VocalScoringEngine {
@@ -154,12 +154,14 @@ public enum VocalScoringEngine {
             refSampled.voiced[i] ? (refSampled.midi[i] + config.keyTransposeSemitones) : 0.0
         }
 
-        // 1. 全局延迟对齐（±300ms 互相关）
+        // 1. 全局延迟对齐（±350ms 音高+发声包络联合互相关，抗纯伴奏串音干扰）
         let (lagFrames, lagMs) = estimateGlobalLatency(
             refVoiced: refSampled.voiced,
             refDb: refSampled.rmsDb,
+            refMidi: refMidi,
             userVoiced: usrRaw.voiced,
             userDb: usrRaw.rmsDb,
+            userMidi: usrRaw.midi,
             hopSeconds: hop,
             maxLagMs: config.maxLatencySearchMs
         )
@@ -184,15 +186,20 @@ public enum VocalScoringEngine {
             usrAligned.voiced[i] ? (usrAligned.midi[i] - Double(octaveShift)) : 0.0
         }
 
-        // 3. 逐句评估
+        // 3. 逐句评估（传入前后乐句边界，基于整句音高+发声联合对齐测算真实进拍，彻底消除前奏/间奏串音触发 -350ms 误判抢拍）
         let phrases = reference.phrases.isEmpty
             ? [VocalPhrase(index: 0, startTime: 0, endTime: duration, lyric: "", notes: [])]
             : reference.phrases
 
-        let phraseEvals = phrases.map { phrase in
-            evaluateSinglePhrase(
+        let phraseEvals = phrases.enumerated().map { (pIdx, phrase) in
+            let prevEnd = pIdx > 0 ? phrases[pIdx - 1].endTime : 0.0
+            let nextStart = (pIdx + 1 < phrases.count) ? phrases[pIdx + 1].startTime : duration
+            return evaluateSinglePhrase(
                 phrase: phrase,
+                prevPhraseEnd: prevEnd,
+                nextPhraseStart: nextStart,
                 times: times,
+                hopSeconds: hop,
                 refMidi: refMidi,
                 refVoiced: refSampled.voiced,
                 userMidi: usrMidiEval,
@@ -252,27 +259,64 @@ public enum VocalScoringEngine {
             expressionDim = 0.0
         }
 
-        // 声乐技巧 Techniques（颤音 + 滑音 + 音域跨度）
+        // 声乐技巧 Techniques（仅在人声乐句内检测真实颤音 + 滑音 + 干净有效音域，排除间奏乐器与倍频毛刺）
         var (techEvents, vibratoCount, glissandoCount) = detectVibratoAndGlissando(
             times: times,
             userMidi: usrAligned.midi,
             userVoiced: usrAligned.voiced,
+            userConf: usrAligned.conf,
+            phrases: phrases,
             hopSeconds: hop
         )
 
-        let voicedUserMidis = (0..<numSteps)
-            .compactMap { (usrAligned.voiced[$0] && usrAligned.midi[$0] > 0) ? usrAligned.midi[$0] : nil }
-            .sorted()
+        // 有效音域仅统计人声乐句内连续 ≥60ms 的稳定人声帧，并剔除 +12 倍频毛刺，防止间奏小提琴/泛音拉出幽灵 B5
+        var inPhraseMask = [Bool](repeating: false, count: numSteps)
+        for ph in phrases {
+            let s = max(0, Int(((ph.startTime - 0.25) / hop).rounded(.down)))
+            let e = min(numSteps - 1, Int(((ph.endTime + 0.25) / hop).rounded(.up)))
+            if s <= e {
+                for i in s...e { inPhraseMask[i] = true }
+            }
+        }
+        var cleanVocalMidis: [Double] = []
+        var runStart = -1
+        for i in 0...numSteps {
+            let valid = (i < numSteps) && inPhraseMask[i] && usrAligned.voiced[i] && usrAligned.midi[i] > 0
+            if valid {
+                if runStart < 0 { runStart = i }
+            } else if runStart >= 0 {
+                if (i - runStart) >= 6 {
+                    for k in runStart..<i {
+                        let m = usrAligned.midi[k]
+                        // 若参考轨同时发声且两者差值刚好落在一个八度倍频毛刺区，则跳过该帧
+                        if refSampled.voiced[k] && refMidi[k] > 0 {
+                            let evalDiff = usrMidiEval[k] - refMidi[k]
+                            if abs(evalDiff) > 8.5 { continue }
+                        }
+                        cleanVocalMidis.append(m)
+                    }
+                }
+                runStart = -1
+            }
+        }
+        let voicedUserMidis: [Double]
+        if cleanVocalMidis.count >= 10 {
+            voicedUserMidis = cleanVocalMidis.sorted()
+        } else {
+            voicedUserMidis = (0..<numSteps)
+                .compactMap { (usrAligned.voiced[$0] && usrAligned.midi[$0] > 0) ? usrAligned.midi[$0] : nil }
+                .sorted()
+        }
 
         let lowestNote: String?
         let highestNote: String?
         let spanSemitones: Double
         if voicedUserMidis.count >= 10 {
-            let lowM = voicedUserMidis[Int(Double(voicedUserMidis.count) * 0.02)]
-            let highM = voicedUserMidis[min(voicedUserMidis.count - 1, Int(Double(voicedUserMidis.count) * 0.98))]
+            let lowM = voicedUserMidis[Int(Double(voicedUserMidis.count) * 0.03)]
+            let highM = voicedUserMidis[min(voicedUserMidis.count - 1, Int(Double(voicedUserMidis.count) * 0.97))]
             lowestNote = PitchMath.midiToNoteName(lowM)
             highestNote = PitchMath.midiToNoteName(highM)
-            spanSemitones = highM - lowM
+            spanSemitones = max(0.0, highM - lowM)
             techEvents.append(TechniqueEvent(
                 kind: "high_note",
                 startTime: 0,
@@ -319,7 +363,7 @@ public enum VocalScoringEngine {
             completeness: completenessScore
         )
 
-        // 魅K同款 1000 分制总分：严格等于六维实得分相加（音准/300 + 节奏/200 + 感情/150 + 气息/150 + 吐字/100 + 技巧/100）
+        // 1000 分制综合总分：严格等于六维实得分相加（音准/300 + 节奏/200 + 感情/150 + 气息/150 + 吐字/100 + 技巧/100）
         var totalPts1000 = Double(dims.totalPoints1000Raw)
         if completenessRatio < 0.30 {
             totalPts1000 = min(totalPts1000, completenessRatio * 1800.0)
@@ -396,6 +440,7 @@ public enum VocalScoringEngine {
         var score: Double
         var brightness: Double
         var swallowedCount: Int
+        var swallowRatio: Double
         var worstSwallowPhraseIndex: Int?
         var summary: String
     }
@@ -412,10 +457,10 @@ public enum VocalScoringEngine {
         completenessRatio: Double
     ) -> ArticulationMetrics {
         guard completenessRatio >= 0.15, !times.isEmpty else {
-            return ArticulationMetrics(score: 0, brightness: 0, swallowedCount: 0, worstSwallowPhraseIndex: nil, summary: "发声片段过少")
+            return ArticulationMetrics(score: 0, brightness: 0, swallowedCount: 0, swallowRatio: 0, worstSwallowPhraseIndex: nil, summary: "发声片段过少")
         }
 
-        // 1. 字头起音与音节分离度（40%）
+        // 1. 字头起音与音节分离度（40%，兼容抒情连音唱法）
         var onsetContrasts: [Double] = []
         let allNotes = phrases.flatMap(\.notes)
         for note in allNotes {
@@ -433,7 +478,7 @@ public enum VocalScoringEngine {
                 }
             }
             if hasAttack {
-                let contrast = hasPre ? max(0.0, attackPeak - preMin) : 4.0
+                let contrast = hasPre ? max(0.0, attackPeak - preMin) : 4.5
                 onsetContrasts.append(min(22.0, contrast))
             }
         }
@@ -451,7 +496,7 @@ public enum VocalScoringEngine {
         let onsetScore: Double
         if !onsetContrasts.isEmpty {
             let avgContrast = onsetContrasts.reduce(0, +) / Double(onsetContrasts.count)
-            onsetScore = max(45.0, min(100.0, 52.0 + (avgContrast / 10.5) * 48.0))
+            onsetScore = max(48.0, min(100.0, 56.0 + (avgContrast / 8.5) * 44.0))
         } else if !localMods.isEmpty {
             let uM = localMods.reduce(0, +) / Double(localMods.count)
             let rM = max(0.3, refMods.reduce(0, +) / Double(refMods.count))
@@ -477,7 +522,7 @@ public enum VocalScoringEngine {
             clarityBandScore = max(55.0, min(96.0, 55.0 + avgConf * 40.0))
         }
 
-        // 3. 快词短音与句尾防吞字率（25%）
+        // 3. 快词短音与句尾防吞字率（25%）：排除 <140ms 转音碎片，放宽 ±80ms 对齐并兼容轻气声句尾
         var targetCheckCount = 0
         var clearHitCount = 0
         var swallowedTotal = 0
@@ -488,18 +533,19 @@ public enum VocalScoringEngine {
             var phSwallowed = 0
             for (nIdx, note) in ph.notes.enumerated() {
                 let dur = note.endTime - note.startTime
-                let isShortOrEnding = (dur <= 0.36) || (nIdx == ph.notes.count - 1)
-                guard isShortOrEnding else { continue }
+                let isEnding = (nIdx == ph.notes.count - 1) && dur >= 0.12
+                let isShortSyllable = (dur >= 0.14 && dur <= 0.36)
+                guard isShortSyllable || isEnding else { continue }
                 targetCheckCount += 1
 
                 var totalFrames = 0
-                var voicedFrames = 0
-                for i in 0..<times.count where times[i] >= note.startTime - 0.04 && times[i] <= note.endTime + 0.04 {
+                var activeFrames = 0
+                for i in 0..<times.count where times[i] >= note.startTime - 0.08 && times[i] <= note.endTime + 0.08 {
                     totalFrames += 1
-                    if userVoiced[i] { voicedFrames += 1 }
+                    if userVoiced[i] || userDb[i] >= -44.0 { activeFrames += 1 }
                 }
-                let cov = Double(voicedFrames) / Double(max(1, totalFrames))
-                if cov >= 0.35 {
+                let cov = Double(activeFrames) / Double(max(1, totalFrames))
+                if cov >= 0.32 {
                     clearHitCount += 1
                 } else {
                     swallowedTotal += 1
@@ -511,6 +557,7 @@ public enum VocalScoringEngine {
                 worstSwallowPhrase = ph.index
             }
         }
+        let swallowRatio = targetCheckCount > 0 ? (Double(swallowedTotal) / Double(targetCheckCount)) : 0.0
         let antiSwallowScore: Double
         if targetCheckCount > 0 {
             let hitRatio = Double(clearHitCount) / Double(targetCheckCount)
@@ -521,7 +568,7 @@ public enum VocalScoringEngine {
 
         let totalArt = max(0.0, min(100.0, 0.40 * onsetScore + 0.35 * clarityBandScore + 0.25 * antiSwallowScore))
         let summary: String
-        if swallowedTotal >= 3 {
+        if swallowedTotal >= 6 && swallowRatio >= 0.14 {
             summary = "检出 \(swallowedTotal) 处快词/句尾轻微吞字"
         } else if brightnessMetric < 52.0 {
             summary = "2–6kHz 咬字明亮度偏暗，略闷在喉咙"
@@ -534,6 +581,7 @@ public enum VocalScoringEngine {
             score: totalArt,
             brightness: brightnessMetric,
             swallowedCount: swallowedTotal,
+            swallowRatio: swallowRatio,
             worstSwallowPhraseIndex: worstSwallowPhrase,
             summary: summary
         )
@@ -556,12 +604,21 @@ public enum VocalScoringEngine {
         spanSemitones: Double,
         artResult: ArticulationMetrics
     ) -> PerformanceDiagnostics {
-        // 1. 分音区实测偏差（自动按本曲有效音域拆分为低/中/高三音区）
-        var pairedSamples: [(refM: Double, signedCents: Double, absCents: Double)] = []
+        // 1. 分音区实测偏差（剔除偶发 +1200¢ 倍频毛刺，使用截尾均值防止极少数杂音拉偏低音区结论）
+        var rawPaired: [(refM: Double, signedCents: Double, absCents: Double)] = []
         for i in 0..<times.count where refVoiced[i] && userVoiced[i] && refMidi[i] > 0 && userMidi[i] > 0 {
             let sc = (userMidi[i] - refMidi[i]) * 100.0
-            pairedSamples.append((refMidi[i], sc, abs(sc)))
+            rawPaired.append((refMidi[i], sc, abs(sc)))
         }
+        let overallMedAbs: Double = {
+            guard !rawPaired.isEmpty else { return 0.0 }
+            let s = rawPaired.map(\.absCents).sorted()
+            return s[s.count / 2]
+        }()
+        let pairedSamples = overallMedAbs < 220.0
+            ? rawPaired.filter { $0.absCents <= 450.0 }
+            : rawPaired
+
         var registers: [RegisterPitchStat] = []
         if pairedSamples.count >= 12 {
             let sortedRef = pairedSamples.map(\.refM).sorted()
@@ -581,8 +638,8 @@ public enum VocalScoringEngine {
                     idx == 2 ? (s.refM >= b.1) : (s.refM >= b.1 && s.refM < b.2)
                 }
                 guard !items.isEmpty else { continue }
-                let bias = items.map(\.signedCents).reduce(0, +) / Double(items.count)
-                let absErr = items.map(\.absCents).reduce(0, +) / Double(items.count)
+                let bias = trimmedMean(items.map(\.signedCents), trimFraction: 0.12)
+                let absErr = trimmedMean(items.map(\.absCents), trimFraction: 0.12)
                 let minNote = PitchMath.midiToNoteName(items.map(\.refM).min() ?? b.1)
                 let maxNote = PitchMath.midiToNoteName(items.map(\.refM).max() ?? b.2)
                 let noteRange = (minNote == maxNote) ? minNote : "\(minNote)–\(maxNote)"
@@ -596,33 +653,37 @@ public enum VocalScoringEngine {
             }
         }
 
-        // 2. 节奏进唱分布（准拍 / 抢拍 / 拖拍 + 最严重乐句定位）
+        // 2. 节奏进唱分布（±105ms 内均判准拍，兼容抒情微弹性节奏）
         let activePhrases = phraseEvals.filter { $0.coverage >= 0.25 }
         var onBeat = 0, early = 0, late = 0
         for p in activePhrases {
-            if p.onsetOffsetMs < -75 { early += 1 }
-            else if p.onsetOffsetMs > 75 { late += 1 }
+            if p.onsetOffsetMs < -105 { early += 1 }
+            else if p.onsetOffsetMs > 105 { late += 1 }
             else { onBeat += 1 }
         }
         let worstRhythmPhrase = activePhrases.max(by: { abs($0.onsetOffsetMs) < abs($1.onsetOffsetMs) })
         let worstRhythmDetail: String
-        if let wr = worstRhythmPhrase, abs(wr.onsetOffsetMs) > 75 {
+        if let wr = worstRhythmPhrase, abs(wr.onsetOffsetMs) > 105 {
             let dir = wr.onsetOffsetMs < 0 ? "抢拍" : "拖拍"
             worstRhythmDetail = "第 \(wr.phraseIndex + 1) 句\(dir) \(String(format: "%+.0fms", wr.onsetOffsetMs))"
         } else {
-            worstRhythmDetail = activePhrases.isEmpty ? "等待完整跟唱" : "各句进拍误差均在 ±75ms 内"
+            worstRhythmDetail = activePhrases.isEmpty ? "等待完整跟唱" : "各句进拍误差均在 ±105ms 内"
         }
 
-        // 3. 长音尾段音高趋势检测（前半段 vs 尾段 35% 音高变化，抓尾音掉高泄气）
+        // 3. 长音尾段音高趋势检测（剔除倍频尖刺，抓真尾音掉高泄气）
         var tailDrops: [Double] = []
         var worstTailPhrase: PhraseEvaluation?
         var worstTailDrop = 0.0
         for ph in phrases {
             var phDrops: [Double] = []
             for note in ph.notes where (note.endTime - note.startTime) >= 0.35 {
-                let vals = (0..<times.count)
+                let rawVals = (0..<times.count)
                     .filter { times[$0] >= note.startTime + 0.04 && times[$0] <= note.endTime - 0.02 && userVoiced[$0] && userMidi[$0] > 0 }
                     .map { userMidi[$0] }
+                guard rawVals.count >= 8 else { continue }
+                let sVals = rawVals.sorted()
+                let noteMed = sVals[sVals.count / 2]
+                let vals = rawVals.filter { abs($0 - noteMed) <= 3.5 }
                 guard vals.count >= 8 else { continue }
                 let headEnd = max(2, Int(Double(vals.count) * 0.45))
                 let tailStart = min(vals.count - 2, Int(Double(vals.count) * 0.65))
@@ -657,12 +718,18 @@ public enum VocalScoringEngine {
         let meanAbsCent = activePhrases.isEmpty ? 0.0 : round1(activePhrases.map(\.meanCentError).reduce(0, +) / Double(activePhrases.count))
         let meanOnset = activePhrases.isEmpty ? 0.0 : round1(activePhrases.map(\.onsetOffsetMs).reduce(0, +) / Double(activePhrases.count))
 
-        // 4. 动态构建本场专属诊断条目（每条绑定真实歌词 + 量化数据 + 一键跳复盘合听时间戳）
+        // 4. 动态构建本场专属诊断条目（干净无重复文案，每条绑定真实歌词与一键跳回合听）
         var items: [DiagnosisItem] = []
 
-        func shortLyric(_ p: PhraseEvaluation) -> String {
+        func phraseLabel(_ p: PhraseEvaluation) -> String {
             let trimmed = p.lyric.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return "第 \(p.phraseIndex + 1) 乐句" }
+            if trimmed.isEmpty { return "第 \(p.phraseIndex + 1) 句" }
+            let clipped = trimmed.count > 16 ? String(trimmed.prefix(16)) + "…" : trimmed
+            return "第 \(p.phraseIndex + 1) 句「\(clipped)」"
+        }
+        func shortLyricOnly(_ p: PhraseEvaluation) -> String {
+            let trimmed = p.lyric.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return "第 \(p.phraseIndex + 1) 句" }
             let clipped = trimmed.count > 16 ? String(trimmed.prefix(16)) + "…" : trimmed
             return "「\(clipped)」"
         }
@@ -673,7 +740,7 @@ public enum VocalScoringEngine {
 
         // 条目 1：分音区音准定位
         if let worstReg = registers.max(by: { abs($0.signedCentBias) < abs($1.signedCentBias) }),
-           abs(worstReg.signedCentBias) >= 20.0 {
+           abs(worstReg.signedCentBias) >= 24.0 {
             let isFlat = worstReg.signedCentBias < 0
             let isHigh = worstReg.label.contains("高音")
             let jumpP = phraseEvals.filter { $0.coverage >= 0.25 }.max(by: { abs($0.signedCentBias) < abs($1.signedCentBias) })
@@ -688,7 +755,7 @@ public enum VocalScoringEngine {
                 : (isHigh ? "高音前先打开口腔与软腭，放松下巴避免硬挤。" : "点击右侧合听对比原唱，重点校准该音区起始音。")
             items.append(DiagnosisItem(
                 badge: badge,
-                severity: abs(worstReg.signedCentBias) >= 35 ? "warn" : "amber",
+                severity: abs(worstReg.signedCentBias) >= 38 ? "warn" : "amber",
                 body: body,
                 actionTip: tip,
                 jumpTime: jt,
@@ -696,23 +763,25 @@ public enum VocalScoringEngine {
             ))
         }
 
-        // 条目 2：最弱乐句精准定位
+        // 条目 2：最弱乐句精准定位（避免与 feedback 重复拼接同一句音准描述）
         if let weak = phraseEvals.filter({ $0.coverage >= 0.20 && $0.score < 86.0 }).min(by: { $0.score < $1.score }) {
             let jt = weak.startTime
-            let detail: String
-            if abs(weak.signedCentBias) >= 30 {
-                detail = "实测音高\(weak.signedCentBias < 0 ? "偏低" : "偏高") \(Int(abs(weak.signedCentBias)))¢"
-            } else if abs(weak.onsetOffsetMs) >= 95 {
-                detail = "进唱\(weak.onsetOffsetMs < 0 ? "抢拍" : "拖拍") \(Int(abs(weak.onsetOffsetMs)))ms"
+            let summaryPart: String
+            if !weak.feedback.isEmpty && weak.feedback != "表现稳定" {
+                summaryPart = weak.feedback
+            } else if abs(weak.signedCentBias) >= 30 {
+                summaryPart = "实测音高\(weak.signedCentBias < 0 ? "偏低" : "偏高") \(Int(abs(weak.signedCentBias)))¢"
+            } else if abs(weak.onsetOffsetMs) >= 110 {
+                summaryPart = "进唱\(weak.onsetOffsetMs < 0 ? "抢拍" : "拖拍") \(Int(abs(weak.onsetOffsetMs)))ms"
             } else if weak.stabilityScore < 72 {
-                detail = "长音稳音仅 \(Int(weak.stabilityScore)) 分，后半段气息发晃"
+                summaryPart = "长音稳音仅 \(Int(weak.stabilityScore)) 分，后半段气息发晃"
             } else {
-                detail = "综合音准波动约 \(Int(weak.meanCentError))¢"
+                summaryPart = "综合音准波动约 \(Int(weak.meanCentError))¢"
             }
             items.append(DiagnosisItem(
                 badge: "最弱乐句定位 · 第 \(weak.phraseIndex + 1) 句",
                 severity: weak.score < 68 ? "warn" : "amber",
-                body: "\(shortLyric(weak)) 仅得 \(Int(weak.score.rounded())) 分：\(detail)（\(weak.feedback)）。",
+                body: "\(shortLyricOnly(weak)) 仅得 \(Int(weak.score.rounded())) 分：\(summaryPart)。",
                 actionTip: "点右侧按钮切到「我+原唱合听」反复对照这句的落音。",
                 jumpTime: jt,
                 jumpLabel: fmtJump(jt, suffix: "合听这句")
@@ -720,12 +789,12 @@ public enum VocalScoringEngine {
         }
 
         // 条目 3：节奏分布诊断（不靠均值抵消，分别看抢拍和拖拍）
-        if let wr = worstRhythmPhrase, (early >= 2 || late >= 2 || abs(wr.onsetOffsetMs) >= 110) {
+        if let wr = worstRhythmPhrase, (early >= 3 || late >= 3 || abs(wr.onsetOffsetMs) >= 140) {
             let dominantEarly = early >= late
             let count = dominantEarly ? early : late
             let jt = wr.startTime
             let badge = dominantEarly ? "节奏偏快抢拍（\(count) 句）" : "进唱微拖拍（\(count) 句）"
-            let body = "共 \(activePhrases.count) 句中准拍 \(onBeat) 句、抢拍 \(early) 句、拖拍 \(late) 句；\(shortLyric(wr)) 偏移最明显（\(String(format: "%+.0fms", wr.onsetOffsetMs))）。"
+            let body = "共 \(activePhrases.count) 句中准拍 \(onBeat) 句、抢拍 \(early) 句、拖拍 \(late) 句；\(phraseLabel(wr)) 偏移最明显（\(String(format: "%+.0fms", wr.onsetOffsetMs))）。"
             let tip = dominantEarly
                 ? "听清伴奏鼓点重拍再开口，开「我+原唱合听」对齐字头重叠瞬间。"
                 : "前一句收尾提前半拍吸气，给下一句字头留出准备时间。"
@@ -744,24 +813,24 @@ public enum VocalScoringEngine {
             items.append(DiagnosisItem(
                 badge: "长音尾段泄气掉高",
                 severity: "warn",
-                body: "本场长音尾段平均下落 \(Int(abs(avgTailDrop)))¢，第 \(wp.phraseIndex + 1) 句 \(shortLyric(wp)) 尾音掉高最明显。",
+                body: "本场长音尾段平均下落 \(Int(abs(avgTailDrop)))¢，\(phraseLabel(wp)) 尾音掉高最明显。",
                 actionTip: "拖长音时保持小腹微绷，音收干净前不要提前松气。",
                 jumpTime: wp.startTime,
                 jumpLabel: fmtJump(wp.startTime, suffix: "听尾音")
             ))
         }
 
-        if dims.articulation < 78.0 || artResult.swallowedCount >= 3 {
+        if dims.articulation < 82.0 || (artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14) {
             let swPhrase = artResult.worstSwallowPhraseIndex.flatMap { idx in phraseEvals.first(where: { $0.phraseIndex == idx }) }
             let jt = swPhrase?.startTime ?? activePhrases.first?.startTime ?? 0
             let body: String
-            if artResult.swallowedCount >= 3, let sp = swPhrase {
-                body = "全曲检出 \(artResult.swallowedCount) 处快词/句尾吞字（第 \(sp.phraseIndex + 1) 句 \(shortLyric(sp)) 最明显），咬字明亮度 \(Int(artResult.brightness))%。"
+            if artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14, let sp = swPhrase {
+                body = "全曲检出 \(artResult.swallowedCount) 处快词/句尾轻微吞字（\(phraseLabel(sp)) 最明显），咬字明亮度 \(Int(artResult.brightness))%。"
             } else {
                 body = "2–6kHz 咬字明亮度 \(Int(artResult.brightness))%（\(artResult.summary)），吐字得分 \(Int(dims.articulation)) 分。"
             }
             items.append(DiagnosisItem(
-                badge: artResult.swallowedCount >= 3 ? "快词/句尾轻微吞字" : "吐字明亮度待提升",
+                badge: (artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14) ? "快词/句尾轻微吞字" : "吐字明亮度待提升",
                 severity: "info",
                 body: body,
                 actionTip: "开口位置往前放，把快词字头按节奏念清再带旋律唱。",
@@ -790,7 +859,7 @@ public enum VocalScoringEngine {
             items.append(DiagnosisItem(
                 badge: "本场高光亮点",
                 severity: "good",
-                body: "第 \(best.phraseIndex + 1) 句 \(shortLyric(best)) 拿到 \(Int(best.score.rounded())) 分 \(best.rating)！\(techSuffix)。",
+                body: "\(phraseLabel(best)) 拿到 \(Int(best.score.rounded())) 分 \(best.rating)！\(techSuffix)。",
                 actionTip: nil,
                 jumpTime: best.startTime,
                 jumpLabel: fmtJump(best.startTime, suffix: "听高光")
@@ -876,8 +945,10 @@ public enum VocalScoringEngine {
     private static func estimateGlobalLatency(
         refVoiced: [Bool],
         refDb: [Double],
+        refMidi: [Double],
         userVoiced: [Bool],
         userDb: [Double],
+        userMidi: [Double],
         hopSeconds: Double,
         maxLagMs: Double
     ) -> (Int, Double) {
@@ -887,7 +958,7 @@ public enum VocalScoringEngine {
         let usrEnv = (0..<n).map { userVoiced[$0] ? max(0.0, min(1.0, (userDb[$0] + 60.0) / 60.0)) : 0.0 }
 
         var bestLag = 0
-        var bestCorr = -1.0
+        var bestScore = -Double.infinity
 
         for lag in (-maxLag)...maxLag {
             let startRef = lag >= 0 ? 0 : -lag
@@ -896,16 +967,30 @@ public enum VocalScoringEngine {
             if length < 10 { continue }
 
             var dot = 0.0, na = 0.0, nb = 0.0
+            var pitchMatchSum = 0.0
+            var refActive = 0
             for k in 0..<length {
-                let a = refEnv[startRef + k]
-                let b = usrEnv[startUsr + k]
+                let ri = startRef + k
+                let ui = startUsr + k
+                let a = refEnv[ri]
+                let b = usrEnv[ui]
                 dot += a * b
                 na += a * a
                 nb += b * b
+                if refVoiced[ri] && refMidi[ri] > 0 {
+                    refActive += 1
+                    if userVoiced[ui] && userMidi[ui] > 0 {
+                        let d = abs(userMidi[ui] - refMidi[ri])
+                        let octInv = min(d, min(abs(d - 12.0), abs(d + 12.0)))
+                        pitchMatchSum += centErrorToScore(octInv * 100.0) / 100.0
+                    }
+                }
             }
-            let corr = dot / (sqrt(na * nb) + 1e-9)
-            if corr > bestCorr {
-                bestCorr = corr
+            let envCorr = dot / (sqrt(na * nb) + 1e-9)
+            let pitchCorr = refActive > 0 ? (pitchMatchSum / Double(refActive)) : 0.0
+            let combined = 0.55 * envCorr + 0.45 * pitchCorr - Double(abs(lag)) * 0.0002
+            if combined > bestScore {
+                bestScore = combined
                 bestLag = lag
             }
         }
@@ -944,7 +1029,10 @@ public enum VocalScoringEngine {
 
     private static func evaluateSinglePhrase(
         phrase: VocalPhrase,
+        prevPhraseEnd: Double,
+        nextPhraseStart: Double,
         times: [Double],
+        hopSeconds: Double,
         refMidi: [Double],
         refVoiced: [Bool],
         userMidi: [Double],
@@ -984,60 +1072,109 @@ public enum VocalScoringEngine {
         if !evalIndices.isEmpty {
             let signedCents = evalIndices.map { (userMidi[$0] - refMidi[$0]) * 100.0 }
             let absCents = signedCents.map(abs)
-            // 剔除最差 12% 瞬态起音/滑音毛刺帧（全民K歌式平滑容错）
+            // 剔除最差 12% 瞬态起音/滑音/偶发倍频毛刺帧
             let sortedScores = absCents.map(centErrorToScore).sorted(by: >)
             let keepN = max(1, Int(ceil(Double(sortedScores.count) * 0.88)))
             pitchScore = sortedScores.prefix(keepN).reduce(0, +) / Double(keepN)
-            meanCentError = absCents.reduce(0, +) / Double(absCents.count)
-            signedCentBias = signedCents.reduce(0, +) / Double(signedCents.count)
+
+            // 诊断偏差采用抗倍频毛刺的截尾均值（避免 5% 的 +1200¢ 谐波尖刺把 0¢ 拉成 +60¢/+135¢）
+            let medAbs = absCents.sorted()[absCents.count / 2]
+            let cleanSigned = medAbs < 250.0 ? signedCents.filter { abs($0) <= 550.0 } : signedCents
+            let effectiveSigned = cleanSigned.count >= 3 ? cleanSigned : signedCents
+            meanCentError = trimmedMean(effectiveSigned.map(abs), trimFraction: 0.12)
+            signedCentBias = trimmedMean(effectiveSigned, trimFraction: 0.12)
         } else {
             pitchScore = 0
             meanCentError = 200
             signedCentBias = 0
         }
 
-        // 节奏进唱偏移
-        let refOnsetIdx = indices.first(where: { refVoiced[$0] }) ?? indices[0]
-        let refOnset = times[refOnsetIdx]
-        let extUserOnset = (0..<times.count).first(where: {
-            times[$0] >= (phrase.startTime - 0.35) && times[$0] <= (phrase.endTime + 0.2) && userVoiced[$0]
-        })
-
+        // 节奏进唱偏移：整句音高+发声边界联合局部对齐（彻底杜绝句前伴奏/混响串音触发 -350ms 误判抢拍！）
         let onsetOffsetMs: Double
         let rhythmScore: Double
-        if let uIdx = extUserOnset {
-            onsetOffsetMs = (times[uIdx] - refOnset) * 1000.0
+        if coverage >= 0.15 && !times.isEmpty {
+            let n = times.count
+            let winStart = max(prevPhraseEnd + 0.02, phrase.startTime - 0.25)
+            let winEnd = min(nextPhraseStart - 0.02, phrase.endTime + 0.25)
+            let winStartIdx = max(0, Int((winStart / hopSeconds).rounded(.down)))
+            let winEndIdx = min(n - 1, Int((winEnd / hopSeconds).rounded(.up)))
+            let maxPhraseLag = max(1, Int((0.32 / hopSeconds).rounded()))
+
+            var bestLag = 0
+            var bestAlign = -Double.infinity
+            if winStartIdx <= winEndIdx {
+                for lag in (-maxPhraseLag)...maxPhraseLag {
+                    var score = -Double(abs(lag)) * 0.002
+                    for i in winStartIdx...winEndIdx {
+                        let j = i + lag
+                        let uV = (j >= 0 && j < n) ? userVoiced[j] : false
+                        let rV = refVoiced[i]
+                        if rV && uV {
+                            let pm = centErrorToScore(abs(userMidi[j] - refMidi[i]) * 100.0) / 100.0
+                            score += 0.55 + 0.45 * pm
+                        } else if !rV && !uV {
+                            score += 0.35
+                        } else if rV && !uV {
+                            score -= 0.25
+                        } else {
+                            score -= 0.10
+                        }
+                    }
+                    if score > bestAlign {
+                        bestAlign = score
+                        bestLag = lag
+                    }
+                }
+            }
+            onsetOffsetMs = Double(bestLag) * hopSeconds * 1000.0
             let absMs = abs(onsetOffsetMs)
-            if absMs <= 60.0 {
+            // 兼顾人声自然弹性节奏与设备微抖动：±95ms 满分，95–220ms 柔和扣分
+            if absMs <= 95.0 {
                 rhythmScore = 100.0
             } else if absMs <= 220.0 {
-                rhythmScore = 100.0 - (absMs - 60.0) * (65.0 / 160.0)
+                rhythmScore = 100.0 - (absMs - 95.0) * (28.0 / 125.0)
+            } else if absMs <= 360.0 {
+                rhythmScore = 72.0 - (absMs - 220.0) * (37.0 / 140.0)
             } else {
-                rhythmScore = max(0.0, 35.0 - (absMs - 220.0) * 0.15)
+                rhythmScore = max(0.0, 35.0 - (absMs - 360.0) * 0.12)
             }
         } else {
             onsetOffsetMs = 0
             rhythmScore = 0
         }
 
-        // 长音稳音评估
+        // 长音气息稳音评估：180ms 颤音抵消平滑窗 + 相对原唱曲线残差（自然颤音与原唱同款转音绝不扣气息分，真跑晃/泄气照常检出）
         var noteStabilities: [Double] = []
+        let vibCancelWin = max(7, Int((0.18 / hopSeconds).rounded()))
         for note in phrase.notes where (note.endTime - note.startTime) >= 0.30 {
-            let vals = indices
-                .filter { times[$0] >= note.startTime + 0.05 && times[$0] <= note.endTime - 0.04 && userVoiced[$0] }
-                .map { userMidi[$0] }
-            guard vals.count >= 6 else { continue }
-            let driftCents: Double
-            if vals.count >= 7 {
-                var trend: [Double] = []
-                for k in 2..<(vals.count - 2) {
-                    trend.append((vals[k - 2] + vals[k - 1] + vals[k] + vals[k + 1] + vals[k + 2]) / 5.0)
-                }
-                driftCents = stdDev(trend) * 100.0
-            } else {
-                driftCents = stdDev(vals) * 100.0
+            let noteIdx = indices.filter {
+                times[$0] >= note.startTime + 0.05 && times[$0] <= note.endTime - 0.04 && userVoiced[$0] && userMidi[$0] > 0
             }
-            let sNote = max(0.0, min(100.0, 100.0 - max(0.0, driftCents - 18.0) * (100.0 / 72.0)))
+            guard noteIdx.count >= 6 else { continue }
+            let rawU = noteIdx.map { userMidi[$0] }
+            let sortedU = rawU.sorted()
+            let medU = sortedU[sortedU.count / 2]
+            // 剔除单帧倍频毛刺
+            let cleanIdx = noteIdx.filter { abs(userMidi[$0] - medU) <= 3.5 }
+            guard cleanIdx.count >= 6 else { continue }
+
+            let valsU = cleanIdx.map { userMidi[$0] }
+            let absTrend = movingAverage(valsU, window: min(vibCancelWin, max(5, valsU.count / 2)))
+            let absDriftCents = stdDev(absTrend) * 100.0
+
+            let pairedResiduals = cleanIdx.compactMap { idx -> Double? in
+                guard refVoiced[idx] && refMidi[idx] > 0 else { return nil }
+                return userMidi[idx] - refMidi[idx]
+            }
+            let effectiveDrift: Double
+            if pairedResiduals.count >= 6 {
+                let relTrend = movingAverage(pairedResiduals, window: min(vibCancelWin, max(5, pairedResiduals.count / 2)))
+                let relDriftCents = stdDev(relTrend) * 100.0
+                effectiveDrift = min(absDriftCents, relDriftCents)
+            } else {
+                effectiveDrift = absDriftCents
+            }
+            let sNote = max(0.0, min(100.0, 100.0 - max(0.0, effectiveDrift - 22.0) * (100.0 / 83.0)))
             noteStabilities.append(sNote)
         }
 
@@ -1047,7 +1184,7 @@ public enum VocalScoringEngine {
         } else if coverage > 0.25 {
             let dbs = indices.filter { userVoiced[$0] }.map { userDb[$0] }
             let dbStd = dbs.count > 3 ? stdDev(dbs) : 12.0
-            stabilityScore = max(40.0, min(95.0, 100.0 - max(0.0, dbStd - 4.0) * 5.0))
+            stabilityScore = max(45.0, min(100.0, 100.0 - max(0.0, dbStd - 5.5) * 4.5))
         } else {
             stabilityScore = 0
         }
@@ -1061,12 +1198,12 @@ public enum VocalScoringEngine {
             tips.append("漏唱较多")
         } else {
             if meanCentError <= 42 { tips.append("音准精准") }
-            else if signedCentBias > 35 { tips.append("音高偏高约 \(Int(abs(signedCentBias))) 音分") }
-            else if signedCentBias < -35 { tips.append("音高偏低约 \(Int(abs(signedCentBias))) 音分") }
+            else if signedCentBias > 35 { tips.append("音高偏高约 \(Int(abs(signedCentBias)))¢") }
+            else if signedCentBias < -35 { tips.append("音高偏低约 \(Int(abs(signedCentBias)))¢") }
             else { tips.append("音高波动略大") }
 
-            if onsetOffsetMs < -95 { tips.append("进唱抢拍 \(Int(abs(onsetOffsetMs)))ms") }
-            else if onsetOffsetMs > 95 { tips.append("进唱拖拍 \(Int(abs(onsetOffsetMs)))ms") }
+            if onsetOffsetMs < -115 { tips.append("进唱抢拍 \(Int(abs(onsetOffsetMs)))ms") }
+            else if onsetOffsetMs > 115 { tips.append("进唱拖拍 \(Int(abs(onsetOffsetMs)))ms") }
 
             if stabilityScore < 68 { tips.append("长音气息略晃") }
         }
@@ -1093,6 +1230,8 @@ public enum VocalScoringEngine {
         times: [Double],
         userMidi: [Double],
         userVoiced: [Bool],
+        userConf: [Double],
+        phrases: [VocalPhrase],
         hopSeconds: Double
     ) -> ([TechniqueEvent], Int, Int) {
         var events: [TechniqueEvent] = []
@@ -1102,10 +1241,19 @@ public enum VocalScoringEngine {
         let n = times.count
         let fps = 1.0 / hopSeconds
 
+        var inPhrase = [Bool](repeating: phrases.isEmpty, count: n)
+        for ph in phrases {
+            let s = max(0, Int(((ph.startTime - 0.20) / hopSeconds).rounded(.down)))
+            let e = min(n - 1, Int(((ph.endTime + 0.20) / hopSeconds).rounded(.up)))
+            if s <= e {
+                for i in s...e { inPhrase[i] = true }
+            }
+        }
+
         var segments: [(Int, Int)] = []
         var start = -1
         for i in 0..<n {
-            if userVoiced[i] && userMidi[i] > 0 {
+            if inPhrase[i] && userVoiced[i] && userMidi[i] > 0 {
                 if start < 0 { start = i }
             } else if start >= 0 {
                 segments.append((start, i))
@@ -1114,27 +1262,30 @@ public enum VocalScoringEngine {
         }
         if start >= 0 { segments.append((start, n)) }
 
-        let minVibFrames = max(12, Int((0.35 * fps).rounded()))
-        let glissFrames = max(6, Int((0.15 * fps).rounded()))
+        let minVibFrames = max(18, Int((0.45 * fps).rounded()))
+        let minVibGapFrames = max(15, Int((0.55 * fps).rounded()))
+        let glissFrames = max(8, Int((0.15 * fps).rounded()))
 
         for (segS, segE) in segments {
             let segLen = segE - segS
             let segMidi = Array(userMidi[segS..<segE])
+            let segConf = Array(userConf[segS..<segE])
 
-            // 1. 滑音检测
-            if segLen >= glissFrames + 8 {
+            // 1. 滑音检测（要求高置信度单调滑音 + 稳定落点，排除辅音/噪音起音）
+            if segLen >= glissFrames + 10 {
                 let onset = Array(segMidi[0..<glissFrames])
+                let onsetConf = segConf[0..<glissFrames].reduce(0, +) / Double(glissFrames)
                 let totalDelta = onset.last! - onset.first!
                 var monoMatches = 0
                 for k in 1..<onset.count {
                     let d = onset[k] - onset[k - 1]
-                    if (totalDelta > 0 && d >= -0.05) || (totalDelta < 0 && d <= 0.05) {
+                    if (totalDelta > 0 && d >= -0.04) || (totalDelta < 0 && d <= 0.04) {
                         monoMatches += 1
                     }
                 }
                 let monoRatio = Double(monoMatches) / Double(max(1, onset.count - 1))
-                let tailStd = stdDev(Array(segMidi[glissFrames..<(glissFrames + 8)]))
-                if abs(totalDelta) >= 1.4 && abs(totalDelta) <= 7.0 && monoRatio >= 0.78 && tailStd <= 0.35 {
+                let tailStd = stdDev(Array(segMidi[glissFrames..<(glissFrames + 10)]))
+                if onsetConf >= 0.70 && abs(totalDelta) >= 1.5 && abs(totalDelta) <= 7.0 && monoRatio >= 0.82 && tailStd <= 0.28 {
                     glissandoCount += 1
                     let dir = totalDelta > 0 ? "上滑音" : "下滑音"
                     events.append(TechniqueEvent(
@@ -1147,25 +1298,35 @@ public enum VocalScoringEngine {
                 }
             }
 
-            // 2. 颤音检测（线性去趋势 + 4.4–7.6 Hz DFT 能量占比检验）
+            // 2. 颤音检测（单音持续段约束 + 线性斜率约束 + 4.4–7.6Hz 周期能量检验，杜绝把多音旋律误算成 90 多次颤音）
             if segLen >= minVibFrames {
                 let win = min(segLen, Int((0.75 * fps).rounded()))
                 let step = max(1, Int((0.25 * fps).rounded()))
-                var lastVibEnd = -1
+                var lastVibEnd = -minVibGapFrames - 1
 
                 var offset = 0
                 while offset <= segLen - minVibFrames {
                     let wEnd = min(segLen, offset + win)
                     let sub = Array(segMidi[offset..<wEnd])
                     if sub.count >= minVibFrames {
-                        let residualCents = linearDetrendCents(sub)
+                        let (residualCents, slopePerFrame) = linearDetrendCentsWithSlope(sub)
+                        let slopePerSec = abs(slopePerFrame) * fps
+                        let maxAbsRes = residualCents.map(abs).max() ?? 999.0
                         let ampCents = sqrt(2.0) * stdDev(residualCents)
-                        if ampCents >= 22.0 && ampCents <= 130.0 {
+                        if slopePerSec <= 2.2 && maxAbsRes <= 145.0 && ampCents >= 24.0 && ampCents <= 125.0 {
+                            var zeroCrossings = 0
+                            var lastSign = 0
+                            for c in residualCents {
+                                if abs(c) < 8.0 { continue }
+                                let sign = c > 0 ? 1 : -1
+                                if lastSign != 0 && sign != lastSign { zeroCrossings += 1 }
+                                lastSign = sign
+                            }
                             let (peakFreq, bandRatio) = dominantVibratoFrequency(residualCents, hopSeconds: hopSeconds)
-                            if peakFreq >= 4.4 && peakFreq <= 7.6 && bandRatio >= 0.45 {
+                            if zeroCrossings >= 3 && peakFreq >= 4.4 && peakFreq <= 7.6 && bandRatio >= 0.52 {
                                 let absStart = segS + offset
                                 let absEnd = segS + wEnd - 1
-                                if absStart > lastVibEnd {
+                                if absStart > lastVibEnd + minVibGapFrames {
                                     vibratoCount += 1
                                     lastVibEnd = absEnd
                                     events.append(TechniqueEvent(
@@ -1186,7 +1347,7 @@ public enum VocalScoringEngine {
         return (events, vibratoCount, glissandoCount)
     }
 
-    private static func linearDetrendCents(_ values: [Double]) -> [Double] {
+    private static func linearDetrendCentsWithSlope(_ values: [Double]) -> ([Double], Double) {
         let n = Double(values.count)
         let meanX = (n - 1.0) * 0.5
         let meanY = values.reduce(0, +) / n
@@ -1198,9 +1359,34 @@ public enum VocalScoringEngine {
         }
         let slope = den > 1e-12 ? num / den : 0
         let intercept = meanY - slope * meanX
-        return values.enumerated().map { (i, y) in
+        let res = values.enumerated().map { (i, y) in
             (y - (slope * Double(i) + intercept)) * 100.0
         }
+        return (res, slope)
+    }
+
+    private static func movingAverage(_ values: [Double], window: Int) -> [Double] {
+        guard values.count >= window, window >= 2 else { return values }
+        var out: [Double] = []
+        out.reserveCapacity(values.count - window + 1)
+        var sum = values[0..<window].reduce(0, +)
+        out.append(sum / Double(window))
+        for i in window..<values.count {
+            sum += values[i] - values[i - window]
+            out.append(sum / Double(window))
+        }
+        return out
+    }
+
+    private static func trimmedMean(_ values: [Double], trimFraction: Double) -> Double {
+        guard !values.isEmpty else { return 0.0 }
+        if values.count < 5 {
+            return values.reduce(0, +) / Double(values.count)
+        }
+        let sorted = values.sorted()
+        let trim = min(sorted.count / 3, Int(Double(sorted.count) * trimFraction))
+        let slice = sorted[trim..<(sorted.count - trim)]
+        return slice.reduce(0, +) / Double(max(1, slice.count))
     }
 
     /// 计算 0.5–12 Hz 范围内频谱能量分布与颤音带 (4.2–7.8 Hz) 主频

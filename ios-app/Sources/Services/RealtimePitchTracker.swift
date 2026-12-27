@@ -25,7 +25,7 @@ public final class RealtimePitchTracker {
     public init(
         frameSize: Int = 2048,
         minFrequency: Double = 60.0,
-        maxFrequency: Double = 1350.0,
+        maxFrequency: Double = 1180.0,
         clarityThreshold: Double = 0.45,
         rmsDbThreshold: Double = -54.0,
         requireStableOnset: Bool = false
@@ -102,13 +102,13 @@ public final class RealtimePitchTracker {
             }
         }
 
-        // 八度跳变纠偏
-        if let prev = prevMidi, unvoicedGap <= 8 {
+        // 八度跳变纠偏（严格抑制外放/弱基频触发的 +12 半音二次谐波跳变）
+        if let prev = prevMidi, unvoicedGap <= 10 {
             let diff = frame.midi - prev
-            if abs(diff - 12.0) < 1.3 && frame.confidence < 0.94 {
+            if abs(diff - 12.0) < 1.4 && frame.confidence < 0.96 {
                 frame.midi -= 12.0
                 frame.frequency = PitchMath.midiToFreq(frame.midi)
-            } else if abs(diff + 12.0) < 1.3 && frame.confidence < 0.94 {
+            } else if abs(diff + 12.0) < 1.4 && frame.confidence < 0.96 {
                 frame.midi += 12.0
                 frame.frequency = PitchMath.midiToFreq(frame.midi)
             }
@@ -249,12 +249,12 @@ public final class RealtimePitchTracker {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: conf, rmsDb: rmsDb, isVoiced: false)
         }
 
-        // 结合音高连续性优选峰值（防止假声/气声在谐波峰之间跳变或丢失）
-        let cutoff = 0.80 * maxPeakVal
+        // 标准 MPM 阈值 0.88（彻底压制手机外放/低音区弱基频误选 2 倍频泛音的问题，同时不影响纯真基频与弱假声）
+        let cutoff = 0.88 * maxPeakVal
         let chosen: (tau: Int, val: Double)
         if let hint = hintMidi,
            let continuousPeak = keyMaxima.first(where: { peak in
-               guard peak.val >= 0.72 * maxPeakVal else { return false }
+               guard peak.val >= 0.78 * maxPeakVal else { return false }
                let f = sampleRate / Double(peak.tau)
                guard f >= minFrequency && f <= maxFrequency else { return false }
                return abs(PitchMath.freqToMidi(f) - hint) <= 3.0
@@ -273,10 +273,10 @@ public final class RealtimePitchTracker {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: refinedClarity, rmsDb: rmsDb, isVoiced: false)
         }
 
-        // 若声音略轻于主门限：仅放行高频纯净人声（>=245Hz ≈ B3/C4 以上轻声高音/假声，且清晰度足够高），拦截低中频伴奏串音
+        // 若声音略轻于主门限：仅放行纯净人声高音区（245–1050Hz ≈ B3–C6，且清晰度高），拦截高频乐器与低中频伴奏串音
         if rmsDb < effectiveRmsGate {
-            let highClarityReq = max(0.46, effectiveClarity - 0.02)
-            guard freq >= 245.0 && refinedClarity >= highClarityReq else {
+            let highClarityReq = max(0.54, effectiveClarity + 0.02)
+            guard freq >= 245.0 && freq <= 1050.0 && refinedClarity >= highClarityReq else {
                 return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: refinedClarity, rmsDb: rmsDb, isVoiced: false)
             }
         }

@@ -27,12 +27,12 @@ import kotlin.math.sqrt
 data class ScoringConfig(
     val allowOctaveShift: Boolean = true,
     val keyTransposeSemitones: Double = 0.0,
-    val maxLatencySearchMs: Double = 300.0,
+    val maxLatencySearchMs: Double = 350.0,
     val transientIgnoreSec: Double = 0.08
 )
 
 /**
- * 魅 KTV 式多维唱功评分引擎（与 Python / iOS Swift 1:1 数学一致）。
+ * 多维唱功评分引擎（与 Python / iOS Swift 1:1 数学一致）。
  */
 object VocalScoringEngine {
 
@@ -158,7 +158,7 @@ object VocalScoringEngine {
         }
 
         val (lagFrames, lagMs) = estimateGlobalLatency(
-            refS.voiced, refS.rmsDb, usrRaw.voiced, usrRaw.rmsDb, hop, config.maxLatencySearchMs
+            refS.voiced, refS.rmsDb, refMidi, usrRaw.voiced, usrRaw.rmsDb, usrRaw.midi, hop, config.maxLatencySearchMs
         )
         val usrAligned = if (lagFrames != 0) {
             val shifted = DoubleArray(numSteps) { times[it] + lagFrames * hop }
@@ -178,9 +178,12 @@ object VocalScoringEngine {
             listOf(VocalPhrase(0, 0.0, duration, "", emptyList()))
         }
 
-        val phraseEvals = phrases.map { ph ->
+        val phraseEvals = phrases.mapIndexed { pIdx, ph ->
+            val prevEnd = if (pIdx > 0) phrases[pIdx - 1].endTime else 0.0
+            val nextStart = if (pIdx + 1 < phrases.size) phrases[pIdx + 1].startTime else duration
             evaluateSinglePhrase(
-                ph, times, refMidi, refS.voiced, usrMidiEval, usrAligned.voiced, usrAligned.rmsDb, config.transientIgnoreSec
+                ph, prevEnd, nextStart, times, hop, refMidi, refS.voiced,
+                usrMidiEval, usrAligned.voiced, usrAligned.rmsDb, config.transientIgnoreSec
             )
         }
 
@@ -232,21 +235,48 @@ object VocalScoringEngine {
         }
 
         val (techEventsMut, vibCount, glissCount) = detectVibratoAndGlissando(
-            times, usrAligned.midi, usrAligned.voiced, hop
+            times, usrAligned.midi, usrAligned.voiced, usrAligned.conf, phrases, hop
         )
-        val voicedUserMidis = (0 until numSteps)
-            .mapNotNull { if (usrAligned.voiced[it] && usrAligned.midi[it] > 0) usrAligned.midi[it] else null }
-            .sorted()
+
+        val inPhraseMask = BooleanArray(numSteps)
+        for (ph in phrases) {
+            val s = max(0, kotlin.math.floor((ph.startTime - 0.25) / hop).toInt())
+            val e = min(numSteps - 1, ceil((ph.endTime + 0.25) / hop).toInt())
+            for (i in s..e) inPhraseMask[i] = true
+        }
+        val cleanVocalMidis = ArrayList<Double>()
+        var runStart = -1
+        for (i in 0..numSteps) {
+            val valid = i < numSteps && inPhraseMask[i] && usrAligned.voiced[i] && usrAligned.midi[i] > 0.0
+            if (valid) {
+                if (runStart < 0) runStart = i
+            } else if (runStart >= 0) {
+                if (i - runStart >= 6) {
+                    for (k in runStart until i) {
+                        if (refS.voiced[k] && refMidi[k] > 0.0 && abs(usrMidiEval[k] - refMidi[k]) > 8.5) continue
+                        cleanVocalMidis.add(usrAligned.midi[k])
+                    }
+                }
+                runStart = -1
+            }
+        }
+        val voicedUserMidis = if (cleanVocalMidis.size >= 10) {
+            cleanVocalMidis.sorted()
+        } else {
+            (0 until numSteps)
+                .mapNotNull { if (usrAligned.voiced[it] && usrAligned.midi[it] > 0) usrAligned.midi[it] else null }
+                .sorted()
+        }
 
         var lowestNote: String? = null
         var highestNote: String? = null
         var span = 0.0
         if (voicedUserMidis.size >= 10) {
-            val lowM = voicedUserMidis[(voicedUserMidis.size * 0.02).toInt()]
-            val highM = voicedUserMidis[min(voicedUserMidis.lastIndex, (voicedUserMidis.size * 0.98).toInt())]
+            val lowM = voicedUserMidis[(voicedUserMidis.size * 0.03).toInt()]
+            val highM = voicedUserMidis[min(voicedUserMidis.lastIndex, (voicedUserMidis.size * 0.97).toInt())]
             lowestNote = PitchMath.midiToNoteName(lowM)
             highestNote = PitchMath.midiToNoteName(highM)
-            span = highM - lowM
+            span = max(0.0, highM - lowM)
             techEventsMut.add(
                 TechniqueEvent(
                     kind = "high_note",
@@ -280,7 +310,7 @@ object VocalScoringEngine {
             articulation = round1(artResult.score)
         )
 
-        // 魅K同款 1000 分制总分：严格等于六维实得分直加（音准/300 + 节奏/200 + 感情/150 + 气息/150 + 吐字/100 + 技巧/100）
+        // 1000 分制综合总分：严格等于六维实得分直加（音准/300 + 节奏/200 + 感情/150 + 气息/150 + 吐字/100 + 技巧/100）
         var totalPts1000 = dims.totalPoints1000Raw.toDouble()
         if (completenessRatio < 0.30) totalPts1000 = min(totalPts1000, completenessRatio * 1800.0)
         val total = round1(totalPts1000.coerceIn(0.0, 1000.0) / 10.0)
@@ -344,6 +374,7 @@ object VocalScoringEngine {
         val score: Double,
         val brightness: Double,
         val swallowedCount: Int,
+        val swallowRatio: Double,
         val worstSwallowPhraseIndex: Int?,
         val summary: String
     )
@@ -360,10 +391,10 @@ object VocalScoringEngine {
         completenessRatio: Double
     ): ArticulationMetrics {
         if (completenessRatio < 0.15 || times.isEmpty()) {
-            return ArticulationMetrics(0.0, 0.0, 0, null, "发声片段过少")
+            return ArticulationMetrics(0.0, 0.0, 0, 0.0, null, "发声片段过少")
         }
 
-        // 1. 字头起音与音节分离度（40%）
+        // 1. 字头起音与音节分离度（40%，兼容抒情连音唱法）
         val onsetContrasts = ArrayList<Double>()
         for (ph in phrases) {
             for (note in ph.notes) {
@@ -381,7 +412,7 @@ object VocalScoringEngine {
                     }
                 }
                 if (hasAttack) {
-                    val contrast = if (hasPre) max(0.0, attackPeak - preMin) else 4.0
+                    val contrast = if (hasPre) max(0.0, attackPeak - preMin) else 4.5
                     onsetContrasts.add(min(22.0, contrast))
                 }
             }
@@ -399,7 +430,7 @@ object VocalScoringEngine {
             }
         }
         val onsetScore = when {
-            onsetContrasts.isNotEmpty() -> (52.0 + (onsetContrasts.average() / 10.5) * 48.0).coerceIn(45.0, 100.0)
+            onsetContrasts.isNotEmpty() -> (56.0 + (onsetContrasts.average() / 8.5) * 44.0).coerceIn(48.0, 100.0)
             localMods.isNotEmpty() -> {
                 val uM = localMods.average()
                 val rM = max(0.3, refMods.average())
@@ -437,18 +468,20 @@ object VocalScoringEngine {
             for (nIdx in ph.notes.indices) {
                 val note = ph.notes[nIdx]
                 val dur = note.endTime - note.startTime
-                if (dur > 0.36 && nIdx != ph.notes.lastIndex) continue
+                val isEnding = (nIdx == ph.notes.lastIndex) && dur >= 0.12
+                val isShortSyllable = dur in 0.14..0.36
+                if (!isShortSyllable && !isEnding) continue
                 targetCheckCount++
                 var totalFrames = 0
-                var voicedFrames = 0
+                var activeFrames = 0
                 for (i in times.indices) {
-                    if (times[i] in (note.startTime - 0.04)..(note.endTime + 0.04)) {
+                    if (times[i] in (note.startTime - 0.08)..(note.endTime + 0.08)) {
                         totalFrames++
-                        if (userVoiced[i]) voicedFrames++
+                        if (userVoiced[i] || userDb[i] >= -44.0) activeFrames++
                     }
                 }
-                val cov = voicedFrames.toDouble() / max(1, totalFrames)
-                if (cov >= 0.35) {
+                val cov = activeFrames.toDouble() / max(1, totalFrames)
+                if (cov >= 0.32) {
                     clearHitCount++
                 } else {
                     swallowedTotal++
@@ -460,6 +493,7 @@ object VocalScoringEngine {
                 worstSwallowPhrase = ph.index
             }
         }
+        val swallowRatio = if (targetCheckCount > 0) swallowedTotal.toDouble() / targetCheckCount else 0.0
         val antiSwallowScore = if (targetCheckCount > 0) {
             min(100.0, ((clearHitCount.toDouble() / targetCheckCount) / 0.85) * 100.0)
         } else {
@@ -468,12 +502,12 @@ object VocalScoringEngine {
 
         val totalArt = (0.40 * onsetScore + 0.35 * clarityBandScore + 0.25 * antiSwallowScore).coerceIn(0.0, 100.0)
         val summary = when {
-            swallowedTotal >= 3 -> "检出 $swallowedTotal 处快词/句尾轻微吞字"
+            swallowedTotal >= 6 && swallowRatio >= 0.14 -> "检出 $swallowedTotal 处快词/句尾轻微吞字"
             brightnessMetric < 52.0 -> "2–6kHz 咬字明亮度偏暗，略闷在喉咙"
             totalArt >= 85.0 -> "字头干脆利落，咬字归韵清晰"
             else -> "吐字整体自然，连音处可再收紧字头"
         }
-        return ArticulationMetrics(totalArt, brightnessMetric, swallowedTotal, worstSwallowPhrase, summary)
+        return ArticulationMetrics(totalArt, brightnessMetric, swallowedTotal, swallowRatio, worstSwallowPhrase, summary)
     }
 
     private fun buildPerformanceDiagnostics(
@@ -492,14 +526,17 @@ object VocalScoringEngine {
         spanSemitones: Double,
         artResult: ArticulationMetrics
     ): PerformanceDiagnostics {
-        // 1. 分音区实测音准统计
-        val paired = ArrayList<Triple<Double, Double, Double>>()
+        // 1. 分音区实测音准统计（抗倍频毛刺截尾均值）
+        val rawPaired = ArrayList<Triple<Double, Double, Double>>()
         for (i in times.indices) {
             if (refVoiced[i] && userVoiced[i] && refMidi[i] > 0 && userMidi[i] > 0) {
                 val sc = (userMidi[i] - refMidi[i]) * 100.0
-                paired.add(Triple(refMidi[i], sc, abs(sc)))
+                rawPaired.add(Triple(refMidi[i], sc, abs(sc)))
             }
         }
+        val overallMedAbs = if (rawPaired.isEmpty()) 0.0 else rawPaired.map { it.third }.sorted()[rawPaired.size / 2]
+        val paired = if (overallMedAbs < 220.0) rawPaired.filter { it.third <= 450.0 } else rawPaired
+
         val registers = ArrayList<RegisterPitchStat>()
         if (paired.size >= 12) {
             val sortedRef = paired.map { it.first }.sorted()
@@ -516,8 +553,8 @@ object VocalScoringEngine {
             buckets.forEachIndexed { idx, (label, bLo, bHi) ->
                 val sub = paired.filter { if (idx == 2) it.first >= bLo else (it.first >= bLo && it.first < bHi) }
                 if (sub.isNotEmpty()) {
-                    val bias = sub.map { it.second }.average()
-                    val absErr = sub.map { it.third }.average()
+                    val bias = trimmedMean(sub.map { it.second }, 0.12)
+                    val absErr = trimmedMean(sub.map { it.third }, 0.12)
                     val minN = PitchMath.midiToNoteName(sub.minOf { it.first })
                     val maxN = PitchMath.midiToNoteName(sub.maxOf { it.first })
                     val noteRange = if (minN == maxN) minN else "$minN–$maxN"
@@ -526,25 +563,25 @@ object VocalScoringEngine {
             }
         }
 
-        // 2. 节奏分布统计
+        // 2. 节奏分布统计（±105ms 内均判准拍）
         val activePhrases = phraseEvals.filter { it.coverage >= 0.25 }
         var onBeat = 0; var early = 0; var late = 0
         for (p in activePhrases) {
             when {
-                p.onsetOffsetMs < -75.0 -> early++
-                p.onsetOffsetMs > 75.0 -> late++
+                p.onsetOffsetMs < -105.0 -> early++
+                p.onsetOffsetMs > 105.0 -> late++
                 else -> onBeat++
             }
         }
         val worstRhythm = activePhrases.maxByOrNull { abs(it.onsetOffsetMs) }
-        val worstRhythmDetail = if (worstRhythm != null && abs(worstRhythm.onsetOffsetMs) > 75.0) {
+        val worstRhythmDetail = if (worstRhythm != null && abs(worstRhythm.onsetOffsetMs) > 105.0) {
             val dir = if (worstRhythm.onsetOffsetMs < 0) "抢拍" else "拖拍"
             "第 ${worstRhythm.phraseIndex + 1} 句$dir ${String.format("%+.0fms", worstRhythm.onsetOffsetMs)}"
         } else {
-            if (activePhrases.isEmpty()) "等待完整跟唱" else "各句进拍误差均在 ±75ms 内"
+            if (activePhrases.isEmpty()) "等待完整跟唱" else "各句进拍误差均在 ±105ms 内"
         }
 
-        // 3. 长音尾段趋势检测
+        // 3. 长音尾段趋势检测（剔除倍频毛刺）
         val tailDrops = ArrayList<Double>()
         var worstTailPhrase: PhraseEvaluation? = null
         var worstTailDrop = 0.0
@@ -552,9 +589,12 @@ object VocalScoringEngine {
             val phDrops = ArrayList<Double>()
             for (note in ph.notes) {
                 if (note.endTime - note.startTime < 0.35) continue
-                val vals = times.indices
+                val rawVals = times.indices
                     .filter { times[it] in (note.startTime + 0.04)..(note.endTime - 0.02) && userVoiced[it] && userMidi[it] > 0 }
                     .map { userMidi[it] }
+                if (rawVals.size < 8) continue
+                val noteMed = rawVals.sorted()[rawVals.size / 2]
+                val vals = rawVals.filter { abs(it - noteMed) <= 3.5 }
                 if (vals.size < 8) continue
                 val headEnd = max(2, (vals.size * 0.45).toInt())
                 val tailStart = min(vals.size - 2, (vals.size * 0.65).toInt())
@@ -587,9 +627,14 @@ object VocalScoringEngine {
 
         // 4. 构建专属诊断卡片
         val items = ArrayList<DiagnosisItem>()
-        fun shortLyric(p: PhraseEvaluation): String {
+        fun phraseLabel(p: PhraseEvaluation): String {
             val tr = p.lyric.trim()
-            if (tr.isEmpty()) return "第 ${p.phraseIndex + 1} 乐句"
+            if (tr.isEmpty()) return "第 ${p.phraseIndex + 1} 句"
+            return "第 ${p.phraseIndex + 1} 句「${if (tr.length > 16) tr.take(16) + "…" else tr}」"
+        }
+        fun shortLyricOnly(p: PhraseEvaluation): String {
+            val tr = p.lyric.trim()
+            if (tr.isEmpty()) return "第 ${p.phraseIndex + 1} 句"
             return "「${if (tr.length > 16) tr.take(16) + "…" else tr}」"
         }
         fun fmtJump(sec: Double, suffix: String): String {
@@ -598,7 +643,7 @@ object VocalScoringEngine {
         }
 
         val worstReg = registers.maxByOrNull { abs(it.signedCentBias) }
-        if (worstReg != null && abs(worstReg.signedCentBias) >= 20.0) {
+        if (worstReg != null && abs(worstReg.signedCentBias) >= 24.0) {
             val isFlat = worstReg.signedCentBias < 0
             val isHigh = worstReg.label.contains("高音")
             val jumpP = phraseEvals.filter { it.coverage >= 0.25 }.maxByOrNull { abs(it.signedCentBias) }
@@ -618,14 +663,15 @@ object VocalScoringEngine {
                 isHigh -> "高音前先打开口腔与软腭，放松下巴避免硬挤。"
                 else -> "点击右侧合听对比原唱，重点校准该音区起始音。"
             }
-            items.add(DiagnosisItem(badge, if (abs(worstReg.signedCentBias) >= 35) "warn" else "amber", body, tip, jt, fmtJump(jt, "合听校准")))
+            items.add(DiagnosisItem(badge, if (abs(worstReg.signedCentBias) >= 38) "warn" else "amber", body, tip, jt, fmtJump(jt, "合听校准")))
         }
 
         val weak = phraseEvals.filter { it.coverage >= 0.20 && it.score < 86.0 }.minByOrNull { it.score }
         if (weak != null) {
-            val detail = when {
+            val summaryPart = when {
+                weak.feedback.isNotBlank() && weak.feedback != "表现稳定" -> weak.feedback
                 abs(weak.signedCentBias) >= 30 -> "实测音高${if (weak.signedCentBias < 0) "偏低" else "偏高"} ${abs(weak.signedCentBias).toInt()}¢"
-                abs(weak.onsetOffsetMs) >= 95 -> "进唱${if (weak.onsetOffsetMs < 0) "抢拍" else "拖拍"} ${abs(weak.onsetOffsetMs).toInt()}ms"
+                abs(weak.onsetOffsetMs) >= 110 -> "进唱${if (weak.onsetOffsetMs < 0) "抢拍" else "拖拍"} ${abs(weak.onsetOffsetMs).toInt()}ms"
                 weak.stabilityScore < 72 -> "长音稳音仅 ${weak.stabilityScore.toInt()} 分，后半段气息发晃"
                 else -> "综合音准波动约 ${weak.meanCentError.toInt()}¢"
             }
@@ -633,7 +679,7 @@ object VocalScoringEngine {
                 DiagnosisItem(
                     badge = "最弱乐句定位 · 第 ${weak.phraseIndex + 1} 句",
                     severity = if (weak.score < 68) "warn" else "amber",
-                    body = "${shortLyric(weak)} 仅得 ${weak.score.roundToInt()} 分：$detail（${weak.feedback}）。",
+                    body = "${shortLyricOnly(weak)} 仅得 ${weak.score.roundToInt()} 分：$summaryPart。",
                     actionTip = "点右侧按钮切到「我+原唱合听」反复对照这句的落音。",
                     jumpTime = weak.startTime,
                     jumpLabel = fmtJump(weak.startTime, "合听这句")
@@ -641,14 +687,14 @@ object VocalScoringEngine {
             )
         }
 
-        if (worstRhythm != null && (early >= 2 || late >= 2 || abs(worstRhythm.onsetOffsetMs) >= 110)) {
+        if (worstRhythm != null && (early >= 3 || late >= 3 || abs(worstRhythm.onsetOffsetMs) >= 140)) {
             val domEarly = early >= late
             val cnt = if (domEarly) early else late
             items.add(
                 DiagnosisItem(
                     badge = if (domEarly) "节奏偏快抢拍（$cnt 句）" else "进唱微拖拍（$cnt 句）",
                     severity = "amber",
-                    body = "共 ${activePhrases.size} 句中准拍 $onBeat 句、抢拍 $early 句、拖拍 $late 句；${shortLyric(worstRhythm)} 偏移最明显（${String.format("%+.0fms", worstRhythm.onsetOffsetMs)}）。",
+                    body = "共 ${activePhrases.size} 句中准拍 $onBeat 句、抢拍 $early 句、拖拍 $late 句；${phraseLabel(worstRhythm)} 偏移最明显（${String.format("%+.0fms", worstRhythm.onsetOffsetMs)}）。",
                     actionTip = if (domEarly) "听清伴奏鼓点重拍再开口，开「我+原唱合听」对齐字头重叠瞬间。" else "前一句收尾提前半拍吸气，给下一句字头留出准备时间。",
                     jumpTime = worstRhythm.startTime,
                     jumpLabel = fmtJump(worstRhythm.startTime, "听进拍")
@@ -661,7 +707,7 @@ object VocalScoringEngine {
                 DiagnosisItem(
                     badge = "长音尾段泄气掉高",
                     severity = "warn",
-                    body = "本场长音尾段平均下落 ${abs(avgTailDrop).toInt()}¢，第 ${worstTailPhrase.phraseIndex + 1} 句 ${shortLyric(worstTailPhrase)} 尾音掉高最明显。",
+                    body = "本场长音尾段平均下落 ${abs(avgTailDrop).toInt()}¢，${phraseLabel(worstTailPhrase)} 尾音掉高最明显。",
                     actionTip = "拖长音时保持小腹微绷，音收干净前不要提前松气。",
                     jumpTime = worstTailPhrase.startTime,
                     jumpLabel = fmtJump(worstTailPhrase.startTime, "听尾音")
@@ -669,17 +715,17 @@ object VocalScoringEngine {
             )
         }
 
-        if (dims.effectiveArticulation < 78.0 || artResult.swallowedCount >= 3) {
+        if (dims.effectiveArticulation < 82.0 || (artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14)) {
             val swPh = artResult.worstSwallowPhraseIndex?.let { idx -> phraseEvals.firstOrNull { it.phraseIndex == idx } }
             val jt = swPh?.startTime ?: activePhrases.firstOrNull()?.startTime ?: 0.0
-            val body = if (artResult.swallowedCount >= 3 && swPh != null) {
-                "全曲检出 ${artResult.swallowedCount} 处快词/句尾吞字（第 ${swPh.phraseIndex + 1} 句 ${shortLyric(swPh)} 最明显），咬字明亮度 ${artResult.brightness.toInt()}%。"
+            val body = if (artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14 && swPh != null) {
+                "全曲检出 ${artResult.swallowedCount} 处快词/句尾轻微吞字（${phraseLabel(swPh)} 最明显），咬字明亮度 ${artResult.brightness.toInt()}%。"
             } else {
                 "2–6kHz 咬字明亮度 ${artResult.brightness.toInt()}%（${artResult.summary}），吐字得分 ${dims.effectiveArticulation.toInt()} 分。"
             }
             items.add(
                 DiagnosisItem(
-                    badge = if (artResult.swallowedCount >= 3) "快词/句尾轻微吞字" else "吐字明亮度待提升",
+                    badge = if (artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14) "快词/句尾轻微吞字" else "吐字明亮度待提升",
                     severity = "info",
                     body = body,
                     actionTip = "开口位置往前放，把快词字头按节奏念清再带旋律唱。",
@@ -712,7 +758,7 @@ object VocalScoringEngine {
                 DiagnosisItem(
                     badge = "本场高光亮点",
                     severity = "good",
-                    body = "第 ${best.phraseIndex + 1} 句 ${shortLyric(best)} 拿到 ${best.score.roundToInt()} 分 ${best.rating}！$techSuffix。",
+                    body = "${phraseLabel(best)} 拿到 ${best.score.roundToInt()} 分 ${best.rating}！$techSuffix。",
                     actionTip = null,
                     jumpTime = best.startTime,
                     jumpLabel = fmtJump(best.startTime, "听高光")
@@ -790,8 +836,8 @@ object VocalScoringEngine {
     }
 
     private fun estimateGlobalLatency(
-        refV: BooleanArray, refDb: DoubleArray,
-        usrV: BooleanArray, usrDb: DoubleArray,
+        refV: BooleanArray, refDb: DoubleArray, refM: DoubleArray,
+        usrV: BooleanArray, usrDb: DoubleArray, usrM: DoubleArray,
         hop: Double, maxLagMs: Double
     ): Pair<Int, Double> {
         val n = refV.size
@@ -800,19 +846,32 @@ object VocalScoringEngine {
         val uEnv = DoubleArray(n) { if (usrV[it]) ((usrDb[it] + 60.0) / 60.0).coerceIn(0.0, 1.0) else 0.0 }
 
         var bestLag = 0
-        var bestCorr = -1.0
+        var bestScore = Double.NEGATIVE_INFINITY
         for (lag in -maxLag..maxLag) {
             val sr = if (lag >= 0) 0 else -lag
             val su = if (lag >= 0) lag else 0
             val len = n - abs(lag)
             if (len < 10) continue
             var dot = 0.0; var na = 0.0; var nb = 0.0
+            var pitchMatchSum = 0.0
+            var refActive = 0
             for (k in 0 until len) {
-                val a = rEnv[sr + k]; val b = uEnv[su + k]
+                val ri = sr + k; val ui = su + k
+                val a = rEnv[ri]; val b = uEnv[ui]
                 dot += a * b; na += a * a; nb += b * b
+                if (refV[ri] && refM[ri] > 0.0) {
+                    refActive++
+                    if (usrV[ui] && usrM[ui] > 0.0) {
+                        val d = abs(usrM[ui] - refM[ri])
+                        val octInv = min(d, min(abs(d - 12.0), abs(d + 12.0)))
+                        pitchMatchSum += centErrorToScore(octInv * 100.0) / 100.0
+                    }
+                }
             }
-            val corr = dot / (sqrt(na * nb) + 1e-9)
-            if (corr > bestCorr) { bestCorr = corr; bestLag = lag }
+            val envCorr = dot / (sqrt(na * nb) + 1e-9)
+            val pitchCorr = if (refActive > 0) pitchMatchSum / refActive else 0.0
+            val combined = 0.55 * envCorr + 0.45 * pitchCorr - abs(lag) * 0.0002
+            if (combined > bestScore) { bestScore = combined; bestLag = lag }
         }
         return bestLag to (bestLag * hop * 1000.0)
     }
@@ -841,7 +900,10 @@ object VocalScoringEngine {
 
     private fun evaluateSinglePhrase(
         phrase: VocalPhrase,
+        prevPhraseEnd: Double,
+        nextPhraseStart: Double,
         times: DoubleArray,
+        hopSeconds: Double,
         refM: DoubleArray,
         refV: BooleanArray,
         usrM: DoubleArray,
@@ -874,53 +936,92 @@ object VocalScoringEngine {
             val sortedScores = absC.map { centErrorToScore(it) }.sortedDescending()
             val keepN = max(1, ceil(sortedScores.size * 0.88).toInt())
             pitchScore = sortedScores.take(keepN).average()
-            meanCent = absC.average()
-            signedBias = signed.average()
+
+            val medAbs = absC.sorted()[absC.size / 2]
+            val cleanSigned = if (medAbs < 250.0) signed.filter { abs(it) <= 550.0 } else signed
+            val effSigned = if (cleanSigned.size >= 3) cleanSigned else signed
+            meanCent = trimmedMean(effSigned.map { abs(it) }, 0.12)
+            signedBias = trimmedMean(effSigned, 0.12)
         } else {
             pitchScore = 0.0; meanCent = 200.0; signedBias = 0.0
         }
 
-        val refOnset = times[indices.firstOrNull { refV[it] } ?: indices.first()]
-        val uOnsetIdx = times.indices.firstOrNull {
-            times[it] >= phrase.startTime - 0.35 && times[it] <= phrase.endTime + 0.2 && usrV[it]
-        }
         val onsetMs: Double
         val rhythmScore: Double
-        if (uOnsetIdx != null) {
-            onsetMs = (times[uOnsetIdx] - refOnset) * 1000.0
+        if (coverage >= 0.15 && times.isNotEmpty()) {
+            val n = times.size
+            val winStart = max(prevPhraseEnd + 0.02, phrase.startTime - 0.25)
+            val winEnd = min(nextPhraseStart - 0.02, phrase.endTime + 0.25)
+            val winStartIdx = max(0, kotlin.math.floor(winStart / hopSeconds).toInt())
+            val winEndIdx = min(n - 1, ceil(winEnd / hopSeconds).toInt())
+            val maxPhraseLag = max(1, (0.32 / hopSeconds).roundToInt())
+
+            var bestLag = 0
+            var bestAlign = Double.NEGATIVE_INFINITY
+            if (winStartIdx <= winEndIdx) {
+                for (lag in -maxPhraseLag..maxPhraseLag) {
+                    var score = -abs(lag) * 0.002
+                    for (i in winStartIdx..winEndIdx) {
+                        val j = i + lag
+                        val uV = (j in 0 until n) && usrV[j]
+                        val rV = refV[i]
+                        score += when {
+                            rV && uV -> 0.55 + 0.45 * (centErrorToScore(abs(usrM[j] - refM[i]) * 100.0) / 100.0)
+                            !rV && !uV -> 0.35
+                            rV && !uV -> -0.25
+                            else -> -0.10
+                        }
+                    }
+                    if (score > bestAlign) {
+                        bestAlign = score
+                        bestLag = lag
+                    }
+                }
+            }
+            onsetMs = bestLag * hopSeconds * 1000.0
             val am = abs(onsetMs)
             rhythmScore = when {
-                am <= 60.0 -> 100.0
-                am <= 220.0 -> 100.0 - (am - 60.0) * (65.0 / 160.0)
-                else -> max(0.0, 35.0 - (am - 220.0) * 0.15)
+                am <= 95.0 -> 100.0
+                am <= 220.0 -> 100.0 - (am - 95.0) * (28.0 / 125.0)
+                am <= 360.0 -> 72.0 - (am - 220.0) * (37.0 / 140.0)
+                else -> max(0.0, 35.0 - (am - 360.0) * 0.12)
             }
         } else {
             onsetMs = 0.0; rhythmScore = 0.0
         }
 
         val stabs = ArrayList<Double>()
+        val vibCancelWin = max(7, (0.18 / hopSeconds).roundToInt())
         for (note in phrase.notes) {
             if (note.endTime - note.startTime < 0.30) continue
-            val vals = indices
-                .filter { times[it] >= note.startTime + 0.05 && times[it] <= note.endTime - 0.04 && usrV[it] }
-                .map { usrM[it] }
-            if (vals.size < 6) continue
-            val drift = if (vals.size >= 7) {
-                val trend = (2 until vals.size - 2).map { k ->
-                    (vals[k - 2] + vals[k - 1] + vals[k] + vals[k + 1] + vals[k + 2]) / 5.0
-                }
-                stdDev(trend) * 100.0
-            } else {
-                stdDev(vals) * 100.0
+            val noteIdx = indices.filter {
+                times[it] in (note.startTime + 0.05)..(note.endTime - 0.04) && usrV[it] && usrM[it] > 0.0
             }
-            stabs.add((100.0 - max(0.0, drift - 18.0) * (100.0 / 72.0)).coerceIn(0.0, 100.0))
+            if (noteIdx.size < 6) continue
+            val medU = noteIdx.map { usrM[it] }.sorted()[noteIdx.size / 2]
+            val cleanIdx = noteIdx.filter { abs(usrM[it] - medU) <= 3.5 }
+            if (cleanIdx.size < 6) continue
+
+            val valsU = cleanIdx.map { usrM[it] }
+            val absTrend = movingAverage(valsU, min(vibCancelWin, max(5, valsU.size / 2)))
+            val absDrift = stdDev(absTrend) * 100.0
+            val pairedRes = cleanIdx.mapNotNull { idx ->
+                if (refV[idx] && refM[idx] > 0.0) usrM[idx] - refM[idx] else null
+            }
+            val effectiveDrift = if (pairedRes.size >= 6) {
+                val relTrend = movingAverage(pairedRes, min(vibCancelWin, max(5, pairedRes.size / 2)))
+                min(absDrift, stdDev(relTrend) * 100.0)
+            } else {
+                absDrift
+            }
+            stabs.add((100.0 - max(0.0, effectiveDrift - 22.0) * (100.0 / 83.0)).coerceIn(0.0, 100.0))
         }
         val stabScore = when {
             stabs.isNotEmpty() -> stabs.average()
             coverage > 0.25 -> {
                 val dbs = indices.filter { usrV[it] }.map { usrDb[it] }
                 val s = if (dbs.size > 3) stdDev(dbs) else 12.0
-                (100.0 - max(0.0, s - 4.0) * 5.0).coerceIn(40.0, 95.0)
+                (100.0 - max(0.0, s - 5.5) * 4.5).coerceIn(45.0, 100.0)
             }
             else -> 0.0
         }
@@ -935,12 +1036,12 @@ object VocalScoringEngine {
         } else {
             when {
                 meanCent <= 42 -> tips.add("音准精准")
-                signedBias > 35 -> tips.add("音高偏高约 ${abs(signedBias).toInt()} 音分")
-                signedBias < -35 -> tips.add("音高偏低约 ${abs(signedBias).toInt()} 音分")
+                signedBias > 35 -> tips.add("音高偏高约 ${abs(signedBias).toInt()}¢")
+                signedBias < -35 -> tips.add("音高偏低约 ${abs(signedBias).toInt()}¢")
                 else -> tips.add("音高波动略大")
             }
-            if (onsetMs < -95) tips.add("进唱抢拍 ${abs(onsetMs).toInt()}ms")
-            else if (onsetMs > 95) tips.add("进唱拖拍 ${abs(onsetMs).toInt()}ms")
+            if (onsetMs < -115) tips.add("进唱抢拍 ${abs(onsetMs).toInt()}ms")
+            else if (onsetMs > 115) tips.add("进唱拖拍 ${abs(onsetMs).toInt()}ms")
             if (stabScore < 68) tips.add("长音气息略晃")
         }
 
@@ -955,17 +1056,26 @@ object VocalScoringEngine {
     }
 
     private fun detectVibratoAndGlissando(
-        times: DoubleArray, usrM: DoubleArray, usrV: BooleanArray, hop: Double
+        times: DoubleArray, usrM: DoubleArray, usrV: BooleanArray, usrConf: DoubleArray,
+        phrases: List<VocalPhrase>, hop: Double
     ): Triple<MutableList<TechniqueEvent>, Int, Int> {
         val events = ArrayList<TechniqueEvent>()
         var vibCount = 0
         var glissCount = 0
         val fps = 1.0 / hop
+        val n = times.size
+
+        val inPhrase = BooleanArray(n) { phrases.isEmpty() }
+        for (ph in phrases) {
+            val s = max(0, kotlin.math.floor((ph.startTime - 0.20) / hop).toInt())
+            val e = min(n - 1, ceil((ph.endTime + 0.20) / hop).toInt())
+            for (i in s..e) inPhrase[i] = true
+        }
 
         val segs = ArrayList<Pair<Int, Int>>()
         var start = -1
         for (i in times.indices) {
-            if (usrV[i] && usrM[i] > 0) {
+            if (inPhrase[i] && usrV[i] && usrM[i] > 0) {
                 if (start < 0) start = i
             } else if (start >= 0) {
                 segs.add(start to i)
@@ -974,23 +1084,26 @@ object VocalScoringEngine {
         }
         if (start >= 0) segs.add(start to times.size)
 
-        val minVib = max(12, (0.35 * fps).roundToInt())
-        val glissN = max(6, (0.15 * fps).roundToInt())
+        val minVib = max(18, (0.45 * fps).roundToInt())
+        val minVibGap = max(15, (0.55 * fps).roundToInt())
+        val glissN = max(8, (0.15 * fps).roundToInt())
 
         for ((s, e) in segs) {
             val len = e - s
             val seg = usrM.copyOfRange(s, e)
+            val segConf = usrConf.copyOfRange(s, e)
 
-            if (len >= glissN + 8) {
+            if (len >= glissN + 10) {
+                val onsetConf = segConf.slice(0 until glissN).average()
                 val delta = seg[glissN - 1] - seg[0]
                 var mono = 0
                 for (k in 1 until glissN) {
                     val d = seg[k] - seg[k - 1]
-                    if ((delta > 0 && d >= -0.05) || (delta < 0 && d <= 0.05)) mono++
+                    if ((delta > 0 && d >= -0.04) || (delta < 0 && d <= 0.04)) mono++
                 }
                 val ratio = mono.toDouble() / max(1, glissN - 1)
-                val tailStd = stdDev(seg.slice(glissN until glissN + 8))
-                if (abs(delta) in 1.4..7.0 && ratio >= 0.78 && tailStd <= 0.35) {
+                val tailStd = stdDev(seg.slice(glissN until glissN + 10))
+                if (onsetConf >= 0.70 && abs(delta) in 1.5..7.0 && ratio >= 0.82 && tailStd <= 0.28) {
                     glissCount++
                     val dir = if (delta > 0) "上滑音" else "下滑音"
                     events.add(TechniqueEvent("glissando", times[s], times[s + glissN], "$dir ${String.format("%.1f", abs(delta))} 半音", round1(abs(delta))))
@@ -1000,20 +1113,30 @@ object VocalScoringEngine {
             if (len >= minVib) {
                 val win = min(len, (0.75 * fps).roundToInt())
                 val step = max(1, (0.25 * fps).roundToInt())
-                var lastEnd = -1
+                var lastEnd = -minVibGap - 1
                 var off = 0
                 while (off <= len - minVib) {
                     val wEnd = min(len, off + win)
                     val sub = seg.copyOfRange(off, wEnd)
                     if (sub.size >= minVib) {
-                        val res = linearDetrendCents(sub)
+                        val (res, slopePerFrame) = linearDetrendCentsWithSlope(sub)
+                        val slopePerSec = abs(slopePerFrame) * fps
+                        val maxAbsRes = res.maxOfOrNull { abs(it) } ?: 999.0
                         val amp = sqrt(2.0) * stdDev(res.toList())
-                        if (amp in 22.0..130.0) {
+                        if (slopePerSec <= 2.2 && maxAbsRes <= 145.0 && amp in 24.0..125.0) {
+                            var crossings = 0
+                            var lastSign = 0
+                            for (c in res) {
+                                if (abs(c) < 8.0) continue
+                                val sign = if (c > 0) 1 else -1
+                                if (lastSign != 0 && sign != lastSign) crossings++
+                                lastSign = sign
+                            }
                             val (pf, br) = dominantVibratoFreq(res, hop)
-                            if (pf in 4.4..7.6 && br >= 0.45) {
+                            if (crossings >= 3 && pf in 4.4..7.6 && br >= 0.52) {
                                 val absS = s + off
                                 val absE = s + wEnd - 1
-                                if (absS > lastEnd) {
+                                if (absS > lastEnd + minVibGap) {
                                     vibCount++
                                     lastEnd = absE
                                     events.add(TechniqueEvent("vibrato", times[absS], times[absE], "自然颤音 ${String.format("%.1f", pf)}Hz · 幅度 ±${amp.toInt()} 音分", round1(pf)))
@@ -1028,7 +1151,7 @@ object VocalScoringEngine {
         return Triple(events, vibCount, glissCount)
     }
 
-    private fun linearDetrendCents(values: DoubleArray): DoubleArray {
+    private fun linearDetrendCentsWithSlope(values: DoubleArray): Pair<DoubleArray, Double> {
         val n = values.size.toDouble()
         val mx = (n - 1.0) * 0.5
         val my = values.average()
@@ -1040,7 +1163,28 @@ object VocalScoringEngine {
         }
         val slope = if (den > 1e-12) num / den else 0.0
         val intercept = my - slope * mx
-        return DoubleArray(values.size) { i -> (values[i] - (slope * i + intercept)) * 100.0 }
+        return DoubleArray(values.size) { i -> (values[i] - (slope * i + intercept)) * 100.0 } to slope
+    }
+
+    private fun movingAverage(values: List<Double>, window: Int): List<Double> {
+        if (values.size < window || window < 2) return values
+        val out = ArrayList<Double>(values.size - window + 1)
+        var sum = 0.0
+        for (i in 0 until window) sum += values[i]
+        out.add(sum / window)
+        for (i in window until values.size) {
+            sum += values[i] - values[i - window]
+            out.add(sum / window)
+        }
+        return out
+    }
+
+    private fun trimmedMean(values: List<Double>, trimFraction: Double): Double {
+        if (values.isEmpty()) return 0.0
+        if (values.size < 5) return values.average()
+        val sorted = values.sorted()
+        val trim = min(sorted.size / 3, (sorted.size * trimFraction).toInt())
+        return sorted.subList(trim, sorted.size - trim).average()
     }
 
     private fun dominantVibratoFreq(sig: DoubleArray, hop: Double): Pair<Double, Double> {

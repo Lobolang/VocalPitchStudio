@@ -62,6 +62,8 @@ fun SongLibraryScreen(
     val isImporting by repo.isImporting.collectAsState()
     val progress by repo.importProgress.collectAsState()
     val errorMsg by repo.errorMessage.collectAsState()
+    val refiningSongId by repo.refiningSongId.collectAsState()
+    val statusMsg by repo.statusMessage.collectAsState()
     val aiReady by repo.aiModelManager.isModelReady.collectAsState()
     val aiEnabled by repo.aiModelManager.useAiSeparation.collectAsState()
     val aiDownloading by repo.aiModelManager.isDownloading.collectAsState()
@@ -202,6 +204,34 @@ fun SongLibraryScreen(
             }
         }
 
+        statusMsg?.let { msg ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background((if (refiningSongId != null) KTVColors.NeonCyan else KTVColors.NeonGreen).copy(alpha = 0.14f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    msg,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (refiningSongId != null) KTVColors.NeonCyan else KTVColors.NeonGreen,
+                    modifier = Modifier.weight(1f)
+                )
+                if (refiningSongId == null) {
+                    Text(
+                        "✕",
+                        fontSize = 12.sp,
+                        color = KTVColors.TextSecondary,
+                        modifier = Modifier.clickable { repo.clearStatusMessage() }.padding(start = 8.dp)
+                    )
+                }
+            }
+        }
+
         errorMsg?.let {
             Text(it, fontSize = 12.sp, color = KTVColors.NeonRed)
         }
@@ -309,14 +339,19 @@ fun SongLibraryScreen(
                                             }
                                         )
                                     } else if (song.separationMode == "ai_mdx" && !isImporting) {
+                                        val isRefiningThis = (refiningSongId == song.id)
                                         Text(
-                                            "精修制谱",
+                                            if (isRefiningThis) "精修中…" else "精修制谱",
                                             fontSize = 12.sp,
                                             color = KTVColors.NeonAmber,
                                             fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.clickable {
-                                                scope.launch { repo.reanalyzeSongFromSeparatedStems(song) }
-                                            }
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(KTVColors.NeonAmber.copy(alpha = 0.14f))
+                                                .clickable(enabled = refiningSongId == null) {
+                                                    scope.launch { repo.reanalyzeSongFromSeparatedStems(song, showUserFeedback = true) }
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
                                     }
                                     if (!song.hasLyrics) {

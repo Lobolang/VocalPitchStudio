@@ -161,7 +161,7 @@ public final class AudioEngineManager {
             pitchTracker = RealtimePitchTracker(
                 frameSize: 2048,
                 minFrequency: 60.0,
-                maxFrequency: 1350.0,
+                maxFrequency: 1180.0,
                 clarityThreshold: 0.42,
                 rmsDbThreshold: -56.0,
                 requireStableOnset: false
@@ -176,7 +176,7 @@ public final class AudioEngineManager {
             pitchTracker = RealtimePitchTracker(
                 frameSize: 2048,
                 minFrequency: 90.0,
-                maxFrequency: 1350.0,
+                maxFrequency: 1180.0,
                 clarityThreshold: 0.52,
                 rmsDbThreshold: baseGate,
                 requireStableOnset: true
@@ -191,6 +191,10 @@ public final class AudioEngineManager {
         let safeRate = max(0.5, min(1.5, playbackRate))
         accompanimentTimePitch.rate = safeRate
         vocalTimePitch.rate = safeRate
+        // 原调 1.0x 时直通旁路 TimePitch，消除约 120ms 缓冲延迟并保持零音质损耗！
+        let isIdentity = abs(pitchShiftSemitones) < 0.01 && abs(safeRate - 1.0) < 0.01
+        accompanimentTimePitch.bypass = isIdentity
+        vocalTimePitch.bypass = isIdentity
     }
 
     public func setABLoop(a: Double, b: Double, enabled: Bool) {
@@ -246,7 +250,7 @@ public final class AudioEngineManager {
         pitchTracker = RealtimePitchTracker(
             frameSize: 2048,
             minFrequency: minFreq,
-            maxFrequency: 1350.0,
+            maxFrequency: 1180.0,
             clarityThreshold: clarity,
             rmsDbThreshold: micGate,
             requireStableOnset: isSpeakerPlay
@@ -810,7 +814,8 @@ public final class AudioEngineManager {
                    let playerTime = self.accompanimentPlayer.playerTime(forNodeTime: nodeTime),
                    playerTime.sampleRate > 0,
                    playerTime.sampleTime >= 0 {
-                    let t = self.seekOffsetSec + Double(playerTime.sampleTime) / playerTime.sampleRate
+                    let tpLatency = self.accompanimentTimePitch.bypass ? 0.0 : self.accompanimentTimePitch.latency
+                    let t = self.seekOffsetSec + Double(playerTime.sampleTime) / playerTime.sampleRate - tpLatency
                     self.currentTime = max(0, min(self.songDuration, t))
                 } else if let start = self.playbackWallStart {
                     // 音频节点预热兜底时钟，保证进度条绝不会卡死在 0:00

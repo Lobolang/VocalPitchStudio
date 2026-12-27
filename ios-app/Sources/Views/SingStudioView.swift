@@ -344,22 +344,41 @@ struct SingStudioView: View {
         let now = isDraggingSlider ? sliderTime : audio.currentTime
         let phrases = analysis?.phrases ?? []
         let allNotes = phrases.flatMap(\.notes)
-        let inVocalPhrase = phrases.contains { now >= $0.startTime - 0.5 && now <= $0.endTime + 0.4 }
-        let nextPhrase = phrases.first { $0.startTime > now + 0.5 }
+        let inVocalPhrase = phrases.contains { now >= $0.startTime - 0.25 && now <= $0.endTime + 0.25 }
+        let nextPhrase = phrases.first { $0.startTime > now + 0.25 }
 
         VStack(spacing: 4) {
-            if let lrc = lyrics, !lrc.lines.isEmpty {
-                let activeIdx = lrc.activeLineIndex(at: now)
-                let firstUpcomingIdx = lrc.lines.firstIndex(where: { $0.time > now })
-                let showingIntro = !inVocalPhrase && audio.isRunning && (activeIdx == nil || (nextPhrase != nil && (nextPhrase!.startTime - now) > 1.2))
+            if let lrc = lyrics, !lrc.singingLines.isEmpty {
+                let displayLines = lrc.singingLines
+                // 正常 KTV 0.25s 视觉提前切行 + 严格单调递增，绝不回跳上一句、绝不晚一秒！
+                let switchTime = now + 0.25
+                let activeIdx = displayLines.lastIndex(where: { $0.time <= switchTime })
 
-                if showingIntro, let upIdx = firstUpcomingIdx {
-                    let upLine = lrc.lines[upIdx]
-                    let afterLine = (upIdx + 1 < lrc.lines.count) ? lrc.lines[upIdx + 1].text : ""
+                // 判断是否处于前奏（首句尚未开始）或长间奏即将进唱（上一句已唱完且下一句 <=3.5s 内进唱）
+                let upcomingCountdownIdx: Int? = {
+                    guard audio.isRunning else { return nil }
+                    if activeIdx == nil {
+                        return 0
+                    }
+                    if let cur = activeIdx, cur + 1 < displayLines.count {
+                        let curLine = displayLines[cur]
+                        let nextLine = displayLines[cur + 1]
+                        let gapToNext = nextLine.time - now
+                        let finishedCurrent = !inVocalPhrase && (now - curLine.time) > 2.2
+                        if finishedCurrent && gapToNext > 0.25 && gapToNext <= 3.5 {
+                            return cur + 1
+                        }
+                    }
+                    return nil
+                }()
+
+                if let upIdx = upcomingCountdownIdx {
+                    let upLine = displayLines[upIdx]
+                    let afterLine = (upIdx + 1 < displayLines.count) ? displayLines[upIdx + 1].text : ""
                     let rem = max(0.0, upLine.time - now)
                     HStack(spacing: 6) {
                         if rem <= 3.2 {
-                            let lit = Int(ceil(rem))
+                            let lit = max(1, min(3, Int(ceil(rem))))
                             HStack(spacing: 3) {
                                 ForEach(0..<3, id: \.self) { i in
                                     Circle()
@@ -383,10 +402,10 @@ struct SingStudioView: View {
                     }
                 } else {
                     let idx = activeIdx ?? 0
-                    let line = lrc.lines[idx]
+                    let line = displayLines[idx]
                     let lineStart = line.time
-                    let lineEnd = line.endTime ?? (idx + 1 < lrc.lines.count ? lrc.lines[idx + 1].time : (lineStart + 4.0))
-                    let nextLine = (idx + 1 < lrc.lines.count) ? lrc.lines[idx + 1].text : ""
+                    let lineEnd = line.endTime ?? (idx + 1 < displayLines.count ? displayLines[idx + 1].time : (lineStart + 4.0))
+                    let nextLine = (idx + 1 < displayLines.count) ? displayLines[idx + 1].text : ""
 
                     styledLyricText(
                         text: line.text.isEmpty ? "♪" : line.text,

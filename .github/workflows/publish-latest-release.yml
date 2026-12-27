@@ -78,15 +78,15 @@ jobs:
           source_json = {
               "name": "声乐小助手 自动更新源",
               "identifier": "com.vocalpitchstudio.sidestore",
-              "subtitle": "实时音高练声仪 · AI无痕人声分离 · 魅K六维唱功复盘",
+              "subtitle": "实时音高练声仪 · AI无痕人声分离 · 六维唱功复盘",
               "sourceURL": source_url,
               "apps": [
                   {
                       "name": "声乐小助手",
                       "bundleIdentifier": bundle_id,
                       "developerName": "Lobolang",
-                      "subtitle": "实时音高识别 · AI消原声K歌 · 魅K六维唱功复盘",
-                      "localizedDescription": "专为练声与K歌打造的纯端侧声乐训练软件：10ms低延迟实时音高仪、免费离线AI人声分离(Kim_Vocal_2)、在线搜歌一键下载带歌词分离、魅K同款六维评分(音准/节奏/感情/气息/吐字/技巧)与逐曲实测诊断。",
+                      "subtitle": "实时音高识别 · AI消原声K歌 · 六维唱功复盘",
+                      "localizedDescription": "专为练声与K歌打造的纯端侧声乐训练软件：10ms低延迟实时音高仪、免费离线AI人声分离(Kim_Vocal_2)、在线搜歌一键下载带歌词分离、1000分制六维唱功评分(音准/节奏/感情/气息/吐字/技巧)与逐曲实测诊断。",
                       "iconURL": icon_url,
                       "tintColor": "#F54D9E",
                       "category": "music",
@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：新增酷我国内直连音源(含周杰伦完整版320kbps+官方同步歌词)、扒唱精练(A-B区间慢放循环)、原唱气口/假声/强弱波浪/颤音/滑音转音自动标注，以及报告底部双引擎实验室(离线修音+Seed-VC音色替换含BGM)。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：修复精修制谱进度反馈、彻底解决歌词切行回跳延迟、升级整句音高+包络联合节奏对齐与自然颤音气息评估、抑制低音区倍频毛刺并优化假声词级标注。",
                               "minOSVersion": min_os
                           }
                       ],

@@ -9,6 +9,8 @@ public final class SongLibraryStore {
     public var reports: [VocalReport] = []
     public var isImporting: Bool = false
     public var importProgress: SeparationProgress = SeparationProgress(stage: "", fraction: 0)
+    public var refiningSongId: String?
+    public var statusMessage: String?
     public var errorMessage: String?
     public var audioStoreVersion: Int = 0
     public let aiModelManager = AIModelManager()
@@ -487,38 +489,61 @@ public final class SongLibraryStore {
         loadReports()
     }
 
-    /// 直接基于已分离好的 vocals.m4a + accompaniment.m4a 快速精修制谱（约 1.5 秒：升级 AI-VAD 去伴奏 Miss + 三段转音精细切分）
+    /// 直接基于已分离好的 vocals.m4a + accompaniment.m4a 快速精修制谱（约 1.5 秒：升级 AI-VAD 去伴奏 Miss + 三段转音精细切分 + 去倍频毛刺）
     @discardableResult
-    public func reanalyzeSongFromSeparatedStems(_ song: SongPackage) async -> ReferenceAnalysis? {
+    public func reanalyzeSongFromSeparatedStems(_ song: SongPackage, showUserFeedback: Bool = false) async -> ReferenceAnalysis? {
         let destDir = songDirectory(for: song.id)
         let vocURL = vocalsURL(for: song.id)
         let accURL = accompanimentURL(for: song.id)
         guard fm.fileExists(atPath: vocURL.path), fm.fileExists(atPath: accURL.path) else {
+            if showUserFeedback {
+                errorMessage = "未找到「\(song.title)」的分离音轨，请先点击「AI重分离」或重新导入。"
+            }
             return loadAnalysis(for: song.id)
+        }
+        if showUserFeedback {
+            refiningSongId = song.id
+            errorMessage = nil
+            statusMessage = "正在精修制谱「\(song.title)」…"
+        }
+        defer {
+            if showUserFeedback && refiningSongId == song.id {
+                refiningSongId = nil
+            }
         }
         let existingLrc = loadLyrics(for: song.id)
         let service = separationService
         let songId = song.id
         let title = song.title
         let mode = song.separationMode
-        let result = await Task.detached(priority: .userInitiated) {
-            try? service.reanalyzeFromSeparatedStems(
-                songId: songId,
-                title: title,
-                outputDirectory: destDir,
-                separationMode: mode,
-                lrc: existingLrc
-            )
-        }.value
-        if let updatedAnalysis = result {
+        do {
+            let updatedAnalysis = try await Task.detached(priority: .userInitiated) {
+                try service.reanalyzeFromSeparatedStems(
+                    songId: songId,
+                    title: title,
+                    outputDirectory: destDir,
+                    separationMode: mode,
+                    lrc: existingLrc
+                )
+            }.value
             var updatedPkg = song
             updatedPkg.estimatedKey = updatedAnalysis.estimatedKey
             updatedPkg.estimatedBpm = updatedAnalysis.estimatedBpm
             let metaURL = destDir.appendingPathComponent("meta.json")
             try? JSONEncoder().encode(updatedPkg).write(to: metaURL, options: .atomic)
             loadSongs()
+            if showUserFeedback {
+                let noteCount = updatedAnalysis.phrases.reduce(0) { $0 + $1.notes.count }
+                statusMessage = "✓ 「\(song.title)」精修完成：共 \(updatedAnalysis.phrases.count) 句 · \(noteCount) 个音符（\(updatedAnalysis.estimatedKey)）"
+            }
+            return updatedAnalysis
+        } catch {
+            if showUserFeedback {
+                statusMessage = nil
+                errorMessage = "精修制谱失败：\(error.localizedDescription)"
+            }
+            return nil
         }
-        return result
     }
 
     /// 为曲库中已有歌曲一键使用本地免费 AI 模型重新分离人声与纯伴奏

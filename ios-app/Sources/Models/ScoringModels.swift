@@ -1,6 +1,6 @@
 import Foundation
 
-/// 魅KTV 同款 6 维唱功能力得分 (0 - 100)：音准、节奏、感情、气息、吐字、技巧
+/// 6 维唱功能力得分 (0 - 100)：音准、节奏、感情、气息、吐字、技巧
 /// （完整度保留用于顶部展示与防漏唱兜底，并向后兼容旧版报告反序列化）
 public struct DimensionScores: Codable, Sendable, Hashable {
     public var pitch: Double            // 音准 (30%)
@@ -61,8 +61,8 @@ public struct DimensionScores: Codable, Sendable, Hashable {
         ]
     }
 
-    /// 魅K 1000分制六维实得分与满分明细（300 + 200 + 150 + 150 + 100 + 100 = 1000）
-    public var meiKBreakdown: [(label: String, points: Int, maxPoints: Int, score100: Double)] {
+    /// 1000 分制六维实得分与满分明细（300 + 200 + 150 + 150 + 100 + 100 = 1000）
+    public var scoreBreakdown1000: [(label: String, points: Int, maxPoints: Int, score100: Double)] {
         [
             ("音准", Int((pitch * 3.0).rounded()), 300, pitch),
             ("节奏", Int((rhythm * 2.0).rounded()), 200, rhythm),
@@ -74,7 +74,7 @@ public struct DimensionScores: Codable, Sendable, Hashable {
     }
 
     public var totalPoints1000Raw: Int {
-        meiKBreakdown.reduce(0) { $0 + $1.points }
+        scoreBreakdown1000.reduce(0) { $0 + $1.points }
     }
 }
 
@@ -368,7 +368,7 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
         self.diagnostics = diagnostics
     }
 
-    /// 魅K 1000分制总分（0–1000，与六维加权实得分完全对齐）
+    /// 1000 分制综合总分（0–1000，与六维加权实得分完全对齐）
     public var totalScore1000: Int {
         Int((totalScore * 10.0).rounded())
     }

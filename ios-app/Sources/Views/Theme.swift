@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 魅 KTV 暗黑霓虹玻璃态视觉主题
+/// 暗黑霓虹玻璃态 KTV 视觉主题
 enum KTVTheme {
     static let bgTop = Color(red: 0.09, green: 0.08, blue: 0.22)
     static let bgBottom = Color(red: 0.03, green: 0.05, blue: 0.09)

@@ -979,29 +979,42 @@ private fun CompactCenteredLyrics(
 ) {
     val phrases = analysis?.phrases.orEmpty()
     val allNotes = remember(analysis) { phrases.flatMap { it.notes } }
-    val inVocalPhrase = phrases.any { now in (it.startTime - 0.5)..(it.endTime + 0.4) }
-    val nextPhrase = phrases.firstOrNull { it.startTime > now + 0.5 }
+    val inVocalPhrase = phrases.any { now in (it.startTime - 0.25)..(it.endTime + 0.25) }
+    val nextPhrase = phrases.firstOrNull { it.startTime > now + 0.25 }
+    val displayLines = remember(lyrics) { lyrics?.singingLines().orEmpty() }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        if (lyrics != null && lyrics.lines.isNotEmpty()) {
-            val activeIdx = lyrics.activeLineIndex(now)
-            val upIdx = lyrics.lines.indexOfFirst { it.time > now }
-            val showingIntro = !inVocalPhrase && isRunning && (activeIdx == null || (nextPhrase != null && (nextPhrase.startTime - now) > 1.2))
+        if (displayLines.isNotEmpty()) {
+            val switchTime = now + 0.25
+            val activeIdx = displayLines.indexOfLast { it.time <= switchTime }.takeIf { it >= 0 }
+            val upcomingCountdownIdx: Int? = if (!isRunning) {
+                null
+            } else if (activeIdx == null) {
+                0
+            } else if (activeIdx + 1 < displayLines.size) {
+                val curLine = displayLines[activeIdx]
+                val nextLine = displayLines[activeIdx + 1]
+                val gapToNext = nextLine.time - now
+                val finishedCurrent = !inVocalPhrase && (now - curLine.time) > 2.2
+                if (finishedCurrent && gapToNext > 0.25 && gapToNext <= 3.5) activeIdx + 1 else null
+            } else {
+                null
+            }
 
-            if (showingIntro && upIdx >= 0) {
-                val upLine = lyrics.lines[upIdx]
-                val afterLine = lyrics.lines.getOrNull(upIdx + 1)?.text.orEmpty()
+            if (upcomingCountdownIdx != null) {
+                val upLine = displayLines[upcomingCountdownIdx]
+                val afterLine = displayLines.getOrNull(upcomingCountdownIdx + 1)?.text.orEmpty()
                 val rem = (upLine.time - now).coerceAtLeast(0.0)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     if (rem <= 3.2) {
-                        val lit = kotlin.math.ceil(rem).toInt()
+                        val lit = kotlin.math.ceil(rem).toInt().coerceIn(1, 3)
                         Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                             for (i in 0 until 3) {
                                 Box(
@@ -1036,10 +1049,10 @@ private fun CompactCenteredLyrics(
                 }
             } else {
                 val idx = activeIdx ?: 0
-                val line = lyrics.lines[idx]
+                val line = displayLines[idx]
                 val lineStart = line.time
-                val lineEnd = line.endTime ?: lyrics.lines.getOrNull(idx + 1)?.time ?: (lineStart + 4.0)
-                val nextText = lyrics.lines.getOrNull(idx + 1)?.text.orEmpty()
+                val lineEnd = line.endTime ?: displayLines.getOrNull(idx + 1)?.time ?: (lineStart + 4.0)
+                val nextText = displayLines.getOrNull(idx + 1)?.text.orEmpty()
 
                 val styled = remember(line.text, lineStart, lineEnd, showBreathCues, showExpressionCues, cueSheet) {
                     val segs = VocalCueAnalyzer.buildStyledLyricSegments(

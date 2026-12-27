@@ -1,4 +1,4 @@
-# VocalPitchStudio — iPhone 离线音高识别 & 魅 KTV 式多维唱功分析 App
+# VocalPitchStudio — 离线音高识别 & 多维唱功分析 App
 
 > **全套纯端侧离线架构**：支持实时歌唱音高识别、导入本地歌曲离线去伴奏并提取原唱音高轨、导入 `.lrc` 歌词同步滚动，以及 6 维唱功雷达图与逐句复盘。
 
@@ -22,7 +22,7 @@ VocalPitchStudio/
     │   ├── App/                  # 应用入口与 3 Tab 导航（练声仪 / 曲库K歌 / 历史报告）
     │   ├── Models/               # 与 Python 1:1 字段对齐的数据模型
     │   ├── Services/             # vDSP 实时音高、AVAudioEngine 防串音引擎、CoreML/DSP 双模式分离、6 维评分、LRC 解析
-    │   └── Views/                # 实时音高仪表盘、60/120fps 音高卷帘、LRC 同步、魅 KTV 6 维雷达图与逐句回放
+    │   └── Views/                # 实时音高仪表盘、60/120fps 音高卷帘、LRC 同步、6 维雷达图与逐句回放
     └── Tests/                    # XCTest 单元测试
 ```
 
@@ -53,7 +53,7 @@ cd VocalPitchStudio\algo-lab
 # 第一步：导入歌曲 -> 过滤背景音乐 -> 提取参考音高轨（可选附带 .lrc 歌词）
 .\.venv\Scripts\python.exe -m vocal_lab.cli analyze-song --song "D:\Music\song.wav" --lrc "D:\Music\song.lrc" --out .\my_song
 
-# 第二步：将你的清唱干声与参考轨对比，输出魅 KTV 风格 6 维唱功报告
+# 第二步：将你的清唱干声与参考轨对比，输出 6 维唱功报告
 .\.venv\Scripts\python.exe -m vocal_lab.cli score --reference .\my_song\reference_analysis.json --user-vocal "D:\Music\my_take.wav" --out .\my_report
 ```
 

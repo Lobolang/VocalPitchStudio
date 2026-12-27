@@ -44,7 +44,7 @@ import kotlin.math.tanh
  * - 人声能量比 + 同步歌词时段双重过滤纯前奏/间奏，背景音乐绝不生成跟唱音高条
  */
 object SongSeparationService {
-    const val CURRENT_ANALYSIS_VERSION = 2
+    const val CURRENT_ANALYSIS_VERSION = 3
     private const val N_FFT = 2048
     private const val HOP_SIZE = 512
 
@@ -917,7 +917,7 @@ object SongSeparationService {
         val tracker = RealtimePitchTracker(
             frameSize = frameSize,
             minFrequency = 65.0,
-            maxFrequency = 1500.0,
+            maxFrequency = 1200.0,
             clarityThreshold = if (isAiSeparated) 0.46 else 0.60,
             rmsDbThreshold = rmsDbThreshold
         )
@@ -964,8 +964,9 @@ object SongSeparationService {
 
         val hopSec = hopSamples.toDouble() / sampleRate.toDouble()
         val bridged = bridgeShortVoicedGaps(rawList, rmsDbThreshold)
+        val cleaned = cleanReferenceOctaveOutliers(bridged)
         val filtered = filterFramesWithAiVad(
-            frames = bridged,
+            frames = cleaned,
             vocalDominanceEnv = vocalDominanceEnv,
             envBlockSec = envBlockSec,
             duration = duration,
@@ -1011,6 +1012,45 @@ object SongSeparationService {
                 i = max(i + 1, j)
             } else {
                 i++
+            }
+        }
+        return out
+    }
+
+    /** 清理离线参考人声 F0 中偶发的二次谐波 (+12 半音) 或次谐波 (-12 半音) 跳变毛刺 */
+    fun cleanReferenceOctaveOutliers(frames: List<PitchFrame>): List<PitchFrame> {
+        val confidentMidis = frames
+            .mapNotNull { if (it.isVoiced && it.midi > 0.0 && it.confidence >= 0.70) it.midi else null }
+            .sorted()
+        if (confidentMidis.size < 20) return frames
+        val songMedian = confidentMidis[confidentMidis.size / 2]
+
+        val out = frames.toMutableList()
+        val n = out.size
+        for (i in 0 until n) {
+            val fr = out[i]
+            if (!fr.isVoiced || fr.midi <= 0.0) continue
+            val lo = max(0, i - 35)
+            val hi = min(n - 1, i + 35)
+            val neighbors = ArrayList<Double>(40)
+            for (j in lo..hi) {
+                if (j != i && out[j].isVoiced && out[j].midi > 0.0) neighbors.add(out[j].midi)
+            }
+            val localMed = if (neighbors.size >= 6) {
+                neighbors.sort()
+                neighbors[neighbors.size / 2]
+            } else {
+                songMedian
+            }
+            val diffLocal = fr.midi - localMed
+            if ((abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96) ||
+                (fr.midi > songMedian + 16.5 && abs((fr.midi - 12.0) - localMed) <= 4.0)
+            ) {
+                val fixedM = fr.midi - 12.0
+                out[i] = fr.copy(midi = fixedM, frequency = PitchMath.midiToFreq(fixedM))
+            } else if (abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songMedian + 14.0) {
+                val fixedM = fr.midi + 12.0
+                out[i] = fr.copy(midi = fixedM, frequency = PitchMath.midiToFreq(fixedM))
             }
         }
         return out

@@ -1,5 +1,5 @@
 """
-魅 KTV 式多维唱功评分引擎（与 iOS Swift VocalScoringEngine.swift 保持严格数学一致）：
+多维唱功评分引擎（与 iOS Swift VocalScoringEngine.swift 保持严格数学一致）：
 
 6 大维度权重：
 - 音准 (Pitch):            35%
@@ -444,7 +444,7 @@ def evaluate_performance(
     user_frames: List[PitchFrame],
     config: Optional[ScoringConfig] = None,
 ) -> VocalReport:
-    """运行完整的魅 KTV 式多维唱功评估，输出 6 维雷达图分数与逐句复盘报告。"""
+    """运行完整的多维唱功评估，输出 6 维雷达图分数与逐句复盘报告。"""
     cfg = config or ScoringConfig()
     hop = reference.hop_seconds if reference.hop_seconds > 0 else 0.01
     duration = max(reference.duration, 0.5)

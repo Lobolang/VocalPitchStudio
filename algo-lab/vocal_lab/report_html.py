@@ -1,5 +1,5 @@
 """
-生成魅 KTV 风格交互式离线 HTML 唱功诊断报告（零前端外部 CDN 依赖，双击即可在浏览器查看）：
+生成交互式离线 HTML 多维唱功诊断报告（零前端外部 CDN 依赖，双击即可在浏览器查看）：
 - 综合评级卡片 (SSS~C) + 声音画像标签
 - SVG 6 维唱功能力雷达图
 - SVG 双轨音高曲线对比图（参考原唱音高条 vs 你的实时音高轨迹）
@@ -215,7 +215,7 @@ def render_html_report(
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>{html.escape(report.title)} - 魅KTV式多维唱功报告</title>
+<title>{html.escape(report.title)} - 多维唱功报告</title>
 <style>
   body {{
     margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
@@ -267,7 +267,7 @@ def render_html_report(
 <div class="container">
   <div class="hero">
     <div>
-      <div style="color:#94a3b8;font-size:13px;">VocalPitchStudio · 魅KTV式多维唱功诊断报告</div>
+      <div style="color:#94a3b8;font-size:13px;">VocalPitchStudio · 多维唱功诊断报告</div>
       <h1 style="margin:6px 0 12px 0;font-size:26px;">{html.escape(report.title)}</h1>
       <div style="display:flex;align-items:baseline;">
         <span class="grade">{report.grade}</span>

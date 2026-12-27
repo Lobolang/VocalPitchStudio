@@ -14,7 +14,7 @@ import kotlin.math.sqrt
 class RealtimePitchTracker(
     val frameSize: Int = 2048,
     private val minFrequency: Double = 60.0,
-    private val maxFrequency: Double = 1350.0,
+    private val maxFrequency: Double = 1180.0,
     private val clarityThreshold: Double = 0.45,
     private val rmsDbThreshold: Double = -54.0,
     private val requireStableOnset: Boolean = false
@@ -68,12 +68,12 @@ class RealtimePitchTracker(
         }
 
         val prev = prevMidi
-        if (prev != null && unvoicedGap <= 8) {
+        if (prev != null && unvoicedGap <= 10) {
             val diff = frame.midi - prev
-            if (abs(diff - 12.0) < 1.3 && frame.confidence < 0.94) {
+            if (abs(diff - 12.0) < 1.4 && frame.confidence < 0.96) {
                 val fixed = frame.midi - 12.0
                 frame = frame.copy(midi = fixed, frequency = PitchMath.midiToFreq(fixed))
-            } else if (abs(diff + 12.0) < 1.3 && frame.confidence < 0.94) {
+            } else if (abs(diff + 12.0) < 1.4 && frame.confidence < 0.96) {
                 val fixed = frame.midi + 12.0
                 frame = frame.copy(midi = fixed, frequency = PitchMath.midiToFreq(fixed))
             }
@@ -198,10 +198,10 @@ class RealtimePitchTracker(
             return PitchFrame(timestamp, 0.0, 0.0, max(0.0, maxPeakVal), rmsDb, false)
         }
 
-        val cutoff = 0.80 * maxPeakVal
+        val cutoff = 0.88 * maxPeakVal
         val chosen = if (hintMidi != null) {
             keyMaxima.firstOrNull { peak ->
-                if (peak.second < 0.72 * maxPeakVal) return@firstOrNull false
+                if (peak.second < 0.78 * maxPeakVal) return@firstOrNull false
                 val f = sampleRate / peak.first.toDouble()
                 f in minFrequency..maxFrequency && abs(PitchMath.freqToMidi(f) - hintMidi) <= 3.0
             } ?: keyMaxima.firstOrNull { it.second >= cutoff } ?: keyMaxima.first()
@@ -216,8 +216,8 @@ class RealtimePitchTracker(
             return PitchFrame(timestamp, 0.0, 0.0, refinedClarity, rmsDb, false)
         }
         if (rmsDb < effectiveRmsGate) {
-            val highClarityReq = max(0.46, effectiveClarity - 0.02)
-            if (freq < 245.0 || refinedClarity < highClarityReq) {
+            val highClarityReq = max(0.54, effectiveClarity + 0.02)
+            if (freq < 245.0 || freq > 1050.0 || refinedClarity < highClarityReq) {
                 return PitchFrame(timestamp, 0.0, 0.0, refinedClarity, rmsDb, false)
             }
         }

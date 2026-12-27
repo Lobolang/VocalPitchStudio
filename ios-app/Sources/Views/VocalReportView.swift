@@ -15,10 +15,10 @@ private enum ReportTab: String, CaseIterable {
     case overview = "六维雷达与诊断"
 }
 
-/// 魅KTV 同款六维唱功诊断与全曲连续复盘页（v1.7）：
+/// 专业六维唱功诊断与全曲连续复盘页（v2.2）：
 /// - 「音高对比复盘」：全曲连续可点可拖 + 听我的 / 听原唱 / 我+原唱合听（延迟自动对齐）三模式实时秒切，
 ///   点击曲线窗口或拖动窗口直接定位连续播放，下方逐句列表作为快捷书签联动高亮。
-/// - 「六维雷达与诊断」：对齐魅K六维（音准/节奏/感情/气息/吐字/技巧）+ 公开评分公式弹窗
+/// - 「六维雷达与诊断」：六维（音准/节奏/感情/气息/吐字/技巧）+ 公开评分公式弹窗
 ///   + 分音区实测音准热力卡 + 节奏/尾音指标卡 + 逐曲实测诊断（每条支持一键跳回合听校准）。
 struct VocalReportView: View {
     let report: VocalReport
@@ -476,19 +476,19 @@ struct VocalReportView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Tab 2: 魅K同款 1000分制总分 + 六维雷达 + 逐曲实测数据驱动诊断（每条支持一键跳回合听！）
+    // MARK: - Tab 2: 1000分制总分 + 六维雷达 + 逐曲实测数据驱动诊断（每条支持一键跳回合听！）
     private var overviewScrollView: some View {
         let diag = report.diagnostics
-        let breakdown = report.dimensions.meiKBreakdown
+        let breakdown = report.dimensions.scoreBreakdown1000
 
         return ScrollView {
             VStack(spacing: 14) {
-                // 1. 魅K 1000分制大总分卡 + 声音画像 + 核心指标
+                // 1. 1000分制大总分卡 + 声音画像 + 核心指标
                 GlassCard {
                     VStack(spacing: 12) {
                         HStack(alignment: .center) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("魅K 综合唱功总分")
+                                Text("综合唱功总分")
                                     .font(.caption.bold())
                                     .foregroundStyle(.secondary)
                                 HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -534,7 +534,7 @@ struct VocalReportView: View {
                     }
                 }
 
-                // 2. 魅K同款六维雷达图 + 1000分制分项实得分条（各项相加直接等于总分）
+                // 2. 六维雷达图 + 1000分制分项实得分条（各项相加直接等于总分）
                 GlassCard {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("六维唱功能力雷达（满分 1000 分）")
@@ -1129,13 +1129,13 @@ struct VocalReportView: View {
     private var scoringFormulaSheet: some View {
         NavigationStack {
             List {
-                Section("魅K同款 1000 分制六维评分构成（六项实得分直加 = 总分）") {
-                    formulaRow("音准", "满分 300 分", "全局延迟自动对齐 + 男女跨八度适配 + 自然颤音容差，剔除起音瞬态毛刺后按句长加权。")
-                    formulaRow("节奏", "满分 200 分", "逐句测算实际进唱时刻与原唱的毫秒差（±60ms 满分，同步区分抢拍与拖拍）。")
+                Section("1000 分制六维评分构成（六项实得分直加 = 总分）") {
+                    formulaRow("音准", "满分 300 分", "全局延迟自动对齐 + 男女跨八度适配 + 自然颤音容差，剔除起音与倍频毛刺帧后按句长加权。")
+                    formulaRow("节奏", "满分 200 分", "基于整句音高与发声包络联合对齐测算进拍毫秒差（±95ms 满分，兼容抒情微弹性节奏，区分抢拍与拖拍）。")
                     formulaRow("感情", "满分 150 分", "60% 衡量你音量强弱起伏与原唱情感包络的相关度 + 40% 衡量整曲动态跨度 (dB)。")
-                    formulaRow("气息", "满分 150 分", "针对 ≥0.30s 长音测算中段音高漂移与尾段下落幅度，捕捉气短晃动与尾音泄气。")
+                    formulaRow("气息", "满分 150 分", "针对 ≥0.30s 长音抵消自然颤音后测算中段稳音度与尾段下落幅度，捕捉真气短晃动与尾音泄气。")
                     formulaRow("吐字", "满分 100 分", "40% 字头起音与音节分离度 + 35% 2–6kHz 唇齿咬字明亮度 + 25% 快词/句尾防吞字率。")
-                    formulaRow("技巧", "满分 100 分", "基础分 + 自然颤音 (4.4–7.6Hz) + 丝滑滑音/转音 + 有效音域跨度加分。")
+                    formulaRow("技巧", "满分 100 分", "基础分 + 人声乐句内自然颤音 (4.4–7.6Hz) + 丝滑滑音/转音 + 有效音域跨度加分。")
                 }
                 Section("评级标准与完整度说明") {
                     Text("SSS ≥ 950分 · SS ≥ 900分 · S ≥ 850分 · A ≥ 750分 · B ≥ 650分 · C < 650分。若有效开口率低于 30%，总分会自动按完成比例封顶防虚高。")

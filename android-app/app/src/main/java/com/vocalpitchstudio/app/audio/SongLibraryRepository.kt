@@ -41,6 +41,16 @@ class SongLibraryRepository(private val context: Context) {
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    private val _refiningSongId = MutableStateFlow<String?>(null)
+    val refiningSongId: StateFlow<String?> = _refiningSongId.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    fun clearStatusMessage() {
+        _statusMessage.value = null
+    }
+
     private val _audioStoreVersion = MutableStateFlow(0)
     val audioStoreVersion: StateFlow<Int> = _audioStoreVersion.asStateFlow()
 
@@ -305,22 +315,28 @@ class SongLibraryRepository(private val context: Context) {
         }
     }
 
-    suspend fun reanalyzeSongFromSeparatedStems(song: SongPackage): ReferenceAnalysis? = withContext(Dispatchers.IO) {
+    suspend fun reanalyzeSongFromSeparatedStems(song: SongPackage, showUserFeedback: Boolean = false): ReferenceAnalysis? = withContext(Dispatchers.IO) {
         val dir = songDir(song.id)
         if (!vocalsFile(song.id).exists() || !accompanimentFile(song.id).exists()) {
+            if (showUserFeedback) {
+                _errorMessage.value = "未找到「${song.title}」的分离音轨，请先点击「AI重分离」或重新导入。"
+            }
             return@withContext loadAnalysis(song.id)
         }
-        val existingLrc = loadLyrics(song.id)
-        val result = runCatching {
-            SongSeparationService.reanalyzeFromSeparatedStems(
+        if (showUserFeedback) {
+            _refiningSongId.value = song.id
+            _errorMessage.value = null
+            _statusMessage.value = "正在精修制谱「${song.title}」…"
+        }
+        try {
+            val existingLrc = loadLyrics(song.id)
+            val result = SongSeparationService.reanalyzeFromSeparatedStems(
                 songId = song.id,
                 title = song.title,
                 outputDir = dir,
                 separationMode = song.separationMode,
                 lrc = existingLrc
             )
-        }.getOrNull()
-        if (result != null) {
             File(dir, "reference_analysis.json").writeText(gson.toJson(result))
             val updatedPkg = song.copy(
                 estimatedKey = result.estimatedKey,
@@ -328,8 +344,22 @@ class SongLibraryRepository(private val context: Context) {
             )
             File(dir, "meta.json").writeText(gson.toJson(updatedPkg))
             reloadAll()
+            if (showUserFeedback) {
+                val noteCount = result.phrases.sumOf { it.notes.size }
+                _statusMessage.value = "✓ 「${song.title}」精修完成：共 ${result.phrases.size} 句 · $noteCount 个音符（${result.estimatedKey}）"
+            }
+            result
+        } catch (e: Throwable) {
+            if (showUserFeedback) {
+                _statusMessage.value = null
+                _errorMessage.value = "精修制谱失败：${e.message ?: e::class.java.simpleName}"
+            }
+            null
+        } finally {
+            if (showUserFeedback && _refiningSongId.value == song.id) {
+                _refiningSongId.value = null
+            }
         }
-        result
     }
 
     fun loadAnalysis(songId: String): ReferenceAnalysis? {

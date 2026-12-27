@@ -45,6 +45,37 @@ struct SongLibraryView: View {
                         .padding(.horizontal)
                     }
 
+                    if let status = library.statusMessage {
+                        HStack(spacing: 8) {
+                            if library.refiningSongId != nil {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                                    .tint(KTVTheme.neonCyan)
+                            }
+                            Text(status)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(library.refiningSongId != nil ? KTVTheme.neonCyan : KTVTheme.neonGreen)
+                            Spacer()
+                            if library.refiningSongId == nil {
+                                Button {
+                                    library.statusMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(
+                            (library.refiningSongId != nil ? KTVTheme.neonCyan : KTVTheme.neonGreen).opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .padding(.horizontal)
+                    }
+
                     if let err = library.errorMessage {
                         Text(err)
                             .font(.caption)
@@ -214,6 +245,7 @@ struct SongLibraryView: View {
                         .foregroundStyle(.white)
                         .clipShape(Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
 
                 HStack(spacing: 8) {
@@ -236,14 +268,27 @@ struct SongLibraryView: View {
                         }
                         .buttonStyle(.plain)
                     } else if (song.separationMode == "ai_mdx" || song.separationMode == "coreml_mdx") && !library.isImporting {
+                        let isRefiningThis = (library.refiningSongId == song.id)
                         Button {
-                            Task { _ = await library.reanalyzeSongFromSeparatedStems(song) }
+                            guard library.refiningSongId == nil else { return }
+                            Task { _ = await library.reanalyzeSongFromSeparatedStems(song, showUserFeedback: true) }
                         } label: {
-                            Text("精修制谱")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(KTVTheme.neonAmber)
+                            HStack(spacing: 4) {
+                                if isRefiningThis {
+                                    ProgressView()
+                                        .scaleEffect(0.65)
+                                        .tint(KTVTheme.neonAmber)
+                                }
+                                Text(isRefiningThis ? "精修中…" : "精修制谱")
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(KTVTheme.neonAmber)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(KTVTheme.neonAmber.opacity(0.14), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .disabled(library.refiningSongId != nil)
                     }
                     if !song.hasLyrics {
                         Button {

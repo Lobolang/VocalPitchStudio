@@ -92,11 +92,18 @@ object VocalCueAnalyzer {
         val strongRms = percentile(sortedRms, 0.82)
         val softRms = percentile(sortedRms, 0.25)
 
-        val sortedMidis = allNotes.map { it.midiPitch }.sorted()
-        val highPitchThreshold = max(62.0, percentile(sortedMidis, 0.70))
-        val peakMidi = percentile(sortedMidis, 0.98)
+        val rawMidis = allNotes.map { it.midiPitch }.sorted()
+        val songMedianMidi = percentile(rawMidis, 0.50)
+        val cleanMidis = rawMidis.filter { it <= songMedianMidi + 17.0 }
+        val effectiveMidis = if (cleanMidis.size >= 3) cleanMidis else rawMidis
+        val highPitchThreshold = max(64.0, percentile(effectiveMidis, 0.78))
+        val peakMidi = percentile(effectiveMidis, 0.96)
         val rmsSpread = max(4.0, strongRms - softRms)
-        val falsettoRmsCeiling = strongRms - max(2.8, rmsSpread * 0.42)
+        val falsettoRmsCeiling = min(medianRms - 1.8, strongRms - max(4.2, rmsSpread * 0.55))
+
+        val claritySamples = voicedFrames.mapNotNull { if (it.articulationClarity > 0.01) it.articulationClarity else null }.sorted()
+        val hasSpectralClarity = claritySamples.size >= 15
+        val medianClarity = if (hasSpectralClarity) percentile(claritySamples, 0.50) else 0.0
 
         // 1. 10Hz 底部原唱强弱包络
         val stepSec = 0.1
@@ -185,13 +192,24 @@ object VocalCueAnalyzer {
                 noteRms <= min(medianRms - 2.4, softRms + 0.8) -> VocalDynamicLevel.SOFT
                 else -> VocalDynamicLevel.MID
             }
-            val isFalsetto = note.midiPitch >= highPitchThreshold &&
-                (noteRms <= falsettoRmsCeiling || (dyn == VocalDynamicLevel.SOFT && noteRms <= medianRms - 1.5))
-            val hasVibrato = detectVibrato(seg, note.endTime - note.startTime)
+            val noteDur = note.endTime - note.startTime
+            val noteClarity = if (hasSpectralClarity && seg.isNotEmpty()) {
+                val cs = seg.mapNotNull { if (it.articulationClarity > 0.01) it.articulationClarity else null }.sorted()
+                if (cs.isEmpty()) medianClarity else cs[cs.size / 2]
+            } else 0.0
+            val spectralSupportsFalsetto = !hasSpectralClarity ||
+                noteClarity <= medianClarity * 0.98 ||
+                noteRms <= softRms + 0.5
+            val isFalsetto = noteDur >= 0.14 &&
+                note.midiPitch >= highPitchThreshold &&
+                note.midiPitch <= songMedianMidi + 17.0 &&
+                noteRms <= falsettoRmsCeiling &&
+                spectralSupportsFalsetto
+            val hasVibrato = detectVibrato(seg, noteDur)
             val key = VocalCueSheet.noteKey(note)
             val slide = if (runKeys.contains(key)) VocalSlideKind.RUN else detectSlide(seg, note.midiPitch)
             var isPeak = false
-            if (peakMidi > 0.0 && note.midiPitch >= peakMidi - 0.45 && (note.endTime - note.startTime) >= 0.18 && peakTagged < 4) {
+            if (peakMidi > 0.0 && note.midiPitch >= peakMidi - 0.45 && note.midiPitch <= peakMidi + 1.5 && noteDur >= 0.18 && peakTagged < 4) {
                 isPeak = true
                 peakTagged++
             }
@@ -283,10 +301,17 @@ object VocalCueAnalyzer {
     ): List<StyledLyricSegment> {
         val n = text.length
         if (n == 0) return emptyList()
-        val span = max(0.35, lineEnd - lineStart)
+        val lineNotes = notes.filter { it.endTime > lineStart - 0.20 && it.startTime < lineEnd }
+        val maxReasonableDur = max(3.5, n * 0.65 + 2.2)
+        val effStart = if (lineNotes.isNotEmpty()) min(lineStart, lineNotes.first().startTime) else lineStart
+        val effEnd = if (lineNotes.isNotEmpty()) {
+            min(lineEnd, max(lineNotes.first().endTime + 0.25, lineNotes.last().endTime))
+        } else {
+            min(lineEnd, lineStart + maxReasonableDur)
+        }
+        val span = max(0.35, effEnd - effStart)
 
         val charCues = Array(n) { LyricSegmentCue.NORMAL }
-        val lineNotes = notes.filter { it.endTime > lineStart && it.startTime < lineEnd }
         for (note in lineNotes) {
             val cue = cueSheet.noteCues[VocalCueSheet.noteKey(note)] ?: continue
             val mapped = when {
@@ -295,8 +320,8 @@ object VocalCueAnalyzer {
                 cue.dynamicLevel == VocalDynamicLevel.SOFT && cue.isLongSoft -> LyricSegmentCue.SOFT
                 else -> continue
             }
-            val f0 = ((note.startTime - lineStart) / span).coerceIn(0.0, 1.0)
-            val f1 = ((note.endTime - lineStart) / span).coerceIn(f0, 1.0)
+            val f0 = ((note.startTime - effStart) / span).coerceIn(0.0, 1.0)
+            val f1 = ((note.endTime - effStart) / span).coerceIn(f0, 1.0)
             val i0 = kotlin.math.floor(f0 * n).toInt().coerceIn(0, n - 1)
             val i1 = (ceil(f1 * n).toInt() - 1).coerceIn(i0, n - 1)
             for (idx in i0..i1) {
@@ -311,8 +336,8 @@ object VocalCueAnalyzer {
 
         val breathIndices = HashSet<Int>()
         for (b in cueSheet.breathPoints) {
-            if (b.time <= lineStart + 0.35 || b.time >= lineEnd - 0.35) continue
-            val frac = (b.time - lineStart) / span
+            if (b.time <= effStart + 0.35 || b.time >= effEnd - 0.35) continue
+            val frac = (b.time - effStart) / span
             var idx = (frac * n).roundToInt().coerceIn(1, n - 1)
             for (off in intArrayOf(-1, 0, 1, -2, 2)) {
                 val c = idx + off

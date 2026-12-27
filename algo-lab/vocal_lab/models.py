@@ -93,7 +93,7 @@ class PhraseEvaluation:
 
 @dataclass
 class DimensionScores:
-    """魅KTV式 6 维唱功雷达图得分（每项 0 - 100）。"""
+    """6 维唱功雷达图得分（每项 0 - 100）。"""
 
     pitch: float           # 音准 (35%)
     rhythm: float          # 节奏 (20%)

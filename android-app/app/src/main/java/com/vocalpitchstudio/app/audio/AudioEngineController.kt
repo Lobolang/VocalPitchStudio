@@ -547,7 +547,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 return RealtimePitchTracker(
                     frameSize = frameSize,
                     minFrequency = minFreq,
-                    maxFrequency = 1350.0,
+                    maxFrequency = 1180.0,
                     clarityThreshold = clarity,
                     rmsDbThreshold = gate,
                     requireStableOnset = isSpeaker

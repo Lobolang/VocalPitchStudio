@@ -128,17 +128,25 @@ public enum VocalCueAnalyzer {
         let voicedFrames = frames.filter { $0.isVoiced && $0.midi > 0 }
         guard !voicedFrames.isEmpty else { return .empty }
 
-        // 1. 统计全曲响度分布与音域分布
+        // 1. 统计全曲响度分布、音域分布与谐波明亮度分布（过滤偶发倍频离群音符）
         let sortedRms = voicedFrames.map(\.rmsDb).sorted()
         let medianRms = percentile(sortedRms, 0.50)
         let strongRms = percentile(sortedRms, 0.82)
         let softRms = percentile(sortedRms, 0.25)
 
-        let sortedMidis = allNotes.map(\.midiPitch).sorted()
-        let highPitchThreshold = max(62.0, percentile(sortedMidis, 0.70))
-        let peakMidi = percentile(sortedMidis, 0.98)
+        let rawMidis = allNotes.map(\.midiPitch).sorted()
+        let songMedianMidi = percentile(rawMidis, 0.50)
+        let cleanMidis = rawMidis.filter { $0 <= songMedianMidi + 17.0 }
+        let effectiveMidis = cleanMidis.count >= 3 ? cleanMidis : rawMidis
+        // 假声/轻混必须处于本曲真正的高音区（≥ E4 且位于全曲前 22% 音高）且显著轻于胸声中位与强推
+        let highPitchThreshold = max(64.0, percentile(effectiveMidis, 0.78))
+        let peakMidi = percentile(effectiveMidis, 0.96)
         let rmsSpread = max(4.0, strongRms - softRms)
-        let falsettoRmsCeiling = strongRms - max(2.8, rmsSpread * 0.42)
+        let falsettoRmsCeiling = min(medianRms - 1.8, strongRms - max(4.2, rmsSpread * 0.55))
+
+        let claritySamples = voicedFrames.compactMap { $0.articulationClarity > 0.01 ? $0.articulationClarity : nil }.sorted()
+        let hasSpectralClarity = claritySamples.count >= 15
+        let medianClarity = hasSpectralClarity ? percentile(claritySamples, 0.50) : 0.0
 
         // 2. 构建 10Hz 底部原唱强弱包络（直接映射 -54dB ... strongRms+4dB 到 0...1）
         let stepSec = 0.1
@@ -244,10 +252,23 @@ public enum VocalCueAnalyzer {
                 dyn = .mid
             }
 
-            let isFalsetto = note.midiPitch >= highPitchThreshold &&
-                (noteRms <= falsettoRmsCeiling || (dyn == .soft && noteRms <= medianRms - 1.5))
+            let noteDur = note.endTime - note.startTime
+            let noteClarity: Double = {
+                guard hasSpectralClarity, !seg.isEmpty else { return 0.0 }
+                let cs = seg.compactMap { $0.articulationClarity > 0.01 ? $0.articulationClarity : nil }.sorted()
+                return cs.isEmpty ? medianClarity : cs[cs.count / 2]
+            }()
+            // 结合高音区 + 轻声压 + 频谱泛音收敛（假声/气声高频金属泛音显著低于真声强混），避免把正常中强混声误标为假声！
+            let spectralSupportsFalsetto = !hasSpectralClarity
+                || noteClarity <= medianClarity * 0.98
+                || noteRms <= softRms + 0.5
+            let isFalsetto = noteDur >= 0.14
+                && note.midiPitch >= highPitchThreshold
+                && note.midiPitch <= songMedianMidi + 17.0
+                && noteRms <= falsettoRmsCeiling
+                && spectralSupportsFalsetto
 
-            let hasVibrato = detectVibrato(in: seg, duration: note.endTime - note.startTime)
+            let hasVibrato = detectVibrato(in: seg, duration: noteDur)
 
             let slideKind: VocalSlideKind
             if runNoteIds.contains(note.id) {
@@ -257,7 +278,7 @@ public enum VocalCueAnalyzer {
             }
 
             var isPeak = false
-            if peakMidi > 0 && note.midiPitch >= peakMidi - 0.45 && (note.endTime - note.startTime) >= 0.18 && peakTaggedCount < 4 {
+            if peakMidi > 0 && note.midiPitch >= peakMidi - 0.45 && note.midiPitch <= peakMidi + 1.5 && noteDur >= 0.18 && peakTaggedCount < 4 {
                 isPeak = true
                 peakTaggedCount += 1
             }
@@ -355,10 +376,21 @@ public enum VocalCueAnalyzer {
         let chars = Array(text)
         let n = chars.count
         guard n > 0 else { return [] }
-        let span = max(0.35, lineEnd - lineStart)
+        let lineNotes = notes.filter { $0.endTime > lineStart - 0.20 && $0.startTime < lineEnd }
+        // 若该句后接长达十几秒的间奏，用实际音符起止区间收紧映射窗口，确保假声/强推/气口精准落在对应字词上！
+        let maxReasonableDur = max(3.5, Double(n) * 0.65 + 2.2)
+        let effStart: Double
+        let effEnd: Double
+        if let firstN = lineNotes.first, let lastN = lineNotes.last {
+            effStart = min(lineStart, firstN.startTime)
+            effEnd = min(lineEnd, max(firstN.endTime + 0.25, lastN.endTime))
+        } else {
+            effStart = lineStart
+            effEnd = min(lineEnd, lineStart + maxReasonableDur)
+        }
+        let span = max(0.35, effEnd - effStart)
 
         var charCues = [LyricSegmentCue](repeating: .normal, count: n)
-        let lineNotes = notes.filter { $0.endTime > lineStart && $0.startTime < lineEnd }
         for note in lineNotes {
             guard let cue = cueSheet.noteCues[note.id] else { continue }
             let mapped: LyricSegmentCue
@@ -371,8 +403,8 @@ public enum VocalCueAnalyzer {
             } else {
                 continue
             }
-            let f0 = max(0.0, min(1.0, (note.startTime - lineStart) / span))
-            let f1 = max(f0, min(1.0, (note.endTime - lineStart) / span))
+            let f0 = max(0.0, min(1.0, (note.startTime - effStart) / span))
+            let f1 = max(f0, min(1.0, (note.endTime - effStart) / span))
             let i0 = max(0, min(n - 1, Int(floor(f0 * Double(n)))))
             let i1 = max(i0, min(n - 1, Int(ceil(f1 * Double(n))) - 1))
             for idx in i0...i1 {
@@ -386,8 +418,8 @@ public enum VocalCueAnalyzer {
         // 查找句中换气点（排除句首和句尾），优先吸附到附近空格处
         var breathInsertIndices = Set<Int>()
         for b in cueSheet.breathPoints {
-            guard b.time > lineStart + 0.35 && b.time < lineEnd - 0.35 else { continue }
-            let frac = (b.time - lineStart) / span
+            guard b.time > effStart + 0.35 && b.time < effEnd - 0.35 else { continue }
+            let frac = (b.time - effStart) / span
             var idx = max(1, min(n - 1, Int((frac * Double(n)).rounded())))
             for offset in [-1, 0, 1, -2, 2] {
                 let c = idx + offset

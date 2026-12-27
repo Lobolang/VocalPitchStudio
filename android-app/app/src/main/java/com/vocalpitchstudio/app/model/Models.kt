@@ -95,6 +95,24 @@ data class LRCLyrics(
     val offsetMs: Int = 0,
     val lines: List<LRCLine> = emptyList()
 ) {
+    companion object {
+        fun isMetadataLine(text: String): Boolean {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) return true
+            val low = trimmed.lowercase()
+            return low.startsWith("作词") || low.startsWith("作曲") || low.startsWith("编曲") ||
+                low.startsWith("制作") || low.startsWith("词：") || low.startsWith("曲：") ||
+                low.startsWith("词:") || low.startsWith("曲:") || low.startsWith("混音") ||
+                low.startsWith("和声") || low.startsWith("录音") || low.contains("纯音乐") ||
+                low.contains("间奏") || low == "music"
+        }
+    }
+
+    fun singingLines(): List<LRCLine> {
+        val filtered = lines.filter { !isMetadataLine(it.text) }
+        return if (filtered.isNotEmpty()) filtered else lines.filter { it.text.isNotBlank() }
+    }
+
     fun activeLineIndex(atTime: Double): Int? {
         if (lines.isEmpty()) return null
         var lo = 0
@@ -113,9 +131,20 @@ data class LRCLyrics(
     }
 
     fun lyricsInSpan(startTime: Double, endTime: Double): String {
-        return lines
-            .filter { it.text.isNotEmpty() && it.time >= startTime - 0.35 && it.time <= endTime + 0.15 }
-            .joinToString(" / ") { it.text }
+        val pool = singingLines()
+        val matched = pool.filter { it.time >= startTime - 0.35 && it.time <= endTime + 0.15 }
+        if (matched.isNotEmpty()) {
+            return matched.joinToString(" / ") { it.text }
+        }
+        val mid = 0.5 * (startTime + endTime)
+        for (i in pool.indices) {
+            val line = pool[i]
+            val nextStart = line.endTime ?: pool.getOrNull(i + 1)?.time ?: (line.time + 9.0)
+            if (mid >= line.time - 0.25 && mid <= kotlin.math.min(nextStart + 0.15, line.time + 10.0)) {
+                return line.text
+            }
+        }
+        return ""
     }
 }
 
@@ -140,21 +169,21 @@ data class DimensionScores(
         "技巧" to techniques
     )
 
-    /** 魅K 1000分制六维实得分与满分明细（300 + 200 + 150 + 150 + 100 + 100 = 1000） */
-    fun meiKBreakdown(): List<MeiKDimItem> = listOf(
-        MeiKDimItem("音准", (pitch * 3.0).roundToInt(), 300, pitch),
-        MeiKDimItem("节奏", (rhythm * 2.0).roundToInt(), 200, rhythm),
-        MeiKDimItem("感情", (expression * 1.5).roundToInt(), 150, expression),
-        MeiKDimItem("气息", (breathStability * 1.5).roundToInt(), 150, breathStability),
-        MeiKDimItem("吐字", effectiveArticulation.roundToInt(), 100, effectiveArticulation),
-        MeiKDimItem("技巧", techniques.roundToInt(), 100, techniques)
+    /** 1000 分制六维实得分与满分明细（300 + 200 + 150 + 150 + 100 + 100 = 1000） */
+    fun scoreBreakdown1000(): List<ScoreDimItem> = listOf(
+        ScoreDimItem("音准", (pitch * 3.0).roundToInt(), 300, pitch),
+        ScoreDimItem("节奏", (rhythm * 2.0).roundToInt(), 200, rhythm),
+        ScoreDimItem("感情", (expression * 1.5).roundToInt(), 150, expression),
+        ScoreDimItem("气息", (breathStability * 1.5).roundToInt(), 150, breathStability),
+        ScoreDimItem("吐字", effectiveArticulation.roundToInt(), 100, effectiveArticulation),
+        ScoreDimItem("技巧", techniques.roundToInt(), 100, techniques)
     )
 
     val totalPoints1000Raw: Int
-        get() = meiKBreakdown().sumOf { it.points }
+        get() = scoreBreakdown1000().sumOf { it.points }
 }
 
-data class MeiKDimItem(
+data class ScoreDimItem(
     val label: String,
     val points: Int,
     val maxPoints: Int,
@@ -242,7 +271,7 @@ data class VocalReport(
     val userFrames: List<PitchFrame> = emptyList(),
     val diagnostics: PerformanceDiagnostics? = null
 ) {
-    /** 魅K 1000分制总分（0–1000，与六维实得分相加完全一致） */
+    /** 1000 分制综合总分（0–1000，与六维实得分相加完全一致） */
     val totalScore1000: Int
         get() = (totalScore * 10.0).roundToInt()
 }

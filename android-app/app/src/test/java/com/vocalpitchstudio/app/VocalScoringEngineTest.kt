@@ -134,4 +134,100 @@ class VocalScoringEngineTest {
         assertEquals("王力宏", directItems[0].artist)
         assertEquals("25642214", directItems[0].urlId)
     }
+
+    @Test
+    fun testOriginalVocalWithBleedAndHarmonicSpikesScoresOver940() {
+        val hop = 0.01
+        val duration = 12.0
+        val count = (duration / hop).toInt()
+        val lagSec = 0.16
+
+        val refFrames = ArrayList<PitchFrame>(count)
+        val userFrames = ArrayList<PitchFrame>(count)
+        for (i in 0 until count) {
+            val t = i * hop
+            val targetMidi: Double?
+            val targetDb: Double
+            when {
+                t in 1.2..3.6 -> {
+                    targetMidi = if (t < 2.2) 50.0 else 54.0
+                    targetDb = -18.0
+                }
+                t in 4.4..7.0 -> {
+                    val base = if (t < 5.6) 57.0 else 61.0
+                    val vib = if (t >= 5.8) 0.40 * sin(2.0 * PI * 5.5 * t) else 0.0
+                    targetMidi = base + vib
+                    targetDb = -15.0
+                }
+                t in 8.0..10.6 -> {
+                    val base = if (t < 9.2) 64.0 else 66.0
+                    val vib = if (t >= 9.3) 0.45 * sin(2.0 * PI * 5.6 * t) else 0.0
+                    targetMidi = base + vib
+                    targetDb = -12.0
+                }
+                else -> {
+                    targetMidi = null
+                    targetDb = -72.0
+                }
+            }
+            if (targetMidi != null) {
+                refFrames.add(PitchFrame(t, PitchMath.midiToFreq(targetMidi), targetMidi, 0.94, targetDb, true, 0.68))
+                val isSpike = (targetMidi < 55.0) && (i % 20 == 0)
+                val um = if (isSpike) targetMidi + 12.0 else targetMidi
+                userFrames.add(PitchFrame(t + lagSec, PitchMath.midiToFreq(um), um, 0.91, targetDb, true, 0.72))
+            } else {
+                refFrames.add(PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false))
+                val isPreBleed = (t in 4.0..4.38) || (t in 7.6..7.98)
+                val isViolin = t in 0.2..0.9
+                when {
+                    isViolin -> userFrames.add(PitchFrame(t + lagSec, PitchMath.midiToFreq(83.0), 83.0, 0.80, -26.0, true))
+                    isPreBleed -> userFrames.add(PitchFrame(t + lagSec, PitchMath.midiToFreq(60.0), 60.0, 0.72, -28.0, true))
+                    else -> userFrames.add(PitchFrame(t + lagSec, 0.0, 0.0, 0.0, -80.0, false))
+                }
+            }
+        }
+
+        val phrases = SongSeparationService.segmentPhrases(refFrames, hop)
+        val ref = ReferenceAnalysis("orig-bench", "原唱基准回归", duration, 44100, hop, 76.0, "D Major", "ai_mdx", refFrames, phrases, SongSeparationService.CURRENT_ANALYSIS_VERSION)
+        val report = VocalScoringEngine.evaluatePerformance(ref, userFrames)
+
+        assertTrue("Expected >= 940, got ${report.totalScore1000}", report.totalScore1000 >= 940)
+        assertTrue("Expected rhythm >= 95, got ${report.dimensions.rhythm}", report.dimensions.rhythm >= 95.0)
+        assertTrue("Expected breath >= 92, got ${report.dimensions.breathStability}", report.dimensions.breathStability >= 92.0)
+        assertTrue("Expected highestNote != B5, got ${report.highestNote}", report.highestNote != "B5")
+        val lowReg = report.diagnostics?.registers?.firstOrNull()
+        if (lowReg != null) {
+            assertTrue("Expected low register bias < 15c, got ${lowReg.signedCentBias}", abs(lowReg.signedCentBias) < 15.0)
+        }
+        report.diagnostics?.items?.forEach { item ->
+            assertTrue("Duplicate phrase label found: ${item.body}", !item.body.contains("句 第"))
+        }
+    }
+
+    @Test
+    fun testMpmResistsSecondHarmonicAndReferenceCleanerRemovesOctaveSpike() {
+        val sr = 44_100.0
+        val f0 = 146.83
+        val samples = FloatArray(2048) { i ->
+            val phase = 2.0 * PI * f0 * i / sr
+            (0.35 * sin(phase) + 0.65 * sin(2.0 * phase) + 0.20 * sin(3.0 * phase)).toFloat()
+        }
+        val tracker = RealtimePitchTracker(frameSize = 2048)
+        val fr = tracker.detectSingleFrame(samples, sr, 0.0)
+        assertTrue(fr.isVoiced)
+        val centsErr = abs(1200.0 * log2(fr.frequency / f0))
+        assertTrue("Expected fundamental D3, got centsErr=$centsErr", centsErr < 25.0)
+
+        val spiked = List(60) { k ->
+            val m = if (k == 25 || k == 26) 72.0 else 60.0
+            PitchFrame(k * 0.01, PitchMath.midiToFreq(m), m, 0.85, -16.0, true)
+        }
+        val cleaned = SongSeparationService.cleanReferenceOctaveOutliers(spiked)
+        assertEquals(60.0, cleaned[25].midi, 0.2)
+        assertEquals(60.0, cleaned[26].midi, 0.2)
+
+        val lrc = LRCParser.parse("[00:00.00]作词：测试\n[00:10.00]假如爱有天意 终究会在一起\n[00:18.00]下一句歌词")
+        assertEquals(2, lrc.singingLines().size)
+        assertEquals("假如爱有天意 终究会在一起", lrc.lyricsInSpan(13.0, 16.0))
+    }
 }

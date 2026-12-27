@@ -221,7 +221,7 @@ def cmd_demo_synthetic(args: argparse.Namespace) -> None:
         json.dumps(ref.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    print("[4/4] 提取用户音高并运行魅KTV式 6 维唱功评估...")
+    print("[4/4] 提取用户音高并运行 6 维唱功评估...")
     user_frames = extract_pitch_track(user_take, sample_rate=sr, hop_size=int(round(sr * ref.hop_seconds)))
     report = evaluate_performance(ref, user_frames)
     (out_dir / "report.json").write_text(

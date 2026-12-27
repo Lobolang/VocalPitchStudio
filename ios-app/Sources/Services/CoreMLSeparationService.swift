@@ -18,7 +18,7 @@ public struct SeparationProgress: Sendable {
 /// - 零模型 DSP 降级模式：在尚未导入 CoreML 模型包时，自动使用 vDSP 频域 STFT 中置人声软掩码分离
 ///   + 高精度多帧 MPM F0 提取，确保项目在 Xcode 中零依赖立即可编译实测全流程！
 public final class CoreMLSeparationService: Sendable {
-    public static let currentAnalysisVersion: Int = 2
+    public static let currentAnalysisVersion: Int = 3
 
     private let targetSampleRate: Double = 44_100
     private let nFFT: Int = 2048
@@ -88,11 +88,11 @@ public final class CoreMLSeparationService: Sendable {
         if let f0Model = loadOptionalCoreMLModel(named: "PitchExtractor_SwiftF0") {
             frames = extractF0WithCoreML(mono: monoVocal, sampleRate: sampleRate, hopSamples: f0Hop, rmsDbThreshold: adaptiveRmsDb, model: f0Model)
         } else {
-            // AI 纯人声轨底噪极低：放宽清晰度至 0.46、高频至 1500Hz，强混撕裂高音/快转音/柔假声不断裂！
+            // AI 纯人声轨底噪极低：放宽清晰度至 0.46、高频上限 1200Hz（覆盖至 D6 避免超高频乐器/谐波串扰）
             let tracker = RealtimePitchTracker(
                 frameSize: 2048,
                 minFrequency: 65.0,
-                maxFrequency: 1500.0,
+                maxFrequency: 1200.0,
                 clarityThreshold: isAiSeparated ? 0.46 : 0.60,
                 rmsDbThreshold: adaptiveRmsDb
             )
@@ -101,6 +101,8 @@ public final class CoreMLSeparationService: Sendable {
 
         // 桥接高潮强混/嘶哑音中的 1–3 帧微断帧，避免高音长音/转音中途被砍断
         frames = Self.bridgeShortVoicedGaps(frames: frames, adaptiveRmsDb: adaptiveRmsDb)
+        // 清理离线参考轨中偶发的 +12 / -12 半音倍频跳变毛刺，防止乐谱出现幽灵 B5/C6 高音条
+        frames = Self.cleanReferenceOctaveOutliers(frames: frames)
 
         // AI-VAD：严格过滤无歌词纯背景音乐/乐器独奏，同时完整保留真假声与高潮长拖音
         let songDuration = Double(monoVocal.count) / sampleRate
@@ -1154,6 +1156,63 @@ public final class CoreMLSeparationService: Sendable {
                 i = max(i + 1, j)
             } else {
                 i += 1
+            }
+        }
+        return out
+    }
+
+    /// 清理离线参考人声 F0 中偶发的二次谐波 (+12 半音) 或次谐波 (-12 半音) 跳变毛刺
+    public static func cleanReferenceOctaveOutliers(frames: [PitchFrame]) -> [PitchFrame] {
+        let confidentMidis = frames.compactMap { ($0.isVoiced && $0.midi > 0 && $0.confidence >= 0.70) ? $0.midi : nil }.sorted()
+        guard confidentMidis.count >= 20 else { return frames }
+        let songMedian = confidentMidis[confidentMidis.count / 2]
+
+        var out = frames
+        let n = out.count
+        for i in 0..<n {
+            let fr = out[i]
+            guard fr.isVoiced && fr.midi > 0 else { continue }
+            // 收集 ±35 帧（±0.35s）内的高置信度近邻中位数
+            let lo = max(0, i - 35)
+            let hi = min(n - 1, i + 35)
+            var neighbors: [Double] = []
+            neighbors.reserveCapacity(40)
+            for j in lo...hi where j != i && out[j].isVoiced && out[j].midi > 0 {
+                neighbors.append(out[j].midi)
+            }
+            let localMed: Double
+            if neighbors.count >= 6 {
+                neighbors.sort()
+                localMed = neighbors[neighbors.count / 2]
+            } else {
+                localMed = songMedian
+            }
+
+            let diffLocal = fr.midi - localMed
+            // 明显 +12 半音倍频跳变（或整曲中位之上 >16 半音而降八度后落回正常音域）
+            if (abs(diffLocal - 12.0) <= 1.6 && fr.confidence < 0.96)
+                || (fr.midi > songMedian + 16.5 && abs((fr.midi - 12.0) - localMed) <= 4.0) {
+                let fixedM = fr.midi - 12.0
+                out[i] = PitchFrame(
+                    time: fr.time,
+                    frequency: PitchMath.midiToFreq(fixedM),
+                    midi: fixedM,
+                    confidence: fr.confidence,
+                    rmsDb: fr.rmsDb,
+                    isVoiced: true,
+                    articulationClarity: fr.articulationClarity
+                )
+            } else if abs(diffLocal + 12.0) <= 1.6 && fr.confidence < 0.94 && (fr.midi + 12.0) <= songMedian + 14.0 {
+                let fixedM = fr.midi + 12.0
+                out[i] = PitchFrame(
+                    time: fr.time,
+                    frequency: PitchMath.midiToFreq(fixedM),
+                    midi: fixedM,
+                    confidence: fr.confidence,
+                    rmsDb: fr.rmsDb,
+                    isVoiced: true,
+                    articulationClarity: fr.articulationClarity
+                )
             }
         }
         return out
