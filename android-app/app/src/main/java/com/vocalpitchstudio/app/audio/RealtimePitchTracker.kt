@@ -16,7 +16,8 @@ class RealtimePitchTracker(
     private val minFrequency: Double = 60.0,
     private val maxFrequency: Double = 1350.0,
     private val clarityThreshold: Double = 0.45,
-    private val rmsDbThreshold: Double = -54.0
+    private val rmsDbThreshold: Double = -54.0,
+    private val requireStableOnset: Boolean = false
 ) {
     private val fftLength: Int = run {
         var n = 1
@@ -25,32 +26,45 @@ class RealtimePitchTracker(
     }
 
     private var prevMidi: Double? = null
+    private var pendingOnsetMidi: Double? = null
     private var unvoicedGap: Int = 0
     private val recentMidis = ArrayDeque<Double>(4)
 
     fun resetState() {
         prevMidi = null
+        pendingOnsetMidi = null
         unvoicedGap = 0
         recentMidis.clear()
     }
 
     fun processRealtimeFrame(samples: FloatArray, sampleRate: Double, timestamp: Double): PitchFrame {
-        val isContinuing = prevMidi != null && unvoicedGap <= 10
+        val isContinuing = prevMidi != null && unvoicedGap <= 8
         var frame = detectSingleFrame(
             samples = samples,
             sampleRate = sampleRate,
             timestamp = timestamp,
-            hintMidi = if (isContinuing) prevMidi else null,
-            clarityBonus = if (isContinuing) -0.11 else 0.0,
-            rmsBonusDb = if (isContinuing) -7.0 else 0.0
+            hintMidi = if (isContinuing) prevMidi else pendingOnsetMidi,
+            clarityBonus = if (isContinuing) -0.12 else 0.0,
+            rmsBonusDb = if (isContinuing) -6.0 else 0.0
         )
         if (!frame.isVoiced || frame.midi <= 0.0) {
             unvoicedGap += 1
+            if (unvoicedGap > 3) pendingOnsetMidi = null
             if (unvoicedGap > 12) {
                 prevMidi = null
                 recentMidis.clear()
             }
             return frame
+        }
+
+        if (requireStableOnset && prevMidi == null) {
+            val pend = pendingOnsetMidi
+            if (pend != null && abs(frame.midi - pend) <= 2.2) {
+                pendingOnsetMidi = null
+            } else {
+                pendingOnsetMidi = frame.midi
+                return PitchFrame(timestamp, 0.0, 0.0, frame.confidence, frame.rmsDb, false)
+            }
         }
 
         val prev = prevMidi
@@ -109,7 +123,8 @@ class RealtimePitchTracker(
 
         val rmsDb = 20.0 * log10(sqrt(runningSq / n + 1e-12) + 1e-12)
         val effectiveRmsGate = rmsDbThreshold + rmsBonusDb
-        if (rmsDb < effectiveRmsGate || runningSq < 1e-9) {
+        val highVoiceProbeGate = max(-58.0, effectiveRmsGate - 10.0)
+        if (rmsDb < highVoiceProbeGate || runningSq < 1e-9) {
             return PitchFrame(timestamp, 0.0, 0.0, 0.0, rmsDb, false)
         }
 
@@ -199,6 +214,12 @@ class RealtimePitchTracker(
         val freq = sampleRate / refinedTau
         if (freq < minFrequency || freq > maxFrequency) {
             return PitchFrame(timestamp, 0.0, 0.0, refinedClarity, rmsDb, false)
+        }
+        if (rmsDb < effectiveRmsGate) {
+            val highClarityReq = max(0.46, effectiveClarity - 0.02)
+            if (freq < 245.0 || refinedClarity < highClarityReq) {
+                return PitchFrame(timestamp, 0.0, 0.0, refinedClarity, rmsDb, false)
+            }
         }
 
         val midi = PitchMath.freqToMidi(freq)

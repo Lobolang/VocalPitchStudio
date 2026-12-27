@@ -150,4 +150,35 @@ class VocalCueAnalyzerTest {
         assertTrue(segs.any { it.cue == com.vocalpitchstudio.app.audio.LyricSegmentCue.STRONG })
         assertTrue(segs.any { it.cue == com.vocalpitchstudio.app.audio.LyricSegmentCue.BREATH })
     }
+
+    @Test
+    fun speakerModeCapturesSoftC5AndRejectsChaoticBleed() {
+        val sr = 44_100.0
+        val tracker = com.vocalpitchstudio.app.audio.RealtimePitchTracker(
+            frameSize = 2048,
+            minFrequency = 90.0,
+            maxFrequency = 1350.0,
+            clarityThreshold = 0.52,
+            rmsDbThreshold = -35.0,
+            requireStableOnset = true
+        )
+        val ampSoft = (Math.pow(10.0, -42.0 / 20.0) * 1.414).toFloat()
+        val soft = FloatArray(2048) { i -> (ampSoft * sin(2.0 * PI * 523.25 * i / sr)).toFloat() }
+        tracker.processRealtimeFrame(soft, sr, 0.01)
+        val f2 = tracker.processRealtimeFrame(soft, sr, 0.02)
+        val f3 = tracker.processRealtimeFrame(soft, sr, 0.03)
+        assertTrue(f2.isVoiced || f3.isVoiced)
+        val midi = if (f3.isVoiced) f3.midi else f2.midi
+        assertEquals(72.0, midi, 0.5)
+
+        tracker.resetState()
+        val ampBleed = (Math.pow(10.0, -32.0 / 20.0) * 1.414).toFloat()
+        val freqs = doubleArrayOf(130.0, 290.0, 150.0, 410.0)
+        var emitted = 0
+        freqs.forEachIndexed { idx, freq ->
+            val buf = FloatArray(2048) { i -> (ampBleed * sin(2.0 * PI * freq * i / sr)).toFloat() }
+            if (tracker.processRealtimeFrame(buf, sr, 1.0 + idx * 0.01).isVoiced) emitted++
+        }
+        assertEquals(0, emitted)
+    }
 }

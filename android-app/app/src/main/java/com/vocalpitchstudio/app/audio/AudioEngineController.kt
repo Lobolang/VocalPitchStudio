@@ -540,16 +540,17 @@ class AudioEngineController(private val cacheDir: File? = null) {
                     )
                 } else 0f
                 val isSpeaker = _routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value
-                // 外放防串音：拦掉 95Hz 以下喇叭低音鼓 + 提高清晰度与动态响度门限，不唱绝不乱跳线！
-                val gate = if (isSpeaker) (-34.0 + outVol * 13.0) else -54.0
-                val clarity = if (isSpeaker) 0.60 else 0.44
-                val minFreq = if (isSpeaker) 95.0 else 60.0
+                // 配合 2 帧音高锁定防乱跳 + C4-C6 轻声高音 -10dB 专项放行：外放不串音，轻唱高音也能稳收！
+                val gate = if (isSpeaker) (-41.0 + outVol * 7.0) else -56.0
+                val clarity = if (isSpeaker) 0.52 else 0.42
+                val minFreq = if (isSpeaker) 90.0 else 60.0
                 return RealtimePitchTracker(
                     frameSize = frameSize,
                     minFrequency = minFreq,
                     maxFrequency = 1350.0,
                     clarityThreshold = clarity,
-                    rmsDbThreshold = gate
+                    rmsDbThreshold = gate,
+                    requireStableOnset = isSpeaker
                 )
             }
 

@@ -218,4 +218,42 @@ final class VocalCueAnalyzerTests: XCTestCase {
         XCTAssertTrue(segs.contains { $0.cue == .strong })
         XCTAssertTrue(segs.contains { $0.cue == .breath })
     }
+
+    func testSpeakerModeCapturesSoftC5AndRejectsChaoticBleed() {
+        let sr = 48_000.0
+        let tracker = RealtimePitchTracker(
+            frameSize: 2048,
+            minFrequency: 90.0,
+            maxFrequency: 1350.0,
+            clarityThreshold: 0.52,
+            rmsDbThreshold: -35.0,
+            requireStableOnset: true
+        )
+
+        // 1. 轻声 C5 (523.25Hz) 仅 -42 dBFS（低于 -35 dB 主门限 7 dB），连续 3 帧应稳稳捕捉！
+        let ampSoftC5: Float = Float(pow(10.0, -42.0 / 20.0)) * 1.414
+        var softFrame = [Float](repeating: 0, count: 2048)
+        for i in 0..<2048 {
+            softFrame[i] = ampSoftC5 * Float(sin(2.0 * .pi * 523.25 * Double(i) / sr))
+        }
+        _ = tracker.processRealtimeFrame(samples: softFrame, sampleRate: sr, timestamp: 0.01)
+        let f2 = tracker.processRealtimeFrame(samples: softFrame, sampleRate: sr, timestamp: 0.02)
+        let f3 = tracker.processRealtimeFrame(samples: softFrame, sampleRate: sr, timestamp: 0.03)
+        XCTAssertTrue(f2.isVoiced || f3.isVoiced, "轻声 C5 高音应被稳稳捕捉")
+        let detectedMidi = f3.isVoiced ? f3.midi : f2.midi
+        XCTAssertEqual(detectedMidi, 72.0, accuracy: 0.5)
+
+        // 2. 外放串音单帧随机跳频尖刺（连续帧间隔 > 5 半音）应被 2 帧锁定过滤掉！
+        tracker.resetState()
+        let ampBleed: Float = Float(pow(10.0, -32.0 / 20.0)) * 1.414
+        let randomFreqs = [130.0, 290.0, 150.0, 410.0]
+        var emittedCount = 0
+        for (idx, freq) in randomFreqs.enumerated() {
+            var buf = [Float](repeating: 0, count: 2048)
+            for i in 0..<2048 { buf[i] = ampBleed * Float(sin(2.0 * .pi * freq * Double(i) / sr)) }
+            let fr = tracker.processRealtimeFrame(samples: buf, sampleRate: sr, timestamp: 1.0 + Double(idx) * 0.01)
+            if fr.isVoiced { emittedCount += 1 }
+        }
+        XCTAssertEqual(emittedCount, 0, "外放乱跳串音应被全部拦截")
+    }
 }

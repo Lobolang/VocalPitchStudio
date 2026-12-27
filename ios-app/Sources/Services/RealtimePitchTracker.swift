@@ -10,6 +10,7 @@ public final class RealtimePitchTracker {
     public let maxFrequency: Double
     public let clarityThreshold: Double
     public let rmsDbThreshold: Double
+    public let requireStableOnset: Bool
 
     private let fftLength: Int
     private let log2n: vDSP_Length
@@ -17,6 +18,7 @@ public final class RealtimePitchTracker {
 
     // 状态平滑缓存（实时流模式）
     private var prevMidi: Double?
+    private var pendingOnsetMidi: Double?
     private var unvoicedGap: Int = 0
     private var recentMidis: [Double] = []
 
@@ -25,13 +27,15 @@ public final class RealtimePitchTracker {
         minFrequency: Double = 60.0,
         maxFrequency: Double = 1350.0,
         clarityThreshold: Double = 0.45,
-        rmsDbThreshold: Double = -54.0
+        rmsDbThreshold: Double = -54.0,
+        requireStableOnset: Bool = false
     ) {
         self.frameSize = frameSize
         self.minFrequency = minFrequency
         self.maxFrequency = maxFrequency
         self.clarityThreshold = clarityThreshold
         self.rmsDbThreshold = rmsDbThreshold
+        self.requireStableOnset = requireStableOnset
 
         var n = 1
         var log2Val: vDSP_Length = 0
@@ -50,11 +54,14 @@ public final class RealtimePitchTracker {
 
     public func resetState() {
         prevMidi = nil
+        pendingOnsetMidi = nil
         unvoicedGap = 0
         recentMidis.removeAll(keepingCapacity: true)
     }
 
-    /// 分析单帧 PCM 样本并应用实时平滑状态（支持动态防串音门限 + 续音滞回保护：稳音/弱音/假声绝不中途断录）
+    /// 分析单帧 PCM 样本并应用实时平滑状态：
+    /// - 支持动态防串音门限 + 外放 2 帧音高锁定（过滤乱跳的伴奏串音毛刺）
+    /// - 针对轻声高音 C4–C6（>=245Hz）提供柔和放宽保护，轻唱假声/头声也能稳稳捕捉！
     public func processRealtimeFrame(
         samples: [Float],
         sampleRate: Double,
@@ -67,19 +74,32 @@ public final class RealtimePitchTracker {
             samples: samples,
             sampleRate: sampleRate,
             timestamp: timestamp,
-            hintMidi: isContinuing ? prevMidi : nil,
+            hintMidi: isContinuing ? prevMidi : pendingOnsetMidi,
             clarityBonus: isContinuing ? -0.12 : 0.0,
-            rmsBonusDb: isContinuing ? -5.0 : 0.0,
+            rmsBonusDb: isContinuing ? -6.0 : 0.0,
             overrideRmsThreshold: activeFloor
         )
 
         if !frame.isVoiced || frame.midi <= 0 {
             unvoicedGap += 1
+            if unvoicedGap > 3 {
+                pendingOnsetMidi = nil
+            }
             if unvoicedGap > 12 {
                 prevMidi = nil
                 recentMidis.removeAll(keepingCapacity: true)
             }
             return frame
+        }
+
+        // 外放防串音模式：新起音需连续 2 帧音高一致（±2.2 半音内），彻底过滤伴奏乱跳串音而不损真唱连贯性
+        if requireStableOnset && prevMidi == nil {
+            if let pend = pendingOnsetMidi, abs(frame.midi - pend) <= 2.2 {
+                pendingOnsetMidi = nil
+            } else {
+                pendingOnsetMidi = frame.midi
+                return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: frame.confidence, rmsDb: frame.rmsDb, isVoiced: false)
+            }
         }
 
         // 八度跳变纠偏
@@ -149,7 +169,9 @@ public final class RealtimePitchTracker {
 
         let baseGate = overrideRmsThreshold ?? rmsDbThreshold
         let effectiveRmsGate = baseGate + rmsBonusDb
-        if rmsDb < effectiveRmsGate {
+        // 给轻声高音/假声（C4-C6，>=245Hz）预留 10dB 试探窗，后续结合纯音清晰度判定，避免声音不大时漏录高音
+        let highVoiceProbeGate = max(-58.0, effectiveRmsGate - 10.0)
+        if rmsDb < highVoiceProbeGate {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: 0, rmsDb: rmsDb, isVoiced: false)
         }
 
@@ -249,6 +271,14 @@ public final class RealtimePitchTracker {
         let freq = sampleRate / refinedTau
         guard freq >= minFrequency && freq <= maxFrequency else {
             return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: refinedClarity, rmsDb: rmsDb, isVoiced: false)
+        }
+
+        // 若声音略轻于主门限：仅放行高频纯净人声（>=245Hz ≈ B3/C4 以上轻声高音/假声，且清晰度足够高），拦截低中频伴奏串音
+        if rmsDb < effectiveRmsGate {
+            let highClarityReq = max(0.46, effectiveClarity - 0.02)
+            guard freq >= 245.0 && refinedClarity >= highClarityReq else {
+                return PitchFrame(time: timestamp, frequency: 0, midi: 0, confidence: refinedClarity, rmsDb: rmsDb, isVoiced: false)
+            }
         }
 
         let midi = PitchMath.freqToMidi(freq)

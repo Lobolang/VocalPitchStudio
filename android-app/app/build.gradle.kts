@@ -12,8 +12,8 @@ android {
         applicationId = "com.vocalpitchstudio.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "2.0.5"
+        versionCode = 17
+        versionName = "2.0.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
