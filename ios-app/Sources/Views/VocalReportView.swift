@@ -49,6 +49,7 @@ struct VocalReportView: View {
     @State private var scrubBarTime: Double = 0.0
     @State private var wasPlayingBeforeScrub: Bool = false
     @State private var syncTimer: Timer?
+    @State private var hasInitializedReport: Bool = false
 
     // v2.0 低调试验区：我的音色满分示范版（含 BGM 回放，默认折叠在报告底部）
     @State private var showTimbreLab: Bool = false
@@ -133,18 +134,23 @@ struct VocalReportView: View {
         .navigationTitle("唱功复盘")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            if hasTempUserAudio && originalVocalsURL != nil {
-                audioMode = .both
-            } else if hasTempUserAudio {
-                audioMode = .mine
-            } else {
-                audioMode = .original
+            if !hasInitializedReport {
+                hasInitializedReport = true
+                if hasTempUserAudio && originalVocalsURL != nil {
+                    audioMode = .both
+                } else if hasTempUserAudio {
+                    audioMode = .mine
+                } else {
+                    audioMode = .original
+                }
+                if let firstStart = report.phrases.first?.startTime {
+                    playbackTime = max(0, firstStart - 0.2)
+                    focusedPhraseTime = playbackTime
+                }
             }
-            if let firstStart = report.phrases.first?.startTime {
-                playbackTime = max(0, firstStart - 0.2)
-                focusedPhraseTime = playbackTime
+            if minePlayer == nil && origPlayer == nil && demoPlayer == nil {
+                prepareReviewPlayers()
             }
-            prepareReviewPlayers()
         }
         .onDisappear {
             tearDownPlayers()

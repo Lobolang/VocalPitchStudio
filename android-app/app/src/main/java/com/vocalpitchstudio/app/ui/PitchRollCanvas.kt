@@ -95,6 +95,7 @@ fun PitchRollCanvas(
     val visibleSemitones = if (isFullscreen) 24.0 else 18.0
 
     var smoothedCenterMidi by remember { mutableDoubleStateOf(60.0) }
+    var hasInitializedCenter by remember { mutableStateOf(false) }
     var manualVerticalShift by remember { mutableDoubleStateOf(0.0) }
     var scrubPreviewTime by remember { mutableStateOf<Double?>(null) }
 
@@ -139,7 +140,10 @@ fun PitchRollCanvas(
             visibleNotes.isNotEmpty() -> visibleNotes.map { it.midiPitch + keyTransposeSemitones }.average()
             else -> smoothedCenterMidi
         }
-        if (abs(target - smoothedCenterMidi) > 0.35) {
+        if (!hasInitializedCenter) {
+            hasInitializedCenter = true
+            smoothedCenterMidi = target
+        } else if (abs(target - smoothedCenterMidi) > 0.35) {
             smoothedCenterMidi += (target - smoothedCenterMidi) * 0.16
         }
     }

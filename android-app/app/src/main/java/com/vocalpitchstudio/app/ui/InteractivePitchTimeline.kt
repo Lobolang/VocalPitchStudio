@@ -20,11 +20,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,11 +64,20 @@ private val NATURAL_PCS = setOf(0, 2, 4, 5, 7, 9, 11) // C D E F G A B
 private val MINE_GOLD = Color(0xFFFA9E28)
 private val DARK_HALO = Color(0xD90D1022)
 
+/** 时间轴视口快照（用于进出全屏时 1:1 保持当前定位时间与音高中心，绝不跳回开头） */
+data class TimelineViewportSnapshot(
+    val endTime: Double,
+    val centerMidi: Double,
+    val smoothedAutoMidi: Double,
+    val isFollowingLive: Boolean,
+    val isAutoPitchCenter: Boolean
+)
+
 /**
  * Android v1.6 双向自由拖动全音名音高时间轴：
  * - 钢琴卷帘黑白键底纹 + 当前活跃 Key 高亮光带 + 横向虚线直指左侧 Y 轴高亮 Key 胶囊（含 # 升降号）
  * - 自动平滑追踪当前所唱 Key（唱高唱低自动平滑跳到对应 Key 位置）
- * - 内置「⛶ 全屏」与双击全屏模式，在练声仪和唱功复盘页均可一键放大全屏细看！
+ * - 内置「⛶ 全屏」与双击全屏模式，进出全屏 1:1 保持当前定位位置！
  */
 @Composable
 fun InteractivePitchTimeline(
@@ -80,6 +91,8 @@ fun InteractivePitchTimeline(
     showOriginal: Boolean = true,
     showMine: Boolean = true,
     isFullscreenInstance: Boolean = false,
+    initialViewport: TimelineViewportSnapshot? = null,
+    onViewportChanged: ((TimelineViewportSnapshot) -> Unit)? = null,
     onScrubStart: (() -> Unit)? = null,
     onScrubChange: ((Double) -> Unit)? = null,
     onScrubEnd: ((Double) -> Unit)? = null,
@@ -98,16 +111,29 @@ fun InteractivePitchTimeline(
             referenceNotes.maxOfOrNull { it.endTime } ?: 0.0
         )
     )
+    val initialMaxEnd = max(visibleWindowSec, totalDuration + 0.5)
+    val seededEnd = when {
+        initialViewport != null -> initialViewport.endTime.coerceIn(visibleWindowSec, initialMaxEnd)
+        playbackTime != null -> (playbackTime + visibleWindowSec * 0.72).coerceIn(visibleWindowSec, initialMaxEnd)
+        focusTime != null -> (focusTime + visibleWindowSec * 0.72).coerceIn(visibleWindowSec, initialMaxEnd)
+        isLive -> initialMaxEnd
+        else -> visibleWindowSec
+    }
 
-    var viewportEndTime by remember { mutableDoubleStateOf(visibleWindowSec) }
-    var viewportCenterMidi by remember { mutableDoubleStateOf(60.0) }
-    var smoothedAutoMidi by remember { mutableDoubleStateOf(60.0) }
-    var isFollowingLive by remember { mutableStateOf(true) }
-    var isAutoPitchCenter by remember { mutableStateOf(true) }
+    var viewportEndTime by remember { mutableDoubleStateOf(seededEnd) }
+    var viewportCenterMidi by remember { mutableDoubleStateOf(initialViewport?.centerMidi ?: 60.0) }
+    var smoothedAutoMidi by remember { mutableDoubleStateOf(initialViewport?.smoothedAutoMidi ?: 60.0) }
+    var isFollowingLive by remember { mutableStateOf(initialViewport?.isFollowingLive ?: isLive) }
+    var isAutoPitchCenter by remember { mutableStateOf(initialViewport?.isAutoPitchCenter ?: true) }
+    var prevIsLive by remember { mutableStateOf(isLive) }
+    var prevFocusTime by remember { mutableStateOf(focusTime) }
+    var prevPlaybackTime by remember { mutableStateOf(playbackTime) }
+    var prevFramesSize by remember { mutableStateOf(frames.size) }
+    var hasInitializedAutoMidi by remember { mutableStateOf(initialViewport != null) }
     var isDragging by remember { mutableStateOf(false) }
     var isScrubbingPlayhead by remember { mutableStateOf(false) }
     var lastScrubTime by remember { mutableStateOf<Double?>(null) }
-    var showFullscreenDialog by remember { mutableStateOf(false) }
+    var fullscreenSeedViewport by remember { mutableStateOf<TimelineViewportSnapshot?>(null) }
 
     val halfSpan = visibleSemitones * 0.5
     val loClamp = minAllowedMidi + halfSpan
@@ -161,18 +187,51 @@ fun InteractivePitchTimeline(
     }
     val startT = max(0.0, effectiveEnd - visibleWindowSec)
 
+    fun currentSnapshot(): TimelineViewportSnapshot {
+        val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
+        val curEnd = if (isLive && isFollowingLive) maxEnd else viewportEndTime.coerceIn(visibleWindowSec, maxEnd)
+        val curCenter = if (isAutoPitchCenter) smoothedAutoMidi.coerceIn(loClamp, hiClamp) else viewportCenterMidi.coerceIn(loClamp, hiClamp)
+        return TimelineViewportSnapshot(
+            endTime = curEnd,
+            centerMidi = curCenter,
+            smoothedAutoMidi = smoothedAutoMidi,
+            isFollowingLive = isFollowingLive,
+            isAutoPitchCenter = isAutoPitchCenter
+        )
+    }
+
+    fun openFullscreenPreservingViewport() {
+        fullscreenSeedViewport = currentSnapshot()
+    }
+
+    val latestSnapshot by rememberUpdatedState(currentSnapshot())
+    val latestOnViewportChanged by rememberUpdatedState(onViewportChanged)
+    DisposableEffect(isFullscreenInstance) {
+        onDispose {
+            if (isFullscreenInstance) {
+                latestOnViewportChanged?.invoke(latestSnapshot)
+            }
+        }
+    }
+
     LaunchedEffect(isLive) {
-        if (isLive) {
-            isFollowingLive = true
-            isAutoPitchCenter = true
-        } else {
-            viewportEndTime = max(visibleWindowSec, totalDuration + 0.5)
-            isFollowingLive = false
+        if (isLive != prevIsLive) {
+            prevIsLive = isLive
+            if (isLive) {
+                isFollowingLive = true
+                isAutoPitchCenter = true
+            } else {
+                viewportEndTime = max(visibleWindowSec, totalDuration + 0.5)
+                isFollowingLive = false
+            }
         }
     }
 
     LaunchedEffect(focusTime) {
         val target = focusTime ?: return@LaunchedEffect
+        // 首次打开全屏并已传入父视口快照时，绝不覆盖用户刚才拖动/定位到的视野！
+        if (initialViewport != null && target == prevFocusTime) return@LaunchedEffect
+        prevFocusTime = target
         isFollowingLive = false
         isAutoPitchCenter = true
         val maxEnd = max(visibleWindowSec, totalDuration + 0.5)
@@ -182,8 +241,19 @@ fun InteractivePitchTimeline(
     }
 
     LaunchedEffect(playbackTime, frames.size) {
+        val ptChanged = (playbackTime != prevPlaybackTime)
+        val framesChanged = (frames.size != prevFramesSize)
+        prevPlaybackTime = playbackTime
+        prevFramesSize = frames.size
+
+        if (!hasInitializedAutoMidi) {
+            hasInitializedAutoMidi = true
+            val effInit = if (isLive && isFollowingLive) max(visibleWindowSec, totalDuration + 0.5) else viewportEndTime
+            smoothedAutoMidi = computeTargetAuto(max(0.0, effInit - visibleWindowSec), effInit)
+        }
+
         val pt = playbackTime
-        if (pt != null && !isDragging && !isScrubbingPlayhead) {
+        if (pt != null && ptChanged && !isDragging && !isScrubbingPlayhead) {
             val endNow = if (isLive && isFollowingLive) max(visibleWindowSec, totalDuration + 0.5) else viewportEndTime
             val startNow = max(0.0, endNow - visibleWindowSec)
             if (pt < startNow + 0.6 || pt > endNow - 1.2) {
@@ -191,11 +261,15 @@ fun InteractivePitchTimeline(
                 viewportEndTime = (pt + visibleWindowSec * 0.72).coerceIn(visibleWindowSec, maxEnd)
             }
         }
-        if (isAutoPitchCenter) {
-            val target = computeTargetAuto(startT, effectiveEnd)
+        if (isAutoPitchCenter && (ptChanged || framesChanged)) {
+            val effNow = if (isLive && isFollowingLive) max(visibleWindowSec, totalDuration + 0.5) else viewportEndTime
+            val target = computeTargetAuto(max(0.0, effNow - visibleWindowSec), effNow)
             if (abs(target - smoothedAutoMidi) > 0.3) {
                 smoothedAutoMidi += (target - smoothedAutoMidi) * 0.24
             }
+        }
+        if (isFullscreenInstance && (ptChanged || framesChanged)) {
+            onViewportChanged?.invoke(currentSnapshot())
         }
     }
 
@@ -253,7 +327,7 @@ fun InteractivePitchTimeline(
                             }
                         },
                         onDoubleTap = {
-                            if (!isFullscreenInstance) showFullscreenDialog = true
+                            if (!isFullscreenInstance) openFullscreenPreservingViewport()
                         }
                     )
                 }
@@ -301,6 +375,7 @@ fun InteractivePitchTimeline(
                                     isFollowingLive = true
                                 }
                             }
+                            if (isFullscreenInstance) onViewportChanged?.invoke(currentSnapshot())
                         },
                         onDragCancel = {
                             if (scrubbingLine) {
@@ -679,6 +754,7 @@ fun InteractivePitchTimeline(
                                 isFollowingLive = true
                                 viewportEndTime = max(visibleWindowSec, totalDuration + 0.5)
                             }
+                            if (isFullscreenInstance) onViewportChanged?.invoke(currentSnapshot())
                         }
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 )
@@ -694,16 +770,17 @@ fun InteractivePitchTimeline(
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.68f))
                         .border(0.8.dp, Color.White.copy(alpha = 0.28f), CircleShape)
-                        .clickable { showFullscreenDialog = true }
+                        .clickable { openFullscreenPreservingViewport() }
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 )
             }
         }
     }
 
-    if (showFullscreenDialog && !isFullscreenInstance) {
+    val activeFullscreenSeed = fullscreenSeedViewport
+    if (activeFullscreenSeed != null && !isFullscreenInstance) {
         Dialog(
-            onDismissRequest = { showFullscreenDialog = false },
+            onDismissRequest = { fullscreenSeedViewport = null },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
             Column(
@@ -720,10 +797,14 @@ fun InteractivePitchTimeline(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("全屏音高时间轴 · 自动追随当前 Key", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                        val lastV = frames.lastOrNull { it.isVoiced && it.midi > 0 }
+                        val ptHeader = playbackTime
+                        val userAtPt = if (!isLive && ptHeader != null && showMine) nearestVoiced(frames, ptHeader) else null
+                        val refAtPt = if (!isLive && ptHeader != null && userAtPt == null && showOriginal) nearestVoiced(referenceFrames, ptHeader) else null
+                        val lastV = userAtPt ?: refAtPt ?: frames.lastOrNull { it.isVoiced && it.midi > 0 }
+                        val isRefOnly = (userAtPt == null && refAtPt != null)
                         Text(
                             if (lastV != null) {
-                                val m = lastV.midi - octaveShiftSemitones
+                                val m = if (isRefOnly) lastV.midi else (lastV.midi - octaveShiftSemitones)
                                 "当前音高：${PitchMath.midiToNoteName(m)} · ${String.format("%.1f Hz", lastV.frequency)} · ${String.format("%+.0f¢", PitchMath.centsFromNearestSemitone(m))}"
                             } else "自动追踪当前 Key",
                             fontSize = 11.5.sp,
@@ -739,7 +820,7 @@ fun InteractivePitchTimeline(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.14f))
-                            .clickable { showFullscreenDialog = false }
+                            .clickable { fullscreenSeedViewport = null }
                             .padding(horizontal = 12.dp, vertical = 7.dp)
                     )
                 }
@@ -755,6 +836,14 @@ fun InteractivePitchTimeline(
                     showOriginal = showOriginal,
                     showMine = showMine,
                     isFullscreenInstance = true,
+                    initialViewport = activeFullscreenSeed,
+                    onViewportChanged = { updated ->
+                        viewportEndTime = updated.endTime
+                        viewportCenterMidi = updated.centerMidi
+                        smoothedAutoMidi = updated.smoothedAutoMidi
+                        isFollowingLive = updated.isFollowingLive
+                        isAutoPitchCenter = updated.isAutoPitchCenter
+                    },
                     onScrubStart = onScrubStart,
                     onScrubChange = onScrubChange,
                     onScrubEnd = onScrubEnd,

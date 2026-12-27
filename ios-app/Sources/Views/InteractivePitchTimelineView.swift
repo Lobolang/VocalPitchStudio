@@ -4,6 +4,16 @@ import SwiftUI
 /// - 钢琴卷帘黑白键底纹 + 当前所唱 Key 高亮光带 + 横向虚线直指左侧 Y 轴高亮 Key 胶囊（含 # 升降号）
 /// - 自动平滑追踪当前所唱 Key（唱高唱低自动平滑跳到对应 Key 位置，手指上下拖也可自由看 C1~C6）
 /// - 内置「⛶ 全屏」按钮与双击全屏模式，在练声仪和唱功复盘页均可一键放大全屏细看每一个音！
+/// 时间轴视口快照（用于进出全屏时 1:1 无缝保持当前定位时间与音高中心，绝不跳回开头）
+struct TimelineViewportSnapshot: Identifiable, Equatable {
+    let id = UUID()
+    var endTime: Double
+    var centerMidi: Double
+    var smoothedAutoMidi: Double
+    var isFollowingLive: Bool
+    var isAutoPitchCenter: Bool
+}
+
 struct InteractivePitchTimelineView: View {
     let frames: [PitchFrame]
     let referenceFrames: [PitchFrame]
@@ -15,21 +25,23 @@ struct InteractivePitchTimelineView: View {
     let showOriginal: Bool
     let showMine: Bool
     let isFullscreenInstance: Bool
+    let initialViewport: TimelineViewportSnapshot?
+    let onViewportChanged: ((TimelineViewportSnapshot) -> Void)?
     let onScrubStart: (() -> Void)?
     let onScrubChange: ((Double) -> Void)?
     let onScrubEnd: ((Double) -> Void)?
     let onTapSeek: ((Double) -> Void)?
 
-    @State private var viewportEndTime: Double = 10.0
-    @State private var viewportCenterMidi: Double = 60.0
-    @State private var smoothedAutoMidi: Double = 60.0
-    @State private var isFollowingLive: Bool = true
-    @State private var isAutoPitchCenter: Bool = true
+    @State private var viewportEndTime: Double
+    @State private var viewportCenterMidi: Double
+    @State private var smoothedAutoMidi: Double
+    @State private var isFollowingLive: Bool
+    @State private var isAutoPitchCenter: Bool
     @State private var dragStartEndTime: Double?
     @State private var dragStartCenterMidi: Double?
     @State private var isScrubbingPlayhead: Bool = false
     @State private var lastScrubTime: Double?
-    @State private var showFullscreenModal: Bool = false
+    @State private var fullscreenSeedViewport: TimelineViewportSnapshot?
 
     private let visibleWindowSec: Double = 10.0
     private let minAllowedMidi: Double = 24.0   // C1
@@ -48,6 +60,8 @@ struct InteractivePitchTimelineView: View {
         showOriginal: Bool = true,
         showMine: Bool = true,
         isFullscreenInstance: Bool = false,
+        initialViewport: TimelineViewportSnapshot? = nil,
+        onViewportChanged: ((TimelineViewportSnapshot) -> Void)? = nil,
         onScrubStart: (() -> Void)? = nil,
         onScrubChange: ((Double) -> Void)? = nil,
         onScrubEnd: ((Double) -> Void)? = nil,
@@ -63,10 +77,79 @@ struct InteractivePitchTimelineView: View {
         self.showOriginal = showOriginal
         self.showMine = showMine
         self.isFullscreenInstance = isFullscreenInstance
+        self.initialViewport = initialViewport
+        self.onViewportChanged = onViewportChanged
         self.onScrubStart = onScrubStart
         self.onScrubChange = onScrubChange
         self.onScrubEnd = onScrubEnd
         self.onTapSeek = onTapSeek
+
+        let maxFrameT = frames.last?.time ?? 0
+        let maxRefFrameT = referenceFrames.last?.time ?? 0
+        let maxNoteT = referenceNotes.map(\.endTime).max() ?? 0
+        let totalDur = max(maxFrameT, max(maxRefFrameT, maxNoteT))
+        let maxEnd = max(10.0, totalDur + 0.5)
+
+        if let seed = initialViewport {
+            _viewportEndTime = State(initialValue: max(10.0, min(maxEnd, seed.endTime)))
+            _viewportCenterMidi = State(initialValue: seed.centerMidi)
+            _smoothedAutoMidi = State(initialValue: seed.smoothedAutoMidi)
+            _isFollowingLive = State(initialValue: seed.isFollowingLive)
+            _isAutoPitchCenter = State(initialValue: seed.isAutoPitchCenter)
+        } else if let anchorT = playbackTime ?? focusTime {
+            let seededEnd = max(10.0, min(maxEnd, anchorT + 10.0 * 0.72))
+            _viewportEndTime = State(initialValue: seededEnd)
+            _viewportCenterMidi = State(initialValue: 60.0)
+            _smoothedAutoMidi = State(initialValue: 60.0)
+            _isFollowingLive = State(initialValue: isLive)
+            _isAutoPitchCenter = State(initialValue: true)
+        } else {
+            _viewportEndTime = State(initialValue: isLive ? maxEnd : 10.0)
+            _viewportCenterMidi = State(initialValue: 60.0)
+            _smoothedAutoMidi = State(initialValue: 60.0)
+            _isFollowingLive = State(initialValue: isLive)
+            _isAutoPitchCenter = State(initialValue: true)
+        }
+    }
+
+    private func currentViewportSnapshot() -> TimelineViewportSnapshot {
+        let halfSpan = visibleSemitones * 0.5
+        let loClamp = minAllowedMidi + halfSpan
+        let hiClamp = maxAllowedMidi - halfSpan
+        let curCenter = isAutoPitchCenter
+            ? max(loClamp, min(hiClamp, smoothedAutoMidi))
+            : max(loClamp, min(hiClamp, viewportCenterMidi))
+        return TimelineViewportSnapshot(
+            endTime: effectiveEndTime,
+            centerMidi: curCenter,
+            smoothedAutoMidi: smoothedAutoMidi,
+            isFollowingLive: isFollowingLive,
+            isAutoPitchCenter: isAutoPitchCenter
+        )
+    }
+
+    private func openFullscreenPreservingViewport() {
+        fullscreenSeedViewport = currentViewportSnapshot()
+    }
+
+    private func fullscreenHeaderTarget() -> (frame: PitchFrame, isRefOnly: Bool)? {
+        if !isLive, let pt = playbackTime {
+            if showMine, let u = nearestVoicedFrame(in: frames, around: pt) {
+                return (u, false)
+            }
+            if showOriginal, let r = nearestVoicedFrame(in: referenceFrames, around: pt) {
+                return (r, true)
+            }
+        }
+        if let last = frames.last(where: { $0.isVoiced && $0.midi > 0 }) {
+            return (last, false)
+        }
+        return nil
+    }
+
+    private func notifyViewportIfNeeded() {
+        guard isFullscreenInstance, let cb = onViewportChanged else { return }
+        cb(currentViewportSnapshot())
     }
 
     private var visibleSemitones: Double {
@@ -176,7 +259,7 @@ struct InteractivePitchTimelineView: View {
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
                     if !isFullscreenInstance {
-                        showFullscreenModal = true
+                        openFullscreenPreservingViewport()
                     }
                 }
                 .onTapGesture(count: 1) { location in
@@ -206,6 +289,7 @@ struct InteractivePitchTimelineView: View {
                                 viewportEndTime = max(visibleWindowSec, totalDuration + 0.5)
                             }
                         }
+                        notifyViewportIfNeeded()
                     } label: {
                         Label(isLive ? "回到实时" : "自动追音", systemImage: "scope")
                             .font(.caption2.bold())
@@ -218,7 +302,7 @@ struct InteractivePitchTimelineView: View {
 
                 if !isFullscreenInstance {
                     Button {
-                        showFullscreenModal = true
+                        openFullscreenPreservingViewport()
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -242,7 +326,27 @@ struct InteractivePitchTimelineView: View {
                 .stroke(isFullscreenInstance ? Color.clear : KTVTheme.cardBorder, lineWidth: 1)
         )
         .onAppear {
-            smoothedAutoMidi = computeTargetAutoMidi(startT: startT, endT: endT)
+            if let seed = initialViewport {
+                let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
+                viewportEndTime = max(visibleWindowSec, min(maxEnd, seed.endTime))
+                viewportCenterMidi = seed.centerMidi
+                smoothedAutoMidi = seed.smoothedAutoMidi
+                isFollowingLive = seed.isFollowingLive
+                isAutoPitchCenter = seed.isAutoPitchCenter
+            } else {
+                if let pt = playbackTime ?? focusTime {
+                    let curStart = max(0.0, effectiveEndTime - visibleWindowSec)
+                    if pt < curStart + 0.6 || pt > effectiveEndTime - 1.2 {
+                        let maxEnd = max(visibleWindowSec, totalDuration + 0.5)
+                        viewportEndTime = max(visibleWindowSec, min(maxEnd, pt + visibleWindowSec * 0.72))
+                    }
+                }
+                let effEnd = effectiveEndTime
+                smoothedAutoMidi = computeTargetAutoMidi(startT: max(0.0, effEnd - visibleWindowSec), endT: effEnd)
+            }
+        }
+        .onDisappear {
+            notifyViewportIfNeeded()
         }
         .onChange(of: frames.count) { _, _ in
             guard isAutoPitchCenter else { return }
@@ -278,13 +382,15 @@ struct InteractivePitchTimelineView: View {
                 viewportEndTime = max(visibleWindowSec, min(maxEnd, t + visibleWindowSec * 0.72))
             }
             if isAutoPitchCenter {
-                let target = computeTargetAutoMidi(startT: startT, endT: endT)
+                let effEnd = effectiveEndTime
+                let target = computeTargetAutoMidi(startT: max(0.0, effEnd - visibleWindowSec), endT: effEnd)
                 if abs(target - smoothedAutoMidi) > 0.3 {
                     smoothedAutoMidi += (target - smoothedAutoMidi) * 0.22
                 }
             }
+            notifyViewportIfNeeded()
         }
-        .fullScreenCover(isPresented: $showFullscreenModal) {
+        .fullScreenCover(item: $fullscreenSeedViewport) { seed in
             ZStack {
                 KTVTheme.backgroundGradient.ignoresSafeArea()
                 VStack(spacing: 10) {
@@ -293,9 +399,9 @@ struct InteractivePitchTimelineView: View {
                             Text("全屏音高时间轴 · 自动追踪当前 Key")
                                 .font(.headline)
                                 .foregroundStyle(.white)
-                            if let last = frames.last(where: { $0.isVoiced && $0.midi > 0 }) {
-                                let m = last.midi - Double(octaveShiftSemitones)
-                                Text("当前音高：\(PitchMath.midiToNoteName(m)) · \(String(format: "%.1f Hz", last.frequency)) · \(String(format: "%+.0f¢", PitchMath.centsFromNearestSemitone(m)))")
+                            if let header = fullscreenHeaderTarget() {
+                                let m = header.isRefOnly ? header.frame.midi : (header.frame.midi - Double(octaveShiftSemitones))
+                                Text("当前音高：\(PitchMath.midiToNoteName(m)) · \(String(format: "%.1f Hz", header.frame.frequency)) · \(String(format: "%+.0f¢", PitchMath.centsFromNearestSemitone(m)))")
                                     .font(.caption.monospacedDigit().bold())
                                     .foregroundStyle(mineGold)
                             } else {
@@ -306,7 +412,7 @@ struct InteractivePitchTimelineView: View {
                         }
                         Spacer()
                         Button {
-                            showFullscreenModal = false
+                            fullscreenSeedViewport = nil
                         } label: {
                             Label("退出全屏", systemImage: "xmark.circle.fill")
                                 .font(.subheadline.bold())
@@ -330,6 +436,14 @@ struct InteractivePitchTimelineView: View {
                         showOriginal: showOriginal,
                         showMine: showMine,
                         isFullscreenInstance: true,
+                        initialViewport: seed,
+                        onViewportChanged: { updated in
+                            viewportEndTime = updated.endTime
+                            viewportCenterMidi = updated.centerMidi
+                            smoothedAutoMidi = updated.smoothedAutoMidi
+                            isFollowingLive = updated.isFollowingLive
+                            isAutoPitchCenter = updated.isAutoPitchCenter
+                        },
                         onScrubStart: onScrubStart,
                         onScrubChange: onScrubChange,
                         onScrubEnd: onScrubEnd,
@@ -418,6 +532,7 @@ struct InteractivePitchTimelineView: View {
                     isScrubbingPlayhead = false
                     lastScrubTime = nil
                     onScrubEnd?(finalT)
+                    notifyViewportIfNeeded()
                     return
                 }
                 dragStartEndTime = nil
@@ -426,6 +541,7 @@ struct InteractivePitchTimelineView: View {
                 if isLive && abs(viewportEndTime - maxEnd) < 0.4 {
                     isFollowingLive = true
                 }
+                notifyViewportIfNeeded()
             }
     }
 

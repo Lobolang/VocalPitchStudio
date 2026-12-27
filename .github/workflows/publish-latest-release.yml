@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：全面升级全局 SWIPE+MPM 谐波筛分音高引擎与二阶高通滤波（根治合唱/贝斯次谐波暴跌与弱基频倍频锁死）、参考轨双向清洗升级至 v5 并支持超长副歌按歌词智能拆句、升级抗外放压限的 Spearman 情感动态评分与快速换音容差，双端永久保留一键复制实测诊断日志。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：修复复盘与练声仪音高时间轴点击全屏时跳回开头的问题（进出全屏双向保持当前时间与音高视口定位），并完整包含 v2.3 全局 SWIPE+MPM 抗次谐波引擎与双端一键诊断日志。",
                               "minOSVersion": min_os
                           }
                       ],
