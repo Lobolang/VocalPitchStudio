@@ -186,7 +186,7 @@ struct VocalReportView: View {
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "info.circle")
-                    Text("评分公式")
+                    Text("评分规则")
                 }
                 .font(.caption2.bold())
                 .padding(.horizontal, 9)
@@ -537,14 +537,8 @@ struct VocalReportView: View {
                 // 2. 魅K同款六维雷达图 + 1000分制分项实得分条（各项相加直接等于总分）
                 GlassCard {
                     VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("六维唱功能力雷达（满分 1000 分）")
-                                .font(.headline)
-                            Spacer()
-                            Button("ⓘ 评分规则") { showRulesSheet = true }
-                                .font(.caption2.bold())
-                                .foregroundStyle(KTVTheme.neonCyan)
-                        }
+                        Text("六维唱功能力雷达（满分 1000 分）")
+                            .font(.headline)
 
                         RadarChartView(dimensions: report.dimensions)
                             .frame(height: 235)

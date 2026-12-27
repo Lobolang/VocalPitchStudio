@@ -434,7 +434,7 @@ fun VocalReportScreen(
                 )
             }
             Text(
-                "ⓘ 规则",
+                "ⓘ 评分规则",
                 fontSize = 10.5.sp,
                 fontWeight = FontWeight.Bold,
                 color = KTVColors.NeonCyan,
@@ -786,10 +786,7 @@ fun VocalReportScreen(
                 // 六维雷达图 + 1000分制分项实得分条
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("六维唱功能力雷达（满分 1000 分）", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                            Text("ⓘ 规则", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan, modifier = Modifier.clickable { showRulesDialog = true })
-                        }
+                        Text("六维唱功能力雷达（满分 1000 分）", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
                         RadarChart(dimensions = report.dimensions, modifier = Modifier.fillMaxWidth().height(225.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                             breakdown.forEach { item ->
