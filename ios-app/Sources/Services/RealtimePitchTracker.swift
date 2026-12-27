@@ -74,7 +74,7 @@ public final class RealtimePitchTracker {
             samples: samples,
             sampleRate: sampleRate,
             timestamp: timestamp,
-            hintMidi: isContinuing ? prevMidi : pendingOnsetMidi,
+            hintMidi: isContinuing ? prevMidi : nil,
             clarityBonus: isContinuing ? -0.12 : 0.0,
             rmsBonusDb: isContinuing ? -6.0 : 0.0,
             overrideRmsThreshold: activeFloor

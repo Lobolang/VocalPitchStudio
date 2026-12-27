@@ -43,7 +43,7 @@ class RealtimePitchTracker(
             samples = samples,
             sampleRate = sampleRate,
             timestamp = timestamp,
-            hintMidi = if (isContinuing) prevMidi else pendingOnsetMidi,
+            hintMidi = if (isContinuing) prevMidi else null,
             clarityBonus = if (isContinuing) -0.12 else 0.0,
             rmsBonusDb = if (isContinuing) -6.0 else 0.0
         )

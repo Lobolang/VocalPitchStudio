@@ -62,19 +62,22 @@ public final class AudioEngineManager {
     public var loopIterationCount: Int = 1
     public var lastErrorMessage: String?
 
-    // MARK: - Private Audio Graph
-    private let engine = AVAudioEngine()
-    private let accompanimentPlayer = AVAudioPlayerNode()
-    private let vocalGuidePlayer = AVAudioPlayerNode()
-    private let accompanimentTimePitch = AVAudioUnitTimePitch()
-    private let vocalTimePitch = AVAudioUnitTimePitch()
-    private let playbackMixer = AVAudioMixerNode()
+    // MARK: - Private Audio Graph（每次启动按最新路由重建，彻底杜绝蓝牙/有线耳机切换残留格式触发 -10868）
+    @ObservationIgnored private var engine = AVAudioEngine()
+    @ObservationIgnored private var accompanimentPlayer = AVAudioPlayerNode()
+    @ObservationIgnored private var vocalGuidePlayer = AVAudioPlayerNode()
+    @ObservationIgnored private var accompanimentTimePitch = AVAudioUnitTimePitch()
+    @ObservationIgnored private var vocalTimePitch = AVAudioUnitTimePitch()
+    @ObservationIgnored private var playbackMixer = AVAudioMixerNode()
+    @ObservationIgnored private var hasInputTap = false
+    @ObservationIgnored private var hasSpeakerTap = false
+    @ObservationIgnored private var routeChangeObserver: NSObjectProtocol?
 
-    private var accompanimentFile: AVAudioFile?
-    private var vocalGuideFile: AVAudioFile?
-    private var tempReviewFile: AVAudioFile?
-    private let pauseFlag = AtomicPauseFlag()
-    private let speakerLevelMonitor = AtomicSpeakerLevel()
+    @ObservationIgnored private var accompanimentFile: AVAudioFile?
+    @ObservationIgnored private var vocalGuideFile: AVAudioFile?
+    @ObservationIgnored private var tempReviewWriter: AtomicAudioFileWriter?
+    @ObservationIgnored private let pauseFlag = AtomicPauseFlag()
+    @ObservationIgnored private let speakerLevelMonitor = AtomicSpeakerLevel()
 
     // 练声仪临时回放播放器（仅存 tmp 目录，退出或新录自动物理删除）
     private var liveTempRecordingURL: URL {
@@ -98,23 +101,48 @@ public final class AudioEngineManager {
     private var onPitchFrameCallback: ((PitchFrame) -> Void)?
 
     public init() {
-        setupAudioGraph()
+        refreshAutoRoutingMode()
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshAutoRoutingMode()
+                self.refreshDynamicMicGate()
+            }
+        }
     }
 
-    private func setupAudioGraph() {
-        engine.attach(accompanimentPlayer)
-        engine.attach(vocalGuidePlayer)
-        engine.attach(accompanimentTimePitch)
-        engine.attach(vocalTimePitch)
-        engine.attach(playbackMixer)
+    /// 每次启动音频前构建全新 AVAudioEngine 与节点（必须在 AVAudioSession 激活后调用，彻底避免蓝牙/有线耳机切换导致 -10868）
+    private func rebuildFreshEngine(attachPlaybackNodes: Bool) {
+        if hasInputTap {
+            engine.inputNode.removeTap(onBus: 0)
+            hasInputTap = false
+        }
+        if hasSpeakerTap {
+            playbackMixer.removeTap(onBus: 0)
+            hasSpeakerTap = false
+        }
+        if engine.isRunning {
+            engine.stop()
+        }
 
-        engine.connect(accompanimentPlayer, to: accompanimentTimePitch, format: nil)
-        engine.connect(vocalGuidePlayer, to: vocalTimePitch, format: nil)
-        engine.connect(accompanimentTimePitch, to: playbackMixer, format: nil)
-        engine.connect(vocalTimePitch, to: playbackMixer, format: nil)
-        engine.connect(playbackMixer, to: engine.mainMixerNode, format: nil)
-        playbackMixer.outputVolume = 1.0
-        engine.mainMixerNode.outputVolume = 1.0
+        engine = AVAudioEngine()
+        accompanimentPlayer = AVAudioPlayerNode()
+        vocalGuidePlayer = AVAudioPlayerNode()
+        accompanimentTimePitch = AVAudioUnitTimePitch()
+        vocalTimePitch = AVAudioUnitTimePitch()
+        playbackMixer = AVAudioMixerNode()
+
+        if attachPlaybackNodes {
+            engine.attach(accompanimentPlayer)
+            engine.attach(vocalGuidePlayer)
+            engine.attach(accompanimentTimePitch)
+            engine.attach(vocalTimePitch)
+            engine.attach(playbackMixer)
+        }
     }
 
     public func updateVolumes() {
@@ -192,23 +220,20 @@ public final class AudioEngineManager {
     }
 
     /// 配置 iOS AVAudioSession（v2.0.6 蓝牙耳机 -10868 根治版）：
-    /// - 仅启用 .allowBluetoothA2DP + .defaultToSpeaker，绝不使用会强制拉低到 16kHz 单声道通话模式并触发 -10868 格式不兼容的 .allowBluetooth (HFP)！
-    /// - 蓝牙耳机自动走 48kHz 高保真立体声 A2DP 听伴奏 + iPhone 本机 48kHz 麦克风收人声，音质高、零报错、收高音超清！
-    private func configureAudioSession(forPlayback: Bool) throws {
+    /// - 主方案优先 .allowBluetoothA2DP + .defaultToSpeaker：蓝牙走 44.1/48kHz 立体声高保真 A2DP + 本机麦收高音；
+    /// - 绝不强锁采样率（蓝牙 A2DP 常见 44.1kHz，强锁 48kHz 易与硬件冲突），并在激活后才新建 AVAudioEngine！
+    private func configureAudioSession(
+        forPlayback: Bool,
+        sessionOptions: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .defaultToSpeaker]
+    ) throws {
         let session = AVAudioSession.sharedInstance()
-        let options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .defaultToSpeaker]
 
-        try session.setCategory(.playAndRecord, mode: .default, options: options)
+        try session.setCategory(.playAndRecord, mode: .default, options: sessionOptions)
         try? session.setPreferredIOBufferDuration(0.0116)
-        try? session.setPreferredSampleRate(48_000)
         try session.setActive(true)
 
         // 每次启音前自动同步当前真实路由（插/戴耳机立刻切耳机超灵敏模式，拔掉立刻切外放防串音）
         refreshAutoRoutingMode()
-
-        if engine.inputNode.isVoiceProcessingEnabled {
-            try? engine.inputNode.setVoiceProcessingEnabled(false)
-        }
 
         let outVol: Float = forPlayback
             ? max(isAccompanimentEnabled ? accompanimentVolume : 0.0, isGuideVocalEnabled ? guideVocalVolume : 0.0)
@@ -236,6 +261,14 @@ public final class AudioEngineManager {
         }
     }
 
+    private func bootLiveTunerGraph(sessionOptions: AVAudioSession.CategoryOptions) throws {
+        try configureAudioSession(forPlayback: false, sessionOptions: sessionOptions)
+        rebuildFreshEngine(attachPlaybackNodes: false)
+        installMicrophoneTap(tempRecordingURL: liveTempRecordingURL)
+        engine.prepare()
+        try engine.start()
+    }
+
     // MARK: - 1. 自由练声仪模式（支持当次临时录音即时回放，清空/重录/退出即删）
     public func startLiveTuner() async {
         stopLiveRecordingPlayback()
@@ -246,8 +279,6 @@ public final class AudioEngineManager {
         }
 
         do {
-            try configureAudioSession(forPlayback: false)
-            pitchTracker.resetState()
             lastFrameTimestamp = -1.0
             ringBuffer.removeAll(keepingCapacity: true)
             ringHead = 0
@@ -258,16 +289,22 @@ public final class AudioEngineManager {
             livePlaybackTime = nil
             liveRecordingDuration = 0.0
 
-            // 练声仪启动前 reset 音频图，避免插拔蓝牙/有线耳机后 inputNode 残留旧硬件采样率触发 -10868
-            engine.stop()
-            engine.reset()
-            installMicrophoneTap(tempRecordingURL: liveTempRecordingURL)
-            engine.prepare()
-            try engine.start()
+            do {
+                try bootLiveTunerGraph(sessionOptions: [.allowBluetoothA2DP, .defaultToSpeaker])
+            } catch {
+                // 部分蓝牙耳机若不支持 A2DP+录音混用，自动降级为通用蓝牙/扬声器兜底，绝不报错卡死
+                do {
+                    try bootLiveTunerGraph(sessionOptions: [.allowBluetooth, .defaultToSpeaker])
+                } catch {
+                    try bootLiveTunerGraph(sessionOptions: [.defaultToSpeaker])
+                }
+            }
+            pitchTracker.resetState()
             isRunning = true
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = "启动音频引擎失败：\(error.localizedDescription)"
+            stop()
         }
     }
 
@@ -367,7 +404,43 @@ public final class AudioEngineManager {
         livePlaybackTime = nil
     }
 
-    // MARK: - 2. KTV 跟唱模式（修复起播卡住进度条不动 & 放大响度）
+    private func bootSingAlongGraph(
+        accFile: AVAudioFile,
+        vocalFile: AVAudioFile?,
+        tempRecordingURL: URL?,
+        sessionOptions: AVAudioSession.CategoryOptions
+    ) throws {
+        try configureAudioSession(forPlayback: true, sessionOptions: sessionOptions)
+        rebuildFreshEngine(attachPlaybackNodes: true)
+
+        let accFmt = accFile.processingFormat
+        engine.connect(accompanimentPlayer, to: accompanimentTimePitch, format: accFmt)
+        engine.connect(accompanimentTimePitch, to: playbackMixer, format: accFmt)
+        if let vFile = vocalFile {
+            let vFmt = vFile.processingFormat
+            engine.connect(vocalGuidePlayer, to: vocalTimePitch, format: vFmt)
+            engine.connect(vocalTimePitch, to: playbackMixer, format: vFmt)
+        }
+        // playbackMixer -> mainMixerNode 使用 nil，让系统自动适配蓝牙 A2DP (44.1/48kHz) 或有线耳机/外放采样率
+        engine.connect(playbackMixer, to: engine.mainMixerNode, format: nil)
+        playbackMixer.outputVolume = 1.0
+        engine.mainMixerNode.outputVolume = 1.0
+
+        installMicrophoneTap(tempRecordingURL: tempRecordingURL)
+        updateVolumes()
+        updateTimePitchNodes()
+
+        engine.prepare()
+        // 仅外放模式在 prepare() 后挂载混音电平追踪；蓝牙/有线耳机模式跳过，彻底杜绝 -10868！
+        if routingMode == .speakerAEC {
+            installSpeakerOutputMonitorTap()
+        } else {
+            speakerLevelMonitor.reset()
+        }
+        try engine.start()
+    }
+
+    // MARK: - 2. KTV 跟唱模式（v2.0.6 蓝牙耳机 -10868 根治 + 3级路由容错）
     public func startSingAlong(
         accompanimentURL: URL,
         vocalGuideURL: URL?,
@@ -382,8 +455,6 @@ public final class AudioEngineManager {
         }
 
         do {
-            try configureAudioSession(forPlayback: true)
-
             let accFile = try AVAudioFile(forReading: accompanimentURL)
             self.accompanimentFile = accFile
             self.songDuration = Double(accFile.length) / accFile.processingFormat.sampleRate
@@ -394,7 +465,6 @@ public final class AudioEngineManager {
                 self.vocalGuideFile = nil
             }
 
-            pitchTracker.resetState()
             lastFrameTimestamp = -1.0
             ringBuffer.removeAll(keepingCapacity: true)
             ringHead = 0
@@ -409,39 +479,32 @@ public final class AudioEngineManager {
             pauseFlag.set(false)
             onPitchFrameCallback = onFrame
 
-            // 彻底 reset 并重连音频图，消除插拔蓝牙/有线耳机后残留硬件格式导致的 -10868 (FormatNotSupported)！
-            engine.stop()
-            engine.reset()
-            engine.disconnectNodeOutput(accompanimentPlayer)
-            engine.disconnectNodeOutput(vocalGuidePlayer)
-            engine.disconnectNodeOutput(accompanimentTimePitch)
-            engine.disconnectNodeOutput(vocalTimePitch)
-            engine.disconnectNodeOutput(playbackMixer)
-
-            let accFmt = accFile.processingFormat
-            engine.connect(accompanimentPlayer, to: accompanimentTimePitch, format: accFmt)
-            engine.connect(accompanimentTimePitch, to: playbackMixer, format: accFmt)
-            if let vFile = vocalGuideFile {
-                let vFmt = vFile.processingFormat
-                engine.connect(vocalGuidePlayer, to: vocalTimePitch, format: vFmt)
-                engine.connect(vocalTimePitch, to: playbackMixer, format: vFmt)
+            // 第 1 优先级：高保真立体声蓝牙 A2DP + 本机麦；若极少数蓝牙固件报 -10868 则自动无缝降级重试！
+            do {
+                try bootSingAlongGraph(
+                    accFile: accFile,
+                    vocalFile: vocalGuideFile,
+                    tempRecordingURL: tempRecordingURL,
+                    sessionOptions: [.allowBluetoothA2DP, .defaultToSpeaker]
+                )
+            } catch {
+                do {
+                    try bootSingAlongGraph(
+                        accFile: accFile,
+                        vocalFile: vocalGuideFile,
+                        tempRecordingURL: tempRecordingURL,
+                        sessionOptions: [.allowBluetooth, .defaultToSpeaker]
+                    )
+                } catch {
+                    try bootSingAlongGraph(
+                        accFile: accFile,
+                        vocalFile: vocalGuideFile,
+                        tempRecordingURL: tempRecordingURL,
+                        sessionOptions: [.defaultToSpeaker]
+                    )
+                }
             }
-            // playbackMixer -> mainMixerNode 使用 nil，让系统自动适配 44.1kHz/48kHz 蓝牙 A2DP 或有线耳机输出采样率
-            engine.connect(playbackMixer, to: engine.mainMixerNode, format: nil)
-
-            installMicrophoneTap(tempRecordingURL: tempRecordingURL)
-            updateVolumes()
-            updateTimePitchNodes()
-
-            engine.prepare()
-            // 仅外放模式在 prepare() 后挂载混音电平追踪；蓝牙/有线耳机模式跳过，彻底杜绝 -10868！
-            if routingMode == .speakerAEC {
-                installSpeakerOutputMonitorTap()
-            } else {
-                playbackMixer.removeTap(onBus: 0)
-                speakerLevelMonitor.reset()
-            }
-            try engine.start()
+            pitchTracker.resetState()
 
             accompanimentPlayer.stop()
             vocalGuidePlayer.stop()
@@ -563,16 +626,27 @@ public final class AudioEngineManager {
         progressTimer?.invalidate()
         progressTimer = nil
 
-        if isRunning {
+        if hasInputTap {
             engine.inputNode.removeTap(onBus: 0)
+            hasInputTap = false
+        }
+        if hasSpeakerTap {
             playbackMixer.removeTap(onBus: 0)
+            hasSpeakerTap = false
         }
         speakerLevelMonitor.reset()
-        accompanimentPlayer.stop()
-        vocalGuidePlayer.stop()
-        engine.stop()
+        if accompanimentPlayer.engine != nil {
+            accompanimentPlayer.stop()
+        }
+        if vocalGuidePlayer.engine != nil {
+            vocalGuidePlayer.stop()
+        }
+        if engine.isRunning {
+            engine.stop()
+        }
 
-        tempReviewFile = nil
+        tempReviewWriter?.close()
+        tempReviewWriter = nil
         isRunning = false
         isPlayingSong = false
         isPaused = false
@@ -608,40 +682,29 @@ public final class AudioEngineManager {
 
     private func installMicrophoneTap(tempRecordingURL: URL?) {
         let inputNode = engine.inputNode
-        let outFormat = inputNode.outputFormat(forBus: 0)
         let sessionRate = AVAudioSession.sharedInstance().sampleRate
-        let safeRate = outFormat.sampleRate > 8000 ? outFormat.sampleRate : (sessionRate > 8000 ? sessionRate : 48_000)
-        let safeChannels = max(1, min(2, Int(outFormat.channelCount)))
+        let fallbackRate = sessionRate > 8000 ? sessionRate : 48_000
 
-        tempReviewFile = nil
-        if let tmpURL = tempRecordingURL {
-            try? FileManager.default.removeItem(at: tmpURL)
-            let settings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: safeRate,
-                AVNumberOfChannelsKey: safeChannels,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-            ]
-            tempReviewFile = try? AVAudioFile(forWriting: tmpURL, settings: settings)
-        }
-
-        let writerFile = tempReviewFile
+        tempReviewWriter?.close()
+        tempReviewWriter = tempRecordingURL.map { AtomicAudioFileWriter(url: $0) }
+        let writer = tempReviewWriter
         let pauseState = pauseFlag
         let sessionLatency = AVAudioSession.sharedInstance().inputLatency
             + AVAudioSession.sharedInstance().outputLatency
 
-        inputNode.removeTap(onBus: 0)
-        // format: nil 由 AVAudioEngine 自动采用输入节点当前有效总线格式，绝不因插拔蓝牙/有线耳机触发 -10868！
+        if hasInputTap {
+            inputNode.removeTap(onBus: 0)
+            hasInputTap = false
+        }
+        // format: nil 由 AVAudioEngine 自动采用输入节点当前有效总线格式；录音文件按首帧真实格式懒创建，兼容 16k/44.1k/48k！
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             if pauseState.get() { return }
-            if let file = writerFile {
-                try? file.write(from: buffer)
-            }
+            writer?.write(buffer)
 
             guard let self, let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }
-            let actualRate = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : safeRate
+            let actualRate = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : fallbackRate
             let chunk = Array(UnsafeBufferPointer(start: channelData, count: frameLength))
 
             Task { @MainActor [weak self] in
@@ -649,6 +712,7 @@ public final class AudioEngineManager {
                 self.consumeAudioChunk(chunk, sampleRate: actualRate, ioLatency: sessionLatency)
             }
         }
+        hasInputTap = true
     }
 
     private func consumeAudioChunk(_ chunk: [Float], sampleRate: Double, ioLatency: Double) {
@@ -709,7 +773,10 @@ public final class AudioEngineManager {
 
     /// 实时追踪外放混音总线输出电平（毫秒级快攻 + 200ms 房间余音缓释），用于外放防串音动态抬高门槛
     private func installSpeakerOutputMonitorTap() {
-        playbackMixer.removeTap(onBus: 0)
+        if hasSpeakerTap {
+            playbackMixer.removeTap(onBus: 0)
+            hasSpeakerTap = false
+        }
         speakerLevelMonitor.reset()
         let monitor = speakerLevelMonitor
         playbackMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
@@ -730,6 +797,7 @@ public final class AudioEngineManager {
             let db = 20.0 * log10(rms + 1e-12)
             monitor.update(db)
         }
+        hasSpeakerTap = true
     }
 
     private func startProgressTimer() {
@@ -806,5 +874,53 @@ private final class AtomicPauseFlag: @unchecked Sendable {
         let v = paused
         lock.unlock()
         return v
+    }
+}
+
+/// 按首帧真实硬件 PCM 格式懒创建临时 AAC 干声文件（完美适配蓝牙 16kHz / 44.1kHz / 本机 48kHz）
+private final class AtomicAudioFileWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let url: URL
+    private var file: AVAudioFile?
+    private var failed = false
+
+    init(url: URL) {
+        self.url = url
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func write(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        if failed { return }
+        if file == nil {
+            let fmt = buffer.format
+            let sr = fmt.sampleRate > 8000 ? fmt.sampleRate : 48_000
+            let ch = max(1, min(2, Int(fmt.channelCount)))
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: sr,
+                AVNumberOfChannelsKey: ch,
+                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+            ]
+            do {
+                file = try AVAudioFile(
+                    forWriting: url,
+                    settings: settings,
+                    commonFormat: fmt.commonFormat,
+                    interleaved: fmt.isInterleaved
+                )
+            } catch {
+                failed = true
+                return
+            }
+        }
+        try? file?.write(from: buffer)
+    }
+
+    func close() {
+        lock.lock()
+        file = nil
+        lock.unlock()
     }
 }
