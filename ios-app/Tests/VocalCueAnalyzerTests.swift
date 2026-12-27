@@ -70,4 +70,35 @@ final class VocalCueAnalyzerTests: XCTestCase {
         // 5. Envelope wave should reflect loud Note 1 vs silent gap
         XCTAssertGreaterThan(sheet.envelopeValue(at: 1.4), sheet.envelopeValue(at: 2.1) + 0.3)
     }
+
+    func testOfflineAutoTunePreservesDurationAndProducesValidAudio() {
+        let sr = 44_100.0
+        let count = 22_050 // 0.5s sine wave at A4 (440Hz -> MIDI 69)
+        var mono = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            mono[i] = 0.4 * Float(sin(2.0 * .pi * 440.0 * Double(i) / sr))
+        }
+        var uFrames: [PitchFrame] = []
+        var rFrames: [PitchFrame] = []
+        for k in 0..<50 {
+            let t = Double(k) * 0.01
+            uFrames.append(PitchFrame(time: t, frequency: 440.0, midi: 69.0, confidence: 0.9, rmsDb: -18.0, isVoiced: true))
+            rFrames.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(71.0), midi: 71.0, confidence: 0.9, rmsDb: -14.0, isVoiced: true))
+        }
+
+        let (outL, outR) = VoiceDemoLabService.processOfflineAutoTuneVocal(
+            mono: mono,
+            sampleRate: sr,
+            userFrames: uFrames,
+            referenceFrames: rFrames,
+            latencySec: 0.0,
+            octaveShiftSemitones: 0
+        )
+
+        XCTAssertEqual(outL.count, count)
+        XCTAssertEqual(outR.count, count)
+        let peak = outL.map { abs($0) }.max() ?? 0
+        XCTAssertGreaterThan(peak, 0.1)
+        XCTAssertTrue(outL.allSatisfy { $0.isFinite })
+    }
 }

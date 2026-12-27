@@ -1,6 +1,7 @@
 package com.vocalpitchstudio.app.audio
 
 import android.content.Context
+import com.vocalpitchstudio.app.model.PitchFrame
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.DataOutputStream
@@ -12,14 +13,21 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.tanh
 
 /**
- * 试验功能服务：用「我的音色」生成原唱唱功满分示范版（含原曲 BGM 混音回放）
- * - 主引擎：连接本机/局域网/云端开源 Seed-VC 服务（POST /convert），100% 保留原唱六维唱功并替换为你的音色，再本地混入纯 BGM。
- * - 离线快捷备选：无服务器时可在本地将本次录音延迟对齐并混入原曲纯 BGM 试听。
+ * 试验功能服务（双引擎）：用「我的音色」生成原唱唱功满分示范版（含原曲 BGM 混音回放）
+ * 1. 100%还原（Seed-VC AI 音色替换 + BGM）：连接你电脑 RTX 显卡免费跑的开源 Seed-VC，100% 保留原唱六维唱功并替换为你的音色。
+ * 2. 手机离线百万修音 + BGM（0 依赖纯端侧）：延迟对齐 + 逐帧对照原唱音高曲线平滑自动修音 + 原唱强弱包络贴合 + 立体声混响 + 混入原曲 BGM。
  */
 object VoiceDemoLabService {
     private const val PREF_NAME = "vps_lab_prefs"
@@ -53,7 +61,7 @@ object VoiceDemoLabService {
     ): GeneratedDemo = withContext(Dispatchers.IO) {
         var base = serverBaseUrl.trim()
         if (base.isEmpty()) {
-            throw IllegalArgumentException("请先设置 Seed-VC 服务地址（例如 http://192.168.1.8:7865）")
+            throw IllegalArgumentException("请先填入电脑 Seed-VC 地址（如 http://192.168.1.8:7865），或点右侧「离线修音+BGM」")
         }
         if (!base.startsWith("http://") && !base.startsWith("https://")) {
             base = "http://$base"
@@ -120,28 +128,203 @@ object VoiceDemoLabService {
             bgmGain = 0.78f,
             outputWav = mixOut
         )
-        GeneratedDemo(vocalOut, mixOut, "Seed-VC AI 音色满分版")
+        GeneratedDemo(vocalOut, mixOut, "100%还原(AI音色)")
     }
 
-    suspend fun generateOfflineBgmMix(
+    suspend fun generateOfflineAutoTuneMix(
         cacheDir: File,
         userVoiceFile: File,
         accompanimentFile: File,
-        latencyMs: Double
+        userFrames: List<PitchFrame>,
+        referenceFrames: List<PitchFrame>,
+        latencyMs: Double,
+        octaveShiftSemitones: Int
     ): GeneratedDemo = withContext(Dispatchers.IO) {
-        val mixOut = File(cacheDir, "vps_lab_offline_mix_${UUID.randomUUID()}.wav")
+        val raw = readWavStereo44k(userVoiceFile)
+        val n = raw.first.size
+        val mono = FloatArray(n) { i -> 0.5f * (raw.first[i] + raw.second[i]) }
+
+        val (tunedL, tunedR) = processOfflineAutoTuneVocal(
+            mono = mono,
+            sampleRate = 44_100.0,
+            userFrames = userFrames,
+            referenceFrames = referenceFrames,
+            latencySec = latencyMs / 1000.0,
+            octaveShiftSemitones = octaveShiftSemitones
+        )
+
+        val vocalOut = File(cacheDir, "vps_lab_tuned_vocal_${UUID.randomUUID()}.wav")
+        writeStereoWav44k(tunedL, tunedR, vocalOut)
+
+        val mixOut = File(cacheDir, "vps_lab_tuned_mix_${UUID.randomUUID()}.wav")
         mixWavFiles(
-            vocalWav = userVoiceFile,
+            vocalWav = vocalOut,
             bgmWav = accompanimentFile,
             vocalOffsetSec = -latencyMs / 1000.0,
-            vocalGain = 1.15f,
-            bgmGain = 0.72f,
+            vocalGain = 1.12f,
+            bgmGain = 0.76f,
             outputWav = mixOut
         )
-        GeneratedDemo(userVoiceFile, mixOut, "离线延迟对齐+BGM混音")
+        GeneratedDemo(vocalOut, mixOut, "离线修音版")
     }
 
-    /** 混音两份标准 16-bit PCM WAV（自动兼容单声道/立体声与常见采样率，纯本地零依赖） */
+    /** 核心纯 DSP 百万修音处理（双抽头 Hann 窗平滑变调 + 原唱响度包络贴合 + 柔和压缩 + 录音棚立体声混响） */
+    fun processOfflineAutoTuneVocal(
+        mono: FloatArray,
+        sampleRate: Double,
+        userFrames: List<PitchFrame>,
+        referenceFrames: List<PitchFrame>,
+        latencySec: Double,
+        octaveShiftSemitones: Int
+    ): Pair<FloatArray, FloatArray> {
+        val n = mono.size
+        if (n == 0) return Pair(FloatArray(0), FloatArray(0))
+
+        val refMedDb = median(referenceFrames.filter { it.isVoiced && it.midi > 0 }.map { it.rmsDb })
+        val usrMedDb = median(userFrames.filter { it.isVoiced && it.midi > 0 }.map { it.rmsDb })
+
+        val winLen = 1024
+        val delayBufSize = 4096
+        val delayMask = delayBufSize - 1
+        val delayBuf = FloatArray(delayBufSize)
+        var writeIdx = 0
+        var phase = 0.0
+        var smoothRatio = 1.0
+        var smoothGain = 1.0
+
+        val tuned = FloatArray(n)
+        val ctrlHop = 256
+        var targetRatio = 1.0
+        var targetGain = 1.0
+
+        for (i in 0 until n) {
+            if (i % ctrlHop == 0) {
+                val usrTime = i.toDouble() / sampleRate
+                val refTime = usrTime - latencySec
+                val uFr = nearestVoicedFrame(userFrames, usrTime)
+                val rFr = nearestVoicedFrame(referenceFrames, refTime)
+                if (uFr != null && rFr != null) {
+                    val targetMidi = rFr.midi + octaveShiftSemitones.toDouble()
+                    val rawDelta = targetMidi - uFr.midi
+                    targetRatio = if (abs(rawDelta) <= 4.5) 2.0.pow((rawDelta * 0.82) / 12.0) else 1.0
+                    val dbDiff = ((rFr.rmsDb - refMedDb) - (uFr.rmsDb - usrMedDb)) * 0.45
+                    targetGain = 10.0.pow(dbDiff.coerceIn(-4.5, 4.5) / 20.0)
+                } else {
+                    targetRatio = 1.0
+                    targetGain = 1.0
+                }
+            }
+
+            smoothRatio += (targetRatio - smoothRatio) * 0.0045
+            smoothGain += (targetGain - smoothGain) * 0.0012
+
+            val x = mono[i]
+            delayBuf[writeIdx] = x
+
+            val rate = 1.0 - smoothRatio
+            phase += rate / winLen.toDouble()
+            if (phase >= 1.0) phase -= floor(phase)
+            else if (phase < 0.0) phase += ceil(-phase)
+
+            val ph1 = phase
+            val ph2 = if (ph1 >= 0.5) ph1 - 0.5 else ph1 + 0.5
+            val d1 = ph1 * winLen.toDouble()
+            val d2 = ph2 * winLen.toDouble()
+            val w1 = (0.5 - 0.5 * cos(2.0 * PI * ph1)).toFloat()
+            val w2 = (0.5 - 0.5 * cos(2.0 * PI * ph2)).toFloat()
+
+            val s1 = readDelayLinear(delayBuf, writeIdx, d1, delayMask)
+            val s2 = readDelayLinear(delayBuf, writeIdx, d2, delayMask)
+
+            val wetAmt = min(1.0, abs(smoothRatio - 1.0) / 0.012).toFloat()
+            val pitched = s1 * w1 + s2 * w2
+            val blended = x * (1f - wetAmt) + pitched * wetAmt
+            val gained = blended * smoothGain.toFloat()
+            tuned[i] = (tanh((gained * 1.15f).toDouble()) / 1.15).toFloat()
+
+            writeIdx = (writeIdx + 1) and delayMask
+        }
+
+        // 轻量立体声录音棚混响 (wet=14%)
+        val combDelaysL = intArrayOf(1116, 1188, 1277, 1356)
+        val combDelaysR = intArrayOf(1139, 1211, 1300, 1379)
+        val combFb = 0.72f
+        val combsL = Array(4) { FloatArray(combDelaysL[it]) }
+        val combsR = Array(4) { FloatArray(combDelaysR[it]) }
+        val idxL = IntArray(4)
+        val idxR = IntArray(4)
+        val dampL = FloatArray(4)
+        val dampR = FloatArray(4)
+
+        val outL = FloatArray(n)
+        val outR = FloatArray(n)
+        var hpPrevX = 0f
+        var hpPrevY = 0f
+
+        for (i in 0 until n) {
+            val dry = tuned[i]
+            val hp = 0.965f * (hpPrevY + dry - hpPrevX)
+            hpPrevX = dry
+            hpPrevY = hp
+            val bright = dry + 0.14f * hp
+
+            var revL = 0f
+            var revR = 0f
+            for (c in 0 until 4) {
+                val yL = combsL[c][idxL[c]]
+                dampL[c] = yL * 0.78f + dampL[c] * 0.22f
+                combsL[c][idxL[c]] = bright + dampL[c] * combFb
+                idxL[c] = (idxL[c] + 1) % combDelaysL[c]
+                revL += yL
+
+                val yR = combsR[c][idxR[c]]
+                dampR[c] = yR * 0.78f + dampR[c] * 0.22f
+                combsR[c][idxR[c]] = bright + dampR[c] * combFb
+                idxR[c] = (idxR[c] + 1) % combDelaysR[c]
+                revR += yR
+            }
+            outL[i] = bright * 0.88f + (revL * 0.25f) * 0.14f
+            outR[i] = bright * 0.88f + (revR * 0.25f) * 0.14f
+        }
+
+        return Pair(outL, outR)
+    }
+
+    private fun readDelayLinear(buf: FloatArray, writeIdx: Int, delay: Double, mask: Int): Float {
+        val dInt = floor(delay).toInt()
+        val frac = (delay - dInt).toFloat()
+        val i0 = (writeIdx - dInt) and mask
+        val i1 = (i0 - 1) and mask
+        return buf[i0] * (1f - frac) + buf[i1] * frac
+    }
+
+    private fun nearestVoicedFrame(frames: List<PitchFrame>, time: Double): PitchFrame? {
+        if (frames.isEmpty()) return null
+        var lo = 0
+        var hi = frames.lastIndex
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (frames[mid].time < time) lo = mid + 1 else hi = mid
+        }
+        var best: PitchFrame? = null
+        var bestDist = 0.08
+        for (idx in max(0, lo - 1)..min(frames.lastIndex, lo + 1)) {
+            val fr = frames[idx]
+            val d = abs(fr.time - time)
+            if (fr.isVoiced && fr.midi > 0.0 && d < bestDist) {
+                bestDist = d
+                best = fr
+            }
+        }
+        return best
+    }
+
+    private fun median(values: List<Double>): Double {
+        if (values.isEmpty()) return -24.0
+        val s = values.sorted()
+        return s[s.size / 2]
+    }
+
     fun mixWavFiles(
         vocalWav: File,
         bgmWav: File,
@@ -158,8 +341,6 @@ object VoiceDemoLabService {
 
         val outL = FloatArray(totalFrames)
         val outR = FloatArray(totalFrames)
-        var peak = 0.001f
-
         for (i in 0 until totalFrames) {
             var l = if (i < bgm.first.size) bgm.first[i] * bgmGain else 0f
             var r = if (i < bgm.second.size) bgm.second[i] * bgmGain else 0f
@@ -170,14 +351,21 @@ object VoiceDemoLabService {
             }
             outL[i] = l
             outR[i] = r
-            val a = max(abs(l), abs(r))
+        }
+        writeStereoWav44k(outL, outR, outputWav)
+    }
+
+    private fun writeStereoWav44k(outL: FloatArray, outR: FloatArray, outputWav: File) {
+        val totalFrames = min(outL.size, outR.size)
+        var peak = 0.001f
+        for (i in 0 until totalFrames) {
+            val a = max(abs(outL[i]), abs(outR[i]))
             if (a > peak) peak = a
         }
-
         val scale = if (peak > 0.92f) 0.92f / peak else 1.0f
         val dataBytes = totalFrames * 4
         FileOutputStream(outputWav).use { fos ->
-            fos.write(SongSeparationService.buildWavHeader(dataBytes, sampleRate, channels = 2))
+            fos.write(SongSeparationService.buildWavHeader(dataBytes, 44_100, channels = 2))
             val chunkFrames = 8192
             val bb = ByteBuffer.allocate(chunkFrames * 4).order(ByteOrder.LITTLE_ENDIAN)
             var idx = 0
@@ -201,7 +389,6 @@ object VoiceDemoLabService {
         if (bytes.size <= 44) return Pair(FloatArray(0), FloatArray(0))
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
 
-        // 解析 RIFF/fmt/data chunk（容错任意扩展头）
         var pos = 12
         var channels = 1
         var srcRate = 44_100

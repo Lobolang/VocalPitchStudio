@@ -1,10 +1,11 @@
 import AVFoundation
 import Foundation
 
-/// 试验功能服务：用「我的音色」生成原唱唱功满分示范版（含原曲 BGM 混音回放）
-/// - 主引擎（真 AI 音色替换）：连接本机/局域网/云端开源 Seed-VC 服务（`POST /convert`），
-///   上传本次 10-30s 临时干声作音色样本 + 原曲 AI 分离干声，换音色后 100% 保留原唱六维唱功，再本地混入纯 BGM。
-/// - 离线快捷备选：无服务器时可在本地将本次录音延迟对齐并轻度平滑混入原曲纯 BGM 试听。
+/// 试验功能服务（双引擎）：用「我的音色」生成原唱唱功满分示范版（含原曲 BGM 混音回放）
+/// 1. 100%还原（AI 音色替换 + BGM）：连接你电脑 RTX 显卡免费跑的开源 Seed-VC（POST /convert），
+///    100% 保留原唱六维唱功并替换为你的音色，再本地混入原曲纯 BGM。
+/// 2. 手机离线百万修音 + BGM（0 依赖纯端侧）：延迟对齐 + 逐帧对照原唱音高曲线平滑自动修音
+///    + 原唱强弱动态包络贴合 + 轻量录音棚立体声混响 + 混入原曲纯 BGM。
 public enum VoiceDemoLabService {
     private static let serverURLKey = "vps_seedvc_server_url_v1"
 
@@ -19,7 +20,7 @@ public enum VoiceDemoLabService {
         public let engineLabel: String
     }
 
-    /// 1. 调用开源 Seed-VC 服务：输入原唱干声 + 我的音色参考 -> 返回「我的音色×原唱满分唱功」干声，并本地混入 BGM
+    /// 1. 真·100%原唱六维还原（Seed-VC AI 音色替换 + 原曲 BGM）
     public static func generateWithSeedVC(
         serverBaseURL: String,
         userVoiceURL: URL,
@@ -29,7 +30,7 @@ public enum VoiceDemoLabService {
     ) async throws -> GeneratedDemo {
         var base = serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if base.isEmpty {
-            throw NSError(domain: "VoiceDemoLab", code: -1, userInfo: [NSLocalizedDescriptionKey: "请先在右侧设置 Seed-VC 服务地址（例如 http://192.168.1.8:7865）"])
+            throw NSError(domain: "VoiceDemoLab", code: -1, userInfo: [NSLocalizedDescriptionKey: "请先填入电脑 Seed-VC 地址（如 http://192.168.1.8:7865），或直接点右侧「手机离线修音+BGM」"])
         }
         if !base.hasPrefix("http://") && !base.hasPrefix("https://") {
             base = "http://" + base
@@ -92,29 +93,228 @@ public enum VoiceDemoLabService {
             outputURL: mixURL
         )
 
-        return GeneratedDemo(vocalOnlyURL: vocalURL, fullMixURL: mixURL, engineLabel: "Seed-VC AI 音色满分版")
+        return GeneratedDemo(vocalOnlyURL: vocalURL, fullMixURL: mixURL, engineLabel: "100%还原(AI音色)")
     }
 
-    /// 2. 离线快捷混音版（无电脑服务时可用：自动补偿延迟 + 人声响度均衡 + 混入原曲纯 BGM）
-    public static func generateOfflineBgmMix(
+    /// 2. 手机纯离线百万修音版（逐帧音准对齐原唱 + 延迟对齐 + 强弱包络贴合 + 立体声混响 + 混入原曲 BGM）
+    public static func generateOfflineAutoTuneMix(
         userVoiceURL: URL,
         accompanimentURL: URL,
-        latencyMs: Double
+        userFrames: [PitchFrame],
+        referenceFrames: [PitchFrame],
+        latencyMs: Double,
+        octaveShiftSemitones: Int
     ) throws -> GeneratedDemo {
+        let targetRate = 44_100.0
+        let (rawL, rawR) = try decodeStereoFloat(userVoiceURL, targetRate: targetRate)
+        let monoCount = rawL.count
+        var mono = [Float](repeating: 0, count: monoCount)
+        for i in 0..<monoCount {
+            mono[i] = 0.5 * (rawL[i] + rawR[i])
+        }
+
+        let (tunedL, tunedR) = processOfflineAutoTuneVocal(
+            mono: mono,
+            sampleRate: targetRate,
+            userFrames: userFrames,
+            referenceFrames: referenceFrames,
+            latencySec: latencyMs / 1000.0,
+            octaveShiftSemitones: octaveShiftSemitones
+        )
+
         let tmpDir = FileManager.default.temporaryDirectory
-        let mixURL = tmpDir.appendingPathComponent("vps_lab_offline_mix_\(UUID().uuidString).wav")
+        let vocalURL = tmpDir.appendingPathComponent("vps_lab_tuned_vocal_\(UUID().uuidString).wav")
+        try writeStereoFloatWav(left: tunedL, right: tunedR, sampleRate: targetRate, outputURL: vocalURL)
+
+        let mixURL = tmpDir.appendingPathComponent("vps_lab_tuned_mix_\(UUID().uuidString).wav")
         try mixTracksToWav(
-            vocalURL: userVoiceURL,
+            vocalURL: vocalURL,
             bgmURL: accompanimentURL,
             vocalOffsetSec: -latencyMs / 1000.0,
-            vocalGain: 1.15,
-            bgmGain: 0.72,
+            vocalGain: 1.12,
+            bgmGain: 0.76,
             outputURL: mixURL
         )
-        return GeneratedDemo(vocalOnlyURL: userVoiceURL, fullMixURL: mixURL, engineLabel: "离线延迟对齐+BGM混音")
+        return GeneratedDemo(vocalOnlyURL: vocalURL, fullMixURL: mixURL, engineLabel: "离线修音版")
     }
 
-    /// 将人声与纯伴奏混合为标准 44.1kHz 立体声 16-bit PCM WAV（临时文件，退出自动删除）
+    /// 核心纯 DSP 百万修音处理（时间域双抽头平滑变调 + 原唱响度包络贴合 + 柔和压缩 + 录音棚立体声混响）
+    public static func processOfflineAutoTuneVocal(
+        mono: [Float],
+        sampleRate: Double,
+        userFrames: [PitchFrame],
+        referenceFrames: [PitchFrame],
+        latencySec: Double,
+        octaveShiftSemitones: Int
+    ) -> ([Float], [Float]) {
+        let n = mono.count
+        guard n > 0 else { return ([], []) }
+
+        // 统计原唱与用户的响度中位数（用于相对强弱起伏对齐）
+        let refVoiced = referenceFrames.filter { $0.isVoiced && $0.midi > 0 }
+        let usrVoiced = userFrames.filter { $0.isVoiced && $0.midi > 0 }
+        let refMedDb = median(refVoiced.map(\.rmsDb))
+        let usrMedDb = median(usrVoiced.map(\.rmsDb))
+
+        // 1. 双抽头 Hann 窗延迟线平滑实时修音（O(N) 极速、零金属电音伪影、严格保持时长不变）
+        let winLen = 1024 // ~23ms，最适合人声基频
+        let delayBufSize = 4096
+        let delayMask = delayBufSize - 1
+        var delayBuf = [Float](repeating: 0, count: delayBufSize)
+        var writeIdx = 0
+        var phase: Double = 0.0
+        var smoothRatio: Double = 1.0
+        var smoothGain: Double = 1.0
+
+        var tuned = [Float](repeating: 0, count: n)
+        let ctrlHop = 256 // 每 ~5.8ms 更新一次目标音高与动态包络
+        var targetRatio: Double = 1.0
+        var targetGain: Double = 1.0
+
+        for i in 0..<n {
+            if i % ctrlHop == 0 {
+                let usrTime = Double(i) / sampleRate
+                let refTime = usrTime - latencySec
+                let uFr = nearestVoicedFrame(in: userFrames, at: usrTime)
+                let rFr = nearestVoicedFrame(in: referenceFrames, at: refTime)
+
+                if let u = uFr, let r = rFr {
+                    let targetMidi = r.midi + Double(octaveShiftSemitones)
+                    let rawDelta = targetMidi - u.midi
+                    // 只修正合理歌唱误差（±4.5 半音内），保留 18% 自然微颤避免机器人感
+                    if abs(rawDelta) <= 4.5 {
+                        let corrected = rawDelta * 0.82
+                        targetRatio = pow(2.0, corrected / 12.0)
+                    } else {
+                        targetRatio = 1.0
+                    }
+                    // 强弱动态向原唱起伏温和贴合（限制在 ±4.5 dB 内避免破音）
+                    let refRel = r.rmsDb - refMedDb
+                    let usrRel = u.rmsDb - usrMedDb
+                    let dbDiff = max(-4.5, min(4.5, (refRel - usrRel) * 0.45))
+                    targetGain = pow(10.0, dbDiff / 20.0)
+                } else {
+                    // 辅音/气口/无声段自动回正 1.0，保持咬字清晰自然
+                    targetRatio = 1.0
+                    targetGain = 1.0
+                }
+            }
+
+            smoothRatio += (targetRatio - smoothRatio) * 0.0045
+            smoothGain += (targetGain - smoothGain) * 0.0012
+
+            let x = mono[i]
+            delayBuf[writeIdx] = x
+
+            let rate = 1.0 - smoothRatio
+            phase += rate / Double(winLen)
+            if phase >= 1.0 { phase -= floor(phase) }
+            else if phase < 0.0 { phase += ceil(-phase) }
+
+            let ph1 = phase
+            let ph2 = ph1 >= 0.5 ? (ph1 - 0.5) : (ph1 + 0.5)
+            let d1 = ph1 * Double(winLen)
+            let d2 = ph2 * Double(winLen)
+            let w1 = Float(0.5 - 0.5 * cos(2.0 * .pi * ph1))
+            let w2 = Float(0.5 - 0.5 * cos(2.0 * .pi * ph2))
+
+            let s1 = readDelayLinear(delayBuf, writeIdx: writeIdx, delay: d1, mask: delayMask)
+            let s2 = readDelayLinear(delayBuf, writeIdx: writeIdx, delay: d2, mask: delayMask)
+
+            // 仅在确实有音高修正时混入变调信号，已唱准时直通原声零损耗
+            let wetAmt = Float(min(1.0, abs(smoothRatio - 1.0) / 0.012))
+            let pitched = s1 * w1 + s2 * w2
+            let blended = x * (1.0 - wetAmt) + pitched * wetAmt
+
+            // 轻柔压缩 + 软限幅防削波
+            let gained = blended * Float(smoothGain)
+            tuned[i] = tanh(gained * 1.15) / 1.15
+
+            writeIdx = (writeIdx + 1) & delayMask
+        }
+
+        // 2. 轻量录音棚立体声混响（4 并联梳状滤波 + 轻度左右错相，wet=13% 融进伴奏不干涩）
+        let combDelaysL = [1116, 1188, 1277, 1356]
+        let combDelaysR = [1139, 1211, 1300, 1379]
+        let combFb: Float = 0.72
+        var combsL = combDelaysL.map { [Float](repeating: 0, count: $0) }
+        var combsR = combDelaysR.map { [Float](repeating: 0, count: $0) }
+        var idxL = [Int](repeating: 0, count: 4)
+        var idxR = [Int](repeating: 0, count: 4)
+        var dampL = [Float](repeating: 0, count: 4)
+        var dampR = [Float](repeating: 0, count: 4)
+
+        var outL = [Float](repeating: 0, count: n)
+        var outR = [Float](repeating: 0, count: n)
+        var hpPrevX: Float = 0
+        var hpPrevY: Float = 0
+
+        for i in 0..<n {
+            let dry = tuned[i]
+            // 轻微高通去浑浊 + 空气感提亮
+            let hp = 0.965 * (hpPrevY + dry - hpPrevX)
+            hpPrevX = dry
+            hpPrevY = hp
+            let bright = dry + 0.14 * hp
+
+            var revL: Float = 0
+            var revR: Float = 0
+            for c in 0..<4 {
+                let yL = combsL[c][idxL[c]]
+                dampL[c] = yL * 0.78 + dampL[c] * 0.22
+                combsL[c][idxL[c]] = bright + dampL[c] * combFb
+                idxL[c] = (idxL[c] + 1) % combDelaysL[c]
+                revL += yL
+
+                let yR = combsR[c][idxR[c]]
+                dampR[c] = yR * 0.78 + dampR[c] * 0.22
+                combsR[c][idxR[c]] = bright + dampR[c] * combFb
+                idxR[c] = (idxR[c] + 1) % combDelaysR[c]
+                revR += yR
+            }
+            outL[i] = bright * 0.88 + (revL * 0.25) * 0.14
+            outR[i] = bright * 0.88 + (revR * 0.25) * 0.14
+        }
+
+        return (outL, outR)
+    }
+
+    @inline(__always)
+    private static func readDelayLinear(_ buf: [Float], writeIdx: Int, delay: Double, mask: Int) -> Float {
+        let dInt = Int(floor(delay))
+        let frac = Float(delay - Double(dInt))
+        let i0 = (writeIdx - dInt) & mask
+        let i1 = (i0 - 1) & mask
+        return buf[i0] * (1.0 - frac) + buf[i1] * frac
+    }
+
+    private static func nearestVoicedFrame(in frames: [PitchFrame], at time: Double) -> PitchFrame? {
+        guard !frames.isEmpty else { return nil }
+        var lo = 0, hi = frames.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if frames[mid].time < time { lo = mid + 1 } else { hi = mid }
+        }
+        let candidates = [max(0, lo - 1), lo, min(frames.count - 1, lo + 1)]
+        var best: PitchFrame?
+        var bestDist = 0.08
+        for idx in candidates {
+            let fr = frames[idx]
+            let d = abs(fr.time - time)
+            if fr.isVoiced && fr.midi > 0 && d < bestDist {
+                bestDist = d
+                best = fr
+            }
+        }
+        return best
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return -24.0 }
+        let s = values.sorted()
+        return s[s.count / 2]
+    }
+
     public static func mixTracksToWav(
         vocalURL: URL,
         bgmURL: URL,
@@ -124,54 +324,13 @@ public enum VoiceDemoLabService {
         outputURL: URL
     ) throws {
         let targetRate: Double = 44_100
-        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 2, interleaved: false)!
-
-        func decodeStereoFloat(_ url: URL) throws -> ([Float], [Float]) {
-            let file = try AVAudioFile(forReading: url)
-            let srcFmt = file.processingFormat
-            let converter = AVAudioConverter(from: srcFmt, to: targetFormat)!
-            let estOut = AVAudioFrameCount(Double(file.length) * (targetRate / srcFmt.sampleRate)) + 4096
-            var left: [Float] = []
-            var right: [Float] = []
-            left.reserveCapacity(Int(estOut))
-            right.reserveCapacity(Int(estOut))
-
-            let inBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: 16_384)!
-            let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 16_384)!
-            while true {
-                inBuf.frameLength = 0
-                try file.read(into: inBuf)
-                if inBuf.frameLength == 0 { break }
-                var consumed = false
-                var convErr: NSError?
-                outBuf.frameLength = 0
-                let _ = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
-                    if consumed {
-                        outStatus.pointee = .noDataNow
-                        return nil
-                    }
-                    consumed = true
-                    outStatus.pointee = .haveData
-                    return inBuf
-                }
-                if outBuf.frameLength > 0, let ch = outBuf.floatChannelData {
-                    let n = Int(outBuf.frameLength)
-                    left.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: n))
-                    right.append(contentsOf: UnsafeBufferPointer(start: ch[1], count: n))
-                }
-            }
-            return (left, right)
-        }
-
-        let (vocL, vocR) = try decodeStereoFloat(vocalURL)
-        let (bgmL, bgmR) = try decodeStereoFloat(bgmURL)
+        let (vocL, vocR) = try decodeStereoFloat(vocalURL, targetRate: targetRate)
+        let (bgmL, bgmR) = try decodeStereoFloat(bgmURL, targetRate: targetRate)
         let totalSamples = max(bgmL.count, vocL.count)
         let offsetSamples = Int((vocalOffsetSec * targetRate).rounded())
 
         var outL = [Float](repeating: 0, count: totalSamples)
         var outR = [Float](repeating: 0, count: totalSamples)
-        var peak: Float = 0.001
-
         for i in 0..<totalSamples {
             var l: Float = i < bgmL.count ? bgmL[i] * bgmGain : 0
             var r: Float = i < bgmR.count ? bgmR[i] * bgmGain : 0
@@ -182,15 +341,61 @@ public enum VoiceDemoLabService {
             }
             outL[i] = l
             outR[i] = r
-            let a = max(abs(l), abs(r))
+        }
+        try writeStereoFloatWav(left: outL, right: outR, sampleRate: targetRate, outputURL: outputURL)
+    }
+
+    private static func decodeStereoFloat(_ url: URL, targetRate: Double) throws -> ([Float], [Float]) {
+        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 2, interleaved: false)!
+        let file = try AVAudioFile(forReading: url)
+        let srcFmt = file.processingFormat
+        let converter = AVAudioConverter(from: srcFmt, to: targetFormat)!
+        let estOut = AVAudioFrameCount(Double(file.length) * (targetRate / srcFmt.sampleRate)) + 4096
+        var left: [Float] = []
+        var right: [Float] = []
+        left.reserveCapacity(Int(estOut))
+        right.reserveCapacity(Int(estOut))
+
+        let inBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: 16_384)!
+        let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 16_384)!
+        while true {
+            inBuf.frameLength = 0
+            try file.read(into: inBuf)
+            if inBuf.frameLength == 0 { break }
+            var consumed = false
+            var convErr: NSError?
+            outBuf.frameLength = 0
+            let _ = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return inBuf
+            }
+            if outBuf.frameLength > 0, let ch = outBuf.floatChannelData {
+                let n = Int(outBuf.frameLength)
+                left.append(contentsOf: UnsafeBufferPointer(start: ch[0], count: n))
+                right.append(contentsOf: UnsafeBufferPointer(start: ch[1], count: n))
+            }
+        }
+        return (left, right)
+    }
+
+    private static func writeStereoFloatWav(left: [Float], right: [Float], sampleRate: Double, outputURL: URL) throws {
+        let totalSamples = min(left.count, right.count)
+        var peak: Float = 0.001
+        for i in 0..<totalSamples {
+            let a = max(abs(left[i]), abs(right[i]))
             if a > peak { peak = a }
         }
-
         let normScale: Float = peak > 0.92 ? (0.92 / peak) : 1.0
         try? FileManager.default.removeItem(at: outputURL)
+        let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: false)!
         let outSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: targetRate,
+            AVSampleRateKey: sampleRate,
             AVNumberOfChannelsKey: 2,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
@@ -205,8 +410,8 @@ public enum VoiceDemoLabService {
             buf.frameLength = AVAudioFrameCount(n)
             if let ch = buf.floatChannelData {
                 for k in 0..<n {
-                    ch[0][k] = outL[idx + k] * normScale
-                    ch[1][k] = outR[idx + k] * normScale
+                    ch[0][k] = left[idx + k] * normScale
+                    ch[1][k] = right[idx + k] * normScale
                 }
             }
             try outFile.write(from: buf)

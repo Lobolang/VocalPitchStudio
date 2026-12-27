@@ -78,4 +78,28 @@ class VocalCueAnalyzerTest {
 
         assertTrue(sheet.envelopeValue(1.4) > sheet.envelopeValue(2.1) + 0.3f)
     }
+
+    @Test
+    fun offlineAutoTunePreservesDurationAndProducesValidAudio() {
+        val sr = 44_100.0
+        val count = 22_050
+        val mono = FloatArray(count) { i -> (0.4 * sin(2.0 * PI * 440.0 * i / sr)).toFloat() }
+        val uFrames = List(50) { k -> PitchFrame(k * 0.01, 440.0, 69.0, 0.9, -18.0, true) }
+        val rFrames = List(50) { k -> PitchFrame(k * 0.01, PitchMath.midiToFreq(71.0), 71.0, 0.9, -14.0, true) }
+
+        val (outL, outR) = com.vocalpitchstudio.app.audio.VoiceDemoLabService.processOfflineAutoTuneVocal(
+            mono = mono,
+            sampleRate = sr,
+            userFrames = uFrames,
+            referenceFrames = rFrames,
+            latencySec = 0.0,
+            octaveShiftSemitones = 0
+        )
+
+        assertEquals(count, outL.size)
+        assertEquals(count, outR.size)
+        val peak = outL.maxOf { kotlin.math.abs(it) }
+        assertTrue(peak > 0.1f)
+        assertTrue(outL.all { it.isFinite() })
+    }
 }

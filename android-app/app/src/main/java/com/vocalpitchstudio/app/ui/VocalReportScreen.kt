@@ -826,7 +826,7 @@ fun VocalReportScreen(
 
                     if (showTimbreLab) {
                         Text(
-                            "连接你电脑的开源 Seed-VC（RTX 显卡免费本地跑），用本次干声作音色样本，按原唱六维唱功重唱并混入原曲 BGM 回放。",
+                            "双引擎试验：点「离线修音+BGM」直接在手机本地按原唱音准/强弱自动修音并混入伴奏；填电脑 Seed-VC 地址可解锁 100% 还原原唱六维的 AI 音色替换。",
                             fontSize = 10.5.sp,
                             color = KTVColors.TextSecondary
                         )
@@ -906,7 +906,8 @@ fun VocalReportScreen(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(9.dp))
-                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .background(KTVColors.NeonCyan.copy(alpha = 0.20f))
+                                    .border(0.9.dp, KTVColors.NeonCyan.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
                                     .clickable(enabled = !isGeneratingDemo && hasTempMine && accBgmFile != null) {
                                         val uFile = tempUserWavFile ?: return@clickable
                                         val bFile = accBgmFile ?: return@clickable
@@ -915,20 +916,23 @@ fun VocalReportScreen(
                                         demoPlayer = null
                                         isPlayingDemo = false
                                         isGeneratingDemo = true
-                                        labStatus = "正在本地对齐延迟并混入 BGM…"
+                                        labStatus = "手机离线正在按原唱音准与强弱修音 + 混入 BGM…"
                                         scope.launch {
                                             runCatching {
-                                                VoiceDemoLabService.generateOfflineBgmMix(
+                                                VoiceDemoLabService.generateOfflineAutoTuneMix(
                                                     cacheDir = context.cacheDir,
                                                     userVoiceFile = uFile,
                                                     accompanimentFile = bFile,
-                                                    latencyMs = report.estimatedLatencyMs
+                                                    userFrames = report.userFrames,
+                                                    referenceFrames = reference?.frames.orEmpty(),
+                                                    latencyMs = report.estimatedLatencyMs,
+                                                    octaveShiftSemitones = report.octaveShiftSemitones
                                                 )
                                             }.onSuccess { res ->
                                                 generatedDemo = res
-                                                labStatus = "✓ 已生成离线 BGM 混音试听"
+                                                labStatus = "✓ 已生成手机离线百万修音版（含 BGM，退出自动清理）"
                                             }.onFailure { err ->
-                                                labStatus = "混音失败：${err.message}"
+                                                labStatus = "离线修音失败：${err.message}"
                                             }
                                             isGeneratingDemo = false
                                         }
@@ -936,7 +940,7 @@ fun VocalReportScreen(
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("离线BGM混音", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.8f))
+                                Text("🎛 离线修音+BGM", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
                             }
                         }
 

@@ -677,7 +677,7 @@ struct VocalReportView: View {
 
             if showTimbreLab {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("连接你电脑的开源 Seed-VC（RTX 显卡免费本地跑），用本次干声作音色样本，按原唱六维唱功重唱并混入原曲 BGM 回放。")
+                    Text("双引擎试验：点「离线修音+BGM」直接在手机本地按原唱音准/强弱自动修音并混入伴奏；填电脑 Seed-VC 地址可解锁 100% 还原原唱六维的 AI 音色替换。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
@@ -718,12 +718,13 @@ struct VocalReportView: View {
                         Button {
                             runOfflineMixDemo()
                         } label: {
-                            Text("离线BGM混音")
+                            Text("🎛 离线修音+BGM")
                                 .font(.caption2.bold())
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
-                                .foregroundStyle(.white.opacity(0.8))
+                                .background(KTVTheme.neonCyan.opacity(0.20), in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.9))
+                                .foregroundStyle(KTVTheme.neonCyan)
                         }
                         .disabled(isGeneratingDemo || !hasTempUserAudio || accompanimentAudioURL == nil)
                     }
@@ -811,23 +812,29 @@ struct VocalReportView: View {
         pausePlayback()
         stopDemoPlayback()
         isGeneratingDemo = true
-        labStatusText = "正在本地对齐延迟并混入 BGM…"
+        labStatusText = "手机离线正在按原唱音准与强弱修音 + 混入 BGM…"
         let lag = report.estimatedLatencyMs
+        let uFrames = report.userFrames
+        let rFrames = reference?.frames ?? []
+        let oct = report.octaveShiftSemitones
         Task.detached {
             do {
-                let res = try VoiceDemoLabService.generateOfflineBgmMix(
+                let res = try VoiceDemoLabService.generateOfflineAutoTuneMix(
                     userVoiceURL: uURL,
                     accompanimentURL: bURL,
-                    latencyMs: lag
+                    userFrames: uFrames,
+                    referenceFrames: rFrames,
+                    latencyMs: lag,
+                    octaveShiftSemitones: oct
                 )
                 await MainActor.run {
                     generatedDemo = res
-                    labStatusText = "✓ 已生成离线 BGM 混音试听"
+                    labStatusText = "✓ 已生成手机离线百万修音版（含 BGM，退出自动清理）"
                     isGeneratingDemo = false
                 }
             } catch {
                 await MainActor.run {
-                    labStatusText = "混音失败：\(error.localizedDescription)"
+                    labStatusText = "离线修音失败：\(error.localizedDescription)"
                     isGeneratingDemo = false
                 }
             }
