@@ -68,8 +68,6 @@ jobs:
           set +e
           set -o pipefail
           if [ -n "${SIM_ID:-}" ]; then
-            xcrun simctl boot "$SIM_ID" 2>/dev/null || true
-            xcrun simctl bootstatus "$SIM_ID" -b
             xcodebuild test-without-building \
               -project VocalPitchStudio.xcodeproj \
               -scheme VocalPitchStudio \
@@ -91,6 +89,7 @@ jobs:
 
       - name: Build Unsigned Release App for iPhone (arm64)
         working-directory: ios-app
+        timeout-minutes: 10
         run: |
           set +e
           set -o pipefail
@@ -101,6 +100,7 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath build \
+            SWIFT_COMPILATION_MODE=singlefile \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" 2>&1 | tee build.log
