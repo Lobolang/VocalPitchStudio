@@ -297,7 +297,7 @@ final class VocalCueAnalyzerTests: XCTestCase {
         let dur = 20.0
         let total = Int(sr * dur)
         var monoVoc = [Float](repeating: 0.0005, count: total)
-        var monoAcc = [Float](repeating: 0.15, count: total)
+        let monoAcc = [Float](repeating: 0.15, count: total)
 
         // 1. 0..3s 前奏纯乐器微弱串音（ratio ~ 10%）
         for i in 1000..<2500 { monoVoc[i] = 0.05 }
@@ -308,7 +308,7 @@ final class VocalCueAnalyzerTests: XCTestCase {
         // 4. 16..18s 无歌词吉他独奏微串音（ratio ~ 8%）
         for i in 16000..<18000 { monoVoc[i] = 0.045 }
 
-        let lrc = LRCLyrics(lines: [LRCLine(time: 5.0, text: "尘埃", endTime: 19.0)])
+        let lrc = LRCLyrics(lines: [LRCLine(time: 5.0, endTime: 19.0, text: "尘埃")])
         let rawFrames = [
             PitchFrame(time: 1.5, frequency: 440.0, midi: 69.0, confidence: 0.75, rmsDb: -26.0, isVoiced: true), // 前奏乐器
             PitchFrame(time: 6.5, frequency: 440.0, midi: 69.0, confidence: 0.85, rmsDb: -14.0, isVoiced: true), // 歌词内人声
