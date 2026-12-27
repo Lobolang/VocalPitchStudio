@@ -477,20 +477,20 @@ public enum LRCParser {
         for i in 0..<nonEmpty.count {
             let cur = nonEmpty[i]
             let charCount = cur.text.filter { !$0.isWhitespace }.count
-            // 留足长假声拖音/转音/气声尾音余量（绝不提前截断假声长音！）
-            let estMaxSingDur = max(4.2, min(14.5, Double(charCount) * 0.65 + 3.4))
+            // 收紧纯伴奏间奏溢出，真正超出歌词行的高潮长拖音/假声哼唱由 AI-VAD 人声能量自动放行！
+            let estMaxSingDur = max(3.6, min(11.0, Double(charCount) * 0.55 + 2.8))
             let nextTime = (i + 1 < nonEmpty.count) ? nonEmpty[i + 1].time : duration
-            let wStart = max(0.0, cur.time - 0.60)
-            let wEnd = min(duration, min(nextTime + 0.45, cur.time + estMaxSingDur))
+            let wStart = max(0.0, cur.time - 0.50)
+            let wEnd = min(duration, min(nextTime + 0.35, cur.time + estMaxSingDur))
             if wEnd > wStart {
                 rawWindows.append((wStart, wEnd))
             }
         }
 
-        // 合并相邻或重叠的演唱窗口
+        // 仅合并极近邻窗口，保留真实间奏间隙以便 AI-VAD 剔除无歌词纯伴奏
         var merged: [(start: Double, end: Double)] = []
         for w in rawWindows {
-            if let last = merged.last, w.start <= last.end + 0.85 {
+            if let last = merged.last, w.start <= last.end + 0.55 {
                 merged[merged.count - 1].end = max(last.end, w.end)
             } else {
                 merged.append(w)

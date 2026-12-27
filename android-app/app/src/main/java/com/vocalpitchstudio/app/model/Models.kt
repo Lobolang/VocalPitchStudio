@@ -66,7 +66,8 @@ data class ReferenceAnalysis(
     val estimatedKey: String,
     val separationMode: String,
     val frames: List<PitchFrame>,
-    val phrases: List<VocalPhrase>
+    val phrases: List<VocalPhrase>,
+    val analysisVersion: Int = 1
 )
 
 data class SongPackage(

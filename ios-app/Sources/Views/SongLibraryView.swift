@@ -235,6 +235,15 @@ struct SongLibraryView: View {
                                 .foregroundStyle(KTVTheme.neonPink)
                         }
                         .buttonStyle(.plain)
+                    } else if (song.separationMode == "ai_mdx" || song.separationMode == "coreml_mdx") && !library.isImporting {
+                        Button {
+                            Task { _ = await library.reanalyzeSongFromSeparatedStems(song) }
+                        } label: {
+                            Text("精修制谱")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(KTVTheme.neonAmber)
+                        }
+                        .buttonStyle(.plain)
                     }
                     if !song.hasLyrics {
                         Button {

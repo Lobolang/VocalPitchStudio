@@ -44,8 +44,126 @@ import kotlin.math.tanh
  * - 人声能量比 + 同步歌词时段双重过滤纯前奏/间奏，背景音乐绝不生成跟唱音高条
  */
 object SongSeparationService {
+    const val CURRENT_ANALYSIS_VERSION = 2
     private const val N_FFT = 2048
     private const val HOP_SIZE = 512
+
+    /** 直接从磁盘上已分离好的 vocals.wav + accompaniment.wav 重新执行 v2.1 AI-VAD + 多段转音精修制谱（仅需 ~1.5 秒） */
+    fun reanalyzeFromSeparatedStems(
+        songId: String,
+        title: String,
+        outputDir: File,
+        separationMode: String,
+        lrc: LRCLyrics?
+    ): ReferenceAnalysis {
+        val vocalsWav = File(outputDir, "vocals.wav")
+        val accWav = File(outputDir, "accompaniment.wav")
+        require(vocalsWav.exists() && accWav.exists()) { "已分离音轨不存在，请重新分离" }
+
+        val (sampleRate, totalFrames, vocBlockDbs, vocBlockEnvs, vocalDomRatio) = scanSeparatedWavStats(vocalsWav, accWav)
+        require(totalFrames > N_FFT) { "音轨内容过短" }
+
+        val isAi = (separationMode == "ai_mdx" || separationMode == "coreml_mdx")
+        val duration = totalFrames.toDouble() / sampleRate.toDouble()
+        val f0Hop = max(1, (sampleRate * 0.01).roundToInt())
+        val f0HopSec = f0Hop.toDouble() / sampleRate.toDouble()
+        val (adaptiveRms, vocalP95Db) = computeThresholdAndP95FromEnv(vocBlockDbs, 1.0f, isAiSeparated = isAi)
+
+        val rawFrames = extractF0StreamingFromWav(
+            vocalsWav = vocalsWav,
+            sampleRate = sampleRate,
+            hopSamples = f0Hop,
+            rmsDbThreshold = adaptiveRms,
+            vocalP95Db = vocalP95Db,
+            vocalDominanceEnv = vocalDomRatio,
+            envBlockSec = 0.04,
+            duration = duration,
+            lrc = lrc,
+            isAiSeparated = isAi
+        )
+        val rawPhrases = segmentPhrases(rawFrames, f0HopSec, lrc = lrc)
+        val finalPhrases = filterPhrasesWithLyrics(rawPhrases, lrc, duration, isAiSeparated = isAi)
+        val syncedFrames = syncFramesWithPhrases(rawFrames, finalPhrases)
+
+        return ReferenceAnalysis(
+            songId = songId,
+            title = title,
+            duration = round(duration * 1000.0) / 1000.0,
+            sampleRate = sampleRate,
+            hopSeconds = f0HopSec,
+            estimatedBpm = estimateBpmFromEnv(vocBlockEnvs, blockSec = 0.04),
+            estimatedKey = estimateKey(syncedFrames),
+            separationMode = separationMode,
+            frames = syncedFrames,
+            phrases = finalPhrases,
+            analysisVersion = CURRENT_ANALYSIS_VERSION
+        )
+    }
+
+    private data class StemScanStats(
+        val sampleRate: Int,
+        val totalFrames: Int,
+        val vocBlockDbs: DoubleArray,
+        val vocBlockEnvs: DoubleArray,
+        val vocalDomRatio: FloatArray
+    )
+
+    private fun scanSeparatedWavStats(vocalsWav: File, accWav: File): StemScanStats {
+        val hdr = ByteArray(44)
+        FileInputStream(vocalsWav).use { it.read(hdr) }
+        val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+        val sampleRate = bb.getInt(24).coerceAtLeast(8000)
+        val dataBytes = min(vocalsWav.length(), accWav.length()) - 44L
+        val totalFrames = max(0L, dataBytes / 4L).toInt()
+        val envBlockLen = max(1, (sampleRate * 0.04).toInt())
+        val numBlocks = max(1, (totalFrames + envBlockLen - 1) / envBlockLen)
+        val vocSq = DoubleArray(numBlocks)
+        val accSq = DoubleArray(numBlocks)
+        val counts = IntArray(numBlocks)
+
+        val vBuf = ByteArray(16384)
+        val aBuf = ByteArray(16384)
+        var frameIdx = 0
+        BufferedInputStream(FileInputStream(vocalsWav), 65536).use { vIn ->
+            BufferedInputStream(FileInputStream(accWav), 65536).use { aIn ->
+                vIn.skip(44)
+                aIn.skip(44)
+                while (frameIdx < totalFrames) {
+                    val rv = vIn.read(vBuf)
+                    val ra = aIn.read(aBuf)
+                    val r = min(rv, ra)
+                    if (r <= 0) break
+                    val nF = min(r / 4, totalFrames - frameIdx)
+                    for (i in 0 until nF) {
+                        val p = i * 4
+                        val vl = ((vBuf[p + 1].toInt() shl 8) or (vBuf[p].toInt() and 0xFF)).toShort() / 32768.0
+                        val vr = ((vBuf[p + 3].toInt() shl 8) or (vBuf[p + 2].toInt() and 0xFF)).toShort() / 32768.0
+                        val al = ((aBuf[p + 1].toInt() shl 8) or (aBuf[p].toInt() and 0xFF)).toShort() / 32768.0
+                        val ar = ((aBuf[p + 3].toInt() shl 8) or (aBuf[p + 2].toInt() and 0xFF)).toShort() / 32768.0
+                        val vm = 0.5 * (vl + vr)
+                        val am = 0.5 * (al + ar)
+                        val b = min(numBlocks - 1, (frameIdx + i) / envBlockLen)
+                        vocSq[b] += vm * vm
+                        accSq[b] += am * am
+                        counts[b]++
+                    }
+                    frameIdx += nF
+                }
+            }
+        }
+        val dbs = DoubleArray(numBlocks)
+        val envs = DoubleArray(numBlocks)
+        val dom = FloatArray(numBlocks)
+        for (b in 0 until numBlocks) {
+            val c = max(1, counts[b])
+            val vMs = vocSq[b] / c
+            val aMs = accSq[b] / c
+            envs[b] = sqrt(vMs + 1e-12)
+            dbs[b] = 20.0 * log10(envs[b] + 1e-12)
+            dom[b] = (vMs / (vMs + aMs + 1e-12)).toFloat()
+        }
+        return StemScanStats(sampleRate, frameIdx, dbs, envs, dom)
+    }
 
     fun processImportedSong(
         sourceFile: File,
@@ -109,16 +227,17 @@ object SongSeparationService {
             tempVocRaw.delete()
             tempAccRaw.delete()
 
-            onProgress(SeparationProgress("正在提取原唱参考音高曲线 (F0)...", 0.78f))
+            onProgress(SeparationProgress("正在通过 AI-VAD 提取原唱音高与转音音符...", 0.78f))
             val duration = totalFrames.toDouble() / sampleRate.toDouble()
             val f0Hop = max(1, (sampleRate * 0.01).roundToInt())
             val f0HopSec = f0Hop.toDouble() / sampleRate.toDouble()
-            val adaptiveRms = computeAdaptiveThresholdFromEnv(stats.vocBlockDbs, vocGain, isAiSeparated = usedAi)
+            val (adaptiveRms, vocalP95Db) = computeThresholdAndP95FromEnv(stats.vocBlockDbs, vocGain, isAiSeparated = usedAi)
             val rawFrames = extractF0StreamingFromWav(
                 vocalsWav = vocalsWav,
                 sampleRate = sampleRate,
                 hopSamples = f0Hop,
                 rmsDbThreshold = adaptiveRms,
+                vocalP95Db = vocalP95Db,
                 vocalDominanceEnv = stats.vocalDomRatio,
                 envBlockSec = 0.04,
                 duration = duration,
@@ -135,6 +254,7 @@ object SongSeparationService {
                     ?: LRCParser.fetchOnlineLyrics(title, duration)
             }
             val finalPhrases = filterPhrasesWithLyrics(rawPhrases, finalLrc, duration, isAiSeparated = usedAi)
+            val syncedFrames = syncFramesWithPhrases(rawFrames, finalPhrases)
 
             val analysis = ReferenceAnalysis(
                 songId = songId,
@@ -143,10 +263,11 @@ object SongSeparationService {
                 sampleRate = sampleRate,
                 hopSeconds = f0HopSec,
                 estimatedBpm = estimateBpmFromEnv(stats.vocBlockEnvs, blockSec = 0.04),
-                estimatedKey = estimateKey(rawFrames),
+                estimatedKey = estimateKey(syncedFrames),
                 separationMode = if (usedAi) "ai_mdx" else "dsp_offline_v2",
-                frames = rawFrames,
-                phrases = finalPhrases
+                frames = syncedFrames,
+                phrases = finalPhrases,
+                analysisVersion = CURRENT_ANALYSIS_VERSION
             )
 
             onProgress(SeparationProgress("制谱完成！", 1.0f))
@@ -779,12 +900,13 @@ object SongSeparationService {
         }
     }
 
-    /** 流式读取 vocals.wav 提取 F0 音高轨（过滤纯背景音乐同时完整保留假声、弱气声与桥段哼唱） */
+    /** 流式读取 vocals.wav 提取 F0 音高轨（v2.1 AI-VAD 纯人声门控 + 高潮微断帧桥接 + 孤立毛刺清除） */
     private fun extractF0StreamingFromWav(
         vocalsWav: File,
         sampleRate: Int,
         hopSamples: Int,
         rmsDbThreshold: Double,
+        vocalP95Db: Double,
         vocalDominanceEnv: FloatArray,
         envBlockSec: Double,
         duration: Double,
@@ -795,12 +917,11 @@ object SongSeparationService {
         val tracker = RealtimePitchTracker(
             frameSize = frameSize,
             minFrequency = 65.0,
-            maxFrequency = 1380.0,
-            clarityThreshold = if (isAiSeparated) 0.54 else 0.62,
+            maxFrequency = 1500.0,
+            clarityThreshold = if (isAiSeparated) 0.46 else 0.60,
             rmsDbThreshold = rmsDbThreshold
         )
-        val activeWindows = LRCParser.vocalActiveWindows(lrc, duration)
-        val frames = ArrayList<PitchFrame>()
+        val rawList = ArrayList<PitchFrame>()
         val ring = FloatArray(frameSize + hopSamples * 4)
         var ringCount = 0
         var totalConsumed = 0L
@@ -830,36 +951,7 @@ object SongSeparationService {
                     if (ringCount >= frameSize) {
                         System.arraycopy(ring, 0, window, 0, frameSize)
                         val centerTime = (totalConsumed + frameSize * 0.5) / sampleRate.toDouble()
-                        val rawFrame = tracker.processRealtimeFrame(window, sampleRate.toDouble(), centerTime)
-
-                        val envIdx = (centerTime / envBlockSec).toInt().coerceIn(0, vocalDominanceEnv.lastIndex)
-                        val domRatio = vocalDominanceEnv[envIdx]
-                        val inLyricWindow = activeWindows.isEmpty() || activeWindows.any { centerTime in it.first..it.second }
-                        val lowInstrument = rawFrame.frequency < 72.0
-                        val shouldDrop = if (!rawFrame.isVoiced) {
-                            false
-                        } else if (lowInstrument) {
-                            true
-                        } else if (isAiSeparated) {
-                            if (inLyricWindow) {
-                                domRatio < 0.035f
-                            } else {
-                                !(domRatio >= 0.08f && rawFrame.rmsDb >= rmsDbThreshold + 4.0 && rawFrame.confidence >= 0.62)
-                            }
-                        } else {
-                            if (!inLyricWindow) {
-                                true
-                            } else {
-                                val minRatio = if (activeWindows.isEmpty()) 0.22f else 0.14f
-                                domRatio < minRatio
-                            }
-                        }
-                        val finalFrame = if (shouldDrop) {
-                            rawFrame.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
-                        } else {
-                            rawFrame
-                        }
-                        frames.add(finalFrame)
+                        rawList.add(tracker.processRealtimeFrame(window, sampleRate.toDouble(), centerTime))
 
                         val rem = ringCount - hopSamples
                         if (rem > 0) System.arraycopy(ring, hopSamples, ring, 0, rem)
@@ -869,19 +961,150 @@ object SongSeparationService {
                 }
             }
         }
-        return frames
+
+        val hopSec = hopSamples.toDouble() / sampleRate.toDouble()
+        val bridged = bridgeShortVoicedGaps(rawList, rmsDbThreshold)
+        val filtered = filterFramesWithAiVad(
+            frames = bridged,
+            vocalDominanceEnv = vocalDominanceEnv,
+            envBlockSec = envBlockSec,
+            duration = duration,
+            lrc = lrc,
+            isAiSeparated = isAiSeparated,
+            rmsDbThreshold = rmsDbThreshold,
+            vocalP95Db = vocalP95Db
+        )
+        return pruneIsolatedVoicedBlips(filtered, hopSec)
     }
 
-    private fun computeAdaptiveThresholdFromEnv(blockDbs: DoubleArray, gain: Float, isAiSeparated: Boolean = false): Double {
-        if (blockDbs.size < 5) return if (isAiSeparated) -46.0 else -42.0
+    fun bridgeShortVoicedGaps(
+        frames: List<PitchFrame>,
+        adaptiveRmsDb: Double,
+        maxGapFrames: Int = 3
+    ): List<PitchFrame> {
+        if (frames.size <= maxGapFrames + 2) return frames
+        val out = frames.toMutableList()
+        var i = 1
+        while (i < out.size - 1) {
+            if (!out[i].isVoiced && out[i - 1].isVoiced) {
+                var j = i
+                while (j < out.size && !out[j].isVoiced && (j - i) < maxGapFrames) j++
+                val gapLen = j - i
+                if (gapLen in 1..maxGapFrames && j < out.size && out[j].isVoiced) {
+                    val left = out[i - 1]
+                    val right = out[j]
+                    val loudEnough = (i until j).all { out[it].rmsDb >= adaptiveRmsDb + 4.0 }
+                    if (loudEnough && abs(right.midi - left.midi) <= 2.5) {
+                        for (k in 0 until gapLen) {
+                            val frac = (k + 1).toDouble() / (gapLen + 1).toDouble()
+                            val m = left.midi + (right.midi - left.midi) * frac
+                            val orig = out[i + k]
+                            out[i + k] = orig.copy(
+                                frequency = PitchMath.midiToFreq(m),
+                                midi = m,
+                                confidence = min(left.confidence, right.confidence) * 0.9,
+                                isVoiced = true
+                            )
+                        }
+                    }
+                }
+                i = max(i + 1, j)
+            } else {
+                i++
+            }
+        }
+        return out
+    }
+
+    fun filterFramesWithAiVad(
+        frames: List<PitchFrame>,
+        vocalDominanceEnv: FloatArray,
+        envBlockSec: Double,
+        duration: Double,
+        lrc: LRCLyrics?,
+        isAiSeparated: Boolean,
+        rmsDbThreshold: Double,
+        vocalP95Db: Double
+    ): List<PitchFrame> {
+        val activeWindows = LRCParser.vocalActiveWindows(lrc, duration)
+        val hasLyrics = activeWindows.isNotEmpty()
+        val firstLyricStart = activeWindows.firstOrNull()?.first ?: 0.0
+
+        return frames.map { fr ->
+            if (!fr.isVoiced || fr.midi <= 0.0) return@map fr
+            if (fr.frequency < 72.0) return@map fr.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
+
+            val envIdx = if (vocalDominanceEnv.isEmpty()) 0 else (fr.time / envBlockSec).toInt().coerceIn(0, vocalDominanceEnv.lastIndex)
+            val domRatio = if (vocalDominanceEnv.isEmpty()) 0.5f else vocalDominanceEnv[envIdx]
+            val inLyricWindow = !hasLyrics || activeWindows.any { fr.time in it.first..it.second }
+
+            val drop = if (isAiSeparated) {
+                if (!hasLyrics) {
+                    domRatio < 0.16f || fr.rmsDb < max(rmsDbThreshold + 2.0, vocalP95Db - 26.0)
+                } else if (inLyricWindow) {
+                    domRatio < 0.065f || fr.rmsDb < rmsDbThreshold
+                } else if (fr.time < max(0.0, firstLyricStart - 0.60)) {
+                    !(domRatio >= 0.42f && fr.rmsDb >= vocalP95Db - 15.0 && fr.confidence >= 0.72)
+                } else {
+                    !(domRatio >= 0.26f && fr.rmsDb >= max(rmsDbThreshold + 6.0, vocalP95Db - 18.0) && fr.confidence >= 0.52)
+                }
+            } else {
+                if (!inLyricWindow) true
+                else domRatio < (if (!hasLyrics) 0.24f else 0.14f)
+            }
+            if (drop) fr.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false) else fr
+        }
+    }
+
+    fun pruneIsolatedVoicedBlips(
+        frames: List<PitchFrame>,
+        hopSeconds: Double,
+        minIslandSec: Double = 0.12,
+        surroundSilenceSec: Double = 0.28
+    ): List<PitchFrame> {
+        if (frames.isEmpty()) return frames
+        val minFrames = max(2, (minIslandSec / hopSeconds).roundToInt())
+        val padFrames = max(3, (surroundSilenceSec / hopSeconds).roundToInt())
+        val out = frames.toMutableList()
+        var i = 0
+        while (i < out.size) {
+            if (!out[i].isVoiced) { i++; continue }
+            var j = i
+            while (j < out.size && out[j].isVoiced) j++
+            if (j - i < minFrames) {
+                val leftQ = (max(0, i - padFrames) until i).all { !out[it].isVoiced }
+                val rightQ = (j until min(out.size, j + padFrames)).all { !out[it].isVoiced }
+                if (leftQ && rightQ) {
+                    for (k in i until j) {
+                        out[k] = out[k].copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
+                    }
+                }
+            }
+            i = j
+        }
+        return out
+    }
+
+    fun syncFramesWithPhrases(frames: List<PitchFrame>, phrases: List<VocalPhrase>): List<PitchFrame> {
+        if (phrases.isEmpty()) return frames
+        return frames.map { fr ->
+            if (!fr.isVoiced) return@map fr
+            val keep = phrases.any { fr.time in (it.startTime - 0.08)..(it.endTime + 0.08) }
+            if (keep) fr else fr.copy(frequency = 0.0, midi = 0.0, confidence = 0.0, isVoiced = false)
+        }
+    }
+
+    private fun computeThresholdAndP95FromEnv(blockDbs: DoubleArray, gain: Float, isAiSeparated: Boolean = false): Pair<Double, Double> {
+        if (blockDbs.size < 5) return (if (isAiSeparated) -46.0 else -42.0) to -14.0
         val gainDb = 20.0 * log10(max(1.0, gain.toDouble()))
         val sorted = blockDbs.map { min(0.0, it + gainDb) }.sorted()
         val p95 = sorted[min(sorted.lastIndex, (sorted.size * 0.95).toInt())]
-        return if (isAiSeparated) {
+        val floorDb = if (isAiSeparated) {
             (p95 - 34.0).coerceIn(-48.0, -30.0)
         } else {
             (p95 - 28.0).coerceIn(-45.0, -26.0)
         }
+        return floorDb to p95
     }
 
     private fun estimateBpmFromEnv(envs: DoubleArray, blockSec: Double): Double {
@@ -923,13 +1146,14 @@ object SongSeparationService {
                 if (windows.any { mid in it.first..it.second }) {
                     true
                 } else {
-                    isAiSeparated && nb.startTime >= max(0.0, firstWindowStart - 0.8) && nb.confidence >= 0.66
+                    isAiSeparated && nb.startTime >= max(0.0, firstWindowStart - 0.6) && nb.confidence >= 0.52
                 }
             }
             if (validNotes.isEmpty()) continue
             val sT = validNotes.first().startTime
             val eT = validNotes.last().endTime
-            if (eT - sT < 0.35) continue
+            val overlapsLyric = windows.any { eT >= it.first && sT <= it.second }
+            if (eT - sT < (if (overlapsLyric) 0.30 else 0.45)) continue
             kept.add(
                 VocalPhrase(
                     index = kept.size,
@@ -962,23 +1186,31 @@ object SongSeparationService {
         return header.array()
     }
 
+    /** v2.1 锚点式多段转音/花腔音符切分（告别尾窗漂移吞并三段转音，同时保护自然颤音不被误切） */
     fun quantizeNotes(
         phraseFrames: List<PitchFrame>,
         hopSeconds: Double,
-        minNoteDuration: Double = 0.13,
-        pitchMergeTolerance: Double = 0.65
+        minNoteDuration: Double = 0.08,
+        pitchMergeTolerance: Double = 0.62
     ): List<NoteBlock> {
         val notes = ArrayList<NoteBlock>()
-        val bucket = ArrayList<PitchFrame>()
+        var bucket = ArrayList<PitchFrame>()
+        var departureRun = ArrayList<PitchFrame>()
+        var departureDir = 0
 
-        fun flush() {
-            if (bucket.isEmpty()) return
-            val startT = bucket.first().time
-            val endT = bucket.last().time + hopSeconds
+        fun anchorMidiOf(frames: List<PitchFrame>): Double {
+            val core = frames.take(24).map { it.midi }.sorted()
+            return core[core.size / 2]
+        }
+
+        fun emitNote(frames: List<PitchFrame>) {
+            if (frames.isEmpty()) return
+            val startT = frames.first().time
+            val endT = frames.last().time + hopSeconds
             if (endT - startT >= minNoteDuration) {
-                val sortedM = bucket.map { it.midi }.sorted()
+                val sortedM = frames.map { it.midi }.sorted()
                 val medianM = sortedM[sortedM.size / 2]
-                val meanConf = bucket.map { it.confidence }.average()
+                val meanConf = frames.map { it.confidence }.average()
                 notes.add(
                     NoteBlock(
                         startTime = round(startT * 1000.0) / 1000.0,
@@ -988,28 +1220,64 @@ object SongSeparationService {
                     )
                 )
             }
+        }
+
+        fun flushAll() {
+            if (departureRun.isNotEmpty()) {
+                if (departureRun.size >= 4) {
+                    emitNote(bucket)
+                    emitNote(departureRun)
+                } else {
+                    bucket.addAll(departureRun)
+                    emitNote(bucket)
+                }
+                departureRun.clear()
+                departureDir = 0
+            } else {
+                emitNote(bucket)
+            }
             bucket.clear()
         }
 
         for (fr in phraseFrames) {
             if (!fr.isVoiced || fr.midi <= 0.0) {
-                flush()
+                flushAll()
                 continue
             }
             if (bucket.isEmpty()) {
                 bucket.add(fr)
                 continue
             }
-            val recent = bucket.takeLast(5).map { it.midi }.sorted()
-            val refM = recent[recent.size / 2]
-            if (abs(fr.midi - refM) <= pitchMergeTolerance) {
+            val anchor = anchorMidiOf(bucket)
+            val diff = fr.midi - anchor
+            val absDiff = abs(diff)
+            if (absDiff <= pitchMergeTolerance) {
+                if (departureRun.isNotEmpty()) {
+                    bucket.addAll(departureRun)
+                    departureRun.clear()
+                    departureDir = 0
+                }
                 bucket.add(fr)
             } else {
-                flush()
-                bucket.add(fr)
+                val dir = if (diff > 0.0) 1 else -1
+                if (dir != departureDir) {
+                    if (departureRun.isNotEmpty()) {
+                        bucket.addAll(departureRun)
+                        departureRun.clear()
+                    }
+                    departureDir = dir
+                }
+                departureRun.add(fr)
+                val minConfirm = if (absDiff >= 1.15) 2 else 4
+                if (departureRun.size >= minConfirm) {
+                    emitNote(bucket)
+                    bucket = ArrayList(departureRun)
+                    departureRun.clear()
+                    departureDir = 0
+                }
             }
         }
-        flush()
+        flushAll()
         return notes
     }
 

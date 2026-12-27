@@ -30,6 +30,7 @@ struct VocalReportView: View {
     @State private var showOriginalTrack: Bool = true
     @State private var showMyTrack: Bool = true
     @State private var showRulesSheet: Bool = false
+    @State private var showDeleteAudioAlert: Bool = false
 
     // 全曲连续双轨同步播放状态
     @State private var audioMode: ReviewAudioMode = .both
@@ -62,9 +63,19 @@ struct VocalReportView: View {
         self.tempUserAudioURL = tempUserAudioURL
     }
 
+    private var resolvedUserAudioURL: URL? {
+        _ = library.audioStoreVersion
+        if let persisted = library.existingReportAudioURL(for: report.id) {
+            return persisted
+        }
+        if let url = tempUserAudioURL, FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        return nil
+    }
+
     private var hasTempUserAudio: Bool {
-        guard let url = tempUserAudioURL else { return false }
-        return FileManager.default.fileExists(atPath: url.path)
+        resolvedUserAudioURL != nil
     }
 
     private var originalVocalsURL: URL? {
@@ -132,10 +143,17 @@ struct VocalReportView: View {
         .onDisappear {
             tearDownPlayers()
             cleanUpDemoLab()
-            library.deleteTemporaryReviewFile(at: tempUserAudioURL)
         }
         .sheet(isPresented: $showRulesSheet) {
             scoringFormulaSheet
+        }
+        .alert("删除本场干声录音？", isPresented: $showDeleteAudioAlert) {
+            Button("取消", role: .cancel) {}
+            Button("删除干声", role: .destructive) {
+                deleteCurrentReportAudio()
+            }
+        } message: {
+            Text("仅删除你的本场干声音频以释放空间（评分报告与双轨曲线仍会保留）。删除后将无法再回放「听我的」或重新生成音色版。")
         }
     }
 
@@ -311,14 +329,33 @@ struct VocalReportView: View {
             .padding(.horizontal)
 
             // 5. 底部独立滚动逐句快捷书签列表（点哪句直接跳到哪句连续往后播）
-            HStack {
-                Text("点击任意乐句直接跳转连续播放")
+            HStack(spacing: 8) {
+                Text("点任意乐句跳转连续播 · 共 \(report.phrases.count) 句")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
-                Text(hasTempUserAudio ? "退出即删录音 · 共 \(report.phrases.count) 句" : "仅原唱 · 共 \(report.phrases.count) 句")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(KTVTheme.neonCyan)
+                if hasTempUserAudio {
+                    let sz = library.reportAudioSizeLabel(for: report.id).map { " (\($0))" } ?? ""
+                    Button {
+                        showDeleteAudioAlert = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "trash")
+                            Text("删干声\(sz)")
+                        }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(KTVTheme.neonRed.opacity(0.16), in: Capsule())
+                        .foregroundStyle(KTVTheme.neonRed)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("仅原唱")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(KTVTheme.neonCyan)
+                }
             }
             .padding(.horizontal, 18)
 
@@ -766,9 +803,22 @@ struct VocalReportView: View {
                     }
 
                     if !hasTempUserAudio {
-                        Text("历史报告不保留干声，请唱完一曲后在当次报告体验。")
+                        Text("本场干声已删除或为旧版未保存记录，新唱一曲后将自动保留干声（可随时删除）。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                    } else {
+                        HStack {
+                            Text("✓ 本场干声已保留，历史报告也可随时回放/生成")
+                                .font(.caption2)
+                                .foregroundStyle(KTVTheme.neonGreen.opacity(0.85))
+                            Spacer()
+                            Button("删除干声") {
+                                showDeleteAudioAlert = true
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2.bold())
+                            .foregroundStyle(KTVTheme.neonRed)
+                        }
                     }
 
                     if let demo = generatedDemo {
@@ -842,9 +892,20 @@ struct VocalReportView: View {
         }
     }
 
+    private func deleteCurrentReportAudio() {
+        pausePlayback()
+        minePlayer?.stop()
+        minePlayer = nil
+        library.deleteReportAudio(for: report.id)
+        if audioMode == .mine || audioMode == .both {
+            audioMode = .original
+        }
+        applyMixVolumes()
+    }
+
     private func runSeedVCDemo() {
-        guard hasTempUserAudio, let uURL = tempUserAudioURL else {
-            labStatusText = "历史报告不保留干声，请重新唱完一曲后在当次报告里体验。"
+        guard let uURL = resolvedUserAudioURL else {
+            labStatusText = "本场干声已删除或为旧版记录，新唱一曲后将自动保留干声。"
             return
         }
         guard let vURL = originalVocalsURL, let bURL = accompanimentAudioURL else {
@@ -868,7 +929,7 @@ struct VocalReportView: View {
                     Task { @MainActor in labStatusText = msg }
                 }
                 generatedDemo = res
-                labStatusText = "✓ 生成完成，已自动开始播放（退出报告自动清理）"
+                labStatusText = "✓ 生成完成，已自动开始播放（点「保存到本地」可导出）"
                 toggleDemoPlayback(res)
             } catch {
                 labStatusText = error.localizedDescription
@@ -878,8 +939,8 @@ struct VocalReportView: View {
     }
 
     private func runOfflineMixDemo() {
-        guard hasTempUserAudio, let uURL = tempUserAudioURL else {
-            labStatusText = "历史报告不保留干声，请重新唱完一曲后在当次报告里体验。"
+        guard let uURL = resolvedUserAudioURL else {
+            labStatusText = "本场干声已删除或为旧版记录，新唱一曲后将自动保留干声。"
             return
         }
         guard let bURL = accompanimentAudioURL else {
@@ -1128,7 +1189,7 @@ struct VocalReportView: View {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
             try AVAudioSession.sharedInstance().setActive(true)
-            if let uURL = tempUserAudioURL, FileManager.default.fileExists(atPath: uURL.path) {
+            if let uURL = resolvedUserAudioURL {
                 let mp = try AVAudioPlayer(contentsOf: uURL)
                 mp.prepareToPlay()
                 minePlayer = mp

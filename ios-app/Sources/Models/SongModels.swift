@@ -137,9 +137,10 @@ public struct ReferenceAnalysis: Codable, Sendable {
     public var hopSeconds: Double
     public var estimatedBpm: Double
     public var estimatedKey: String
-    public var separationMode: String   // "coreml_mdx" | "dsp_fallback"
+    public var separationMode: String   // "ai_mdx" | "coreml_mdx" | "dsp_fallback"
     public var frames: [PitchFrame]
     public var phrases: [VocalPhrase]
+    public var analysisVersion: Int
 
     enum CodingKeys: String, CodingKey {
         case songId = "song_id"
@@ -152,6 +153,7 @@ public struct ReferenceAnalysis: Codable, Sendable {
         case separationMode = "separation_mode"
         case frames
         case phrases
+        case analysisVersion = "analysis_version"
     }
 
     public init(
@@ -164,7 +166,8 @@ public struct ReferenceAnalysis: Codable, Sendable {
         estimatedKey: String,
         separationMode: String,
         frames: [PitchFrame],
-        phrases: [VocalPhrase]
+        phrases: [VocalPhrase],
+        analysisVersion: Int = 2
     ) {
         self.songId = songId
         self.title = title
@@ -176,6 +179,22 @@ public struct ReferenceAnalysis: Codable, Sendable {
         self.separationMode = separationMode
         self.frames = frames
         self.phrases = phrases
+        self.analysisVersion = analysisVersion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.songId = try c.decode(String.self, forKey: .songId)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.duration = try c.decode(Double.self, forKey: .duration)
+        self.sampleRate = try c.decode(Int.self, forKey: .sampleRate)
+        self.hopSeconds = try c.decode(Double.self, forKey: .hopSeconds)
+        self.estimatedBpm = try c.decode(Double.self, forKey: .estimatedBpm)
+        self.estimatedKey = try c.decode(String.self, forKey: .estimatedKey)
+        self.separationMode = try c.decode(String.self, forKey: .separationMode)
+        self.frames = try c.decode([PitchFrame].self, forKey: .frames)
+        self.phrases = try c.decode([VocalPhrase].self, forKey: .phrases)
+        self.analysisVersion = try c.decodeIfPresent(Int.self, forKey: .analysisVersion) ?? 1
     }
 }
 

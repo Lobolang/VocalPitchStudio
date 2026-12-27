@@ -29,7 +29,8 @@ struct HistoryView: View {
                             NavigationLink {
                                 VocalReportView(
                                     report: report,
-                                    reference: library.loadAnalysis(for: report.songId)
+                                    reference: library.loadAnalysis(for: report.songId),
+                                    tempUserAudioURL: library.existingReportAudioURL(for: report.id)
                                 )
                             } label: {
                                 reportCard(report)
@@ -40,7 +41,15 @@ struct HistoryView: View {
                                 Button(role: .destructive) {
                                     library.deleteReport(report)
                                 } label: {
-                                    Label("删除", systemImage: "trash")
+                                    Label("删除报告", systemImage: "trash")
+                                }
+                                if library.hasReportAudio(for: report.id) {
+                                    Button {
+                                        library.deleteReportAudio(for: report.id)
+                                    } label: {
+                                        Label("仅删干声", systemImage: "waveform.slash")
+                                    }
+                                    .tint(.orange)
                                 }
                             }
                         }
@@ -72,7 +81,9 @@ struct HistoryView: View {
     }
 
     private func reportCard(_ report: VocalReport) -> some View {
-        GlassCard {
+        let _ = library.audioStoreVersion
+        let sizeLabel = library.reportAudioSizeLabel(for: report.id)
+        return GlassCard {
             HStack(spacing: 14) {
                 Text(report.grade)
                     .font(.system(size: 32, weight: .black, design: .rounded))
@@ -87,9 +98,19 @@ struct HistoryView: View {
                     Text("总分 \(report.totalScore1000) / 1000 · 音准 \(Int(report.dimensions.pitch)) · 节奏 \(Int(report.dimensions.rhythm)) · 吐字 \(Int(report.dimensions.articulation))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    Text(report.recordedAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(report.recordedAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if let sz = sizeLabel {
+                            Text("🎙 含干声 \(sz)")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(KTVTheme.neonGreen.opacity(0.18), in: Capsule())
+                                .foregroundStyle(KTVTheme.neonGreen)
+                        }
+                    }
                 }
                 Spacer()
             }

@@ -178,7 +178,7 @@ private fun VocalAssistantApp(
                 else -> HistoryScreen(
                     repo = repo,
                     onOpenReport = { rep ->
-                        activeReport = ActiveReportState(rep, repo.loadAnalysis(rep.songId), null)
+                        activeReport = ActiveReportState(rep, repo.loadAnalysis(rep.songId), repo.existingReportAudioFile(rep.id))
                     }
                 )
             }

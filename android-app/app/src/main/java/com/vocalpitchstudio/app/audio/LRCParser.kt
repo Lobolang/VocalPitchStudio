@@ -504,17 +504,17 @@ object LRCParser {
         for (i in nonEmpty.indices) {
             val cur = nonEmpty[i]
             val charCount = cur.text.count { !it.isWhitespace() }
-            // 留足长假声拖音/气声/转音余量，绝不提前截断假声长音
-            val estMaxSingDur = (charCount * 0.65 + 3.4).coerceIn(4.2, 14.5)
+            // 收紧纯伴奏间奏溢出，真正超出歌词行的高潮长拖音/假声哼唱由 AI-VAD 人声能量自动放行
+            val estMaxSingDur = (charCount * 0.55 + 2.8).coerceIn(3.6, 11.0)
             val nextTime = nonEmpty.getOrNull(i + 1)?.time ?: duration
-            val wStart = max(0.0, cur.time - 0.60)
-            val wEnd = min(duration, min(nextTime + 0.45, cur.time + estMaxSingDur))
+            val wStart = max(0.0, cur.time - 0.50)
+            val wEnd = min(duration, min(nextTime + 0.35, cur.time + estMaxSingDur))
             if (wEnd > wStart) raw.add(wStart to wEnd)
         }
 
         val merged = ArrayList<Pair<Double, Double>>()
         for (w in raw) {
-            if (merged.isNotEmpty() && w.first <= merged.last().second + 0.85) {
+            if (merged.isNotEmpty() && w.first <= merged.last().second + 0.55) {
                 val prev = merged.removeAt(merged.lastIndex)
                 merged.add(prev.first to max(prev.second, w.second))
             } else {

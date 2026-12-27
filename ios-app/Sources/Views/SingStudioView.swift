@@ -151,6 +151,21 @@ struct SingStudioView: View {
                 audio.clearABLoop()
                 audio.updateVolumes()
                 initDefaultABRange()
+
+                // 旧版导入的歌曲自动用已分离的 AI 音轨在 1.5s 内静默升级为 v2.1 AI-VAD + 多段转音精修谱！
+                if let cur = analysis, cur.analysisVersion < CoreMLSeparationService.currentAnalysisVersion {
+                    lyricsNotice = "✨ 正在用 AI-VAD 精修乐句与多段转音音符…"
+                    Task {
+                        if let upgraded = await library.reanalyzeSongFromSeparatedStems(song) {
+                            analysis = upgraded
+                            cueSheet = VocalCueAnalyzer.analyze(reference: upgraded)
+                            initDefaultABRange()
+                            lyricsNotice = "✓ 已自动升级 AI-VAD 与多段转音乐谱"
+                        } else {
+                            lyricsNotice = nil
+                        }
+                    }
+                }
             }
             .onDisappear {
                 audio.clearABLoop()
@@ -189,8 +204,14 @@ struct SingStudioView: View {
                 if case .success(let urls) = result, let url = urls.first {
                     library.attachLRC(from: url, to: song)
                     lyrics = library.loadLyrics(for: song.id)
-                    analysis = library.loadAnalysis(for: song.id)
-                    cueSheet = VocalCueAnalyzer.analyze(reference: analysis)
+                    Task {
+                        if let upgraded = await library.reanalyzeSongFromSeparatedStems(song) {
+                            analysis = upgraded
+                        } else {
+                            analysis = library.loadAnalysis(for: song.id)
+                        }
+                        cueSheet = VocalCueAnalyzer.analyze(reference: analysis)
+                    }
                 }
             }
             .navigationDestination(item: $finishedReport) { report in
@@ -1174,12 +1195,17 @@ struct SingStudioView: View {
             allowOctaveShift: allowOctaveShift,
             keyTransposeSemitones: Double(audio.pitchShiftSemitones)
         )
-        let report = VocalScoringEngine.evaluatePerformance(
+        var report = VocalScoringEngine.evaluatePerformance(
             reference: ref,
             userFrames: recordedFrames,
             config: config,
             recordingFilename: nil
         )
+        // 持久化保存本场干声至 Reports/<report.id>.m4a，历史报告也能随时回放与 AI 生成（可随时删除）
+        if let savedURL = library.saveReportAudio(from: tempReviewAudioURL, for: report.id) {
+            report.userRecordingFilename = savedURL.lastPathComponent
+            tempReviewAudioURL = savedURL
+        }
         library.saveReport(report)
         finishedReport = report
     }

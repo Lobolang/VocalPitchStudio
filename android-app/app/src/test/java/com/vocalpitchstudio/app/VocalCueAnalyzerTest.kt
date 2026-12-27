@@ -181,4 +181,71 @@ class VocalCueAnalyzerTest {
         }
         assertEquals(0, emitted)
     }
+
+    @Test
+    fun quantizeNotesSplitsThreeNoteMelismaAndPreservesVibrato() {
+        val hop = 0.01
+        val melisma = ArrayList<PitchFrame>()
+        var t = 0.0
+        fun addPitch(midi: Double, count: Int) {
+            repeat(count) {
+                melisma.add(PitchFrame(t, PitchMath.midiToFreq(midi), midi, 0.9, -16.0, true))
+                t += hop
+            }
+        }
+        addPitch(69.0, 35)
+        for (k in 1..6) addPitch(69.0 + 2.0 * k / 6.0, 1)
+        addPitch(71.0, 30)
+        for (k in 1..6) addPitch(71.0 - 4.0 * k / 6.0, 1)
+        addPitch(67.0, 35)
+
+        val notes = com.vocalpitchstudio.app.audio.SongSeparationService.quantizeNotes(melisma, hop)
+        assertEquals(3, notes.size)
+        assertEquals(69.0, notes[0].midiPitch, 0.6)
+        assertEquals(71.0, notes[1].midiPitch, 0.6)
+        assertEquals(67.0, notes[2].midiPitch, 0.6)
+
+        val vib = (0 until 100).map { k ->
+            val tk = k * hop
+            val m = 69.0 + 0.45 * sin(2.0 * PI * 6.0 * tk)
+            PitchFrame(tk, PitchMath.midiToFreq(m), m, 0.9, -16.0, true)
+        }
+        val vibNotes = com.vocalpitchstudio.app.audio.SongSeparationService.quantizeNotes(vib, hop)
+        assertEquals(1, vibNotes.size)
+        assertEquals(69.0, vibNotes[0].midiPitch, 0.3)
+    }
+
+    @Test
+    fun aiVadDropsInstrumentalSoloButKeepsClimaxPostLyricVocal() {
+        val dur = 20.0
+        val domEnv = FloatArray(500) { 0.05f } // step 0.04s -> 20s
+        for (i in 25..62) domEnv[i] = 0.10f     // 1..2.5s intro leak
+        for (i in 125..200) domEnv[i] = 0.60f   // 5..8s lyric singing
+        for (i in 275..325) domEnv[i] = 0.75f   // 11..13s post-lyric climax vocal
+        for (i in 400..450) domEnv[i] = 0.08f   // 16..18s guitar solo leak
+
+        val lrc = com.vocalpitchstudio.app.model.LRCLyrics(
+            lines = listOf(com.vocalpitchstudio.app.model.LRCLine(5.0, "尘埃", 19.0))
+        )
+        val raw = listOf(
+            PitchFrame(1.5, 440.0, 69.0, 0.75, -26.0, true),
+            PitchFrame(6.5, 440.0, 69.0, 0.85, -14.0, true),
+            PitchFrame(12.0, 523.25, 72.0, 0.60, -12.0, true),
+            PitchFrame(17.0, 330.0, 64.0, 0.80, -27.0, true)
+        )
+        val filtered = com.vocalpitchstudio.app.audio.SongSeparationService.filterFramesWithAiVad(
+            frames = raw,
+            vocalDominanceEnv = domEnv,
+            envBlockSec = 0.04,
+            duration = dur,
+            lrc = lrc,
+            isAiSeparated = true,
+            rmsDbThreshold = -44.0,
+            vocalP95Db = -12.0
+        )
+        assertEquals(false, filtered[0].isVoiced)
+        assertEquals(true, filtered[1].isVoiced)
+        assertEquals(true, filtered[2].isVoiced)
+        assertEquals(false, filtered[3].isVoiced)
+    }
 }

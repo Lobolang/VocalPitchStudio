@@ -35,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -92,7 +93,11 @@ fun VocalReportScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val hasTempMine = tempUserWavFile?.exists() == true
+    val audioVer by repo.audioStoreVersion.collectAsState()
+    val resolvedUserWav = remember(audioVer, report.id, tempUserWavFile) {
+        repo.existingReportAudioFile(report.id) ?: tempUserWavFile?.takeIf { it.exists() }
+    }
+    val hasTempMine = resolvedUserWav != null
     val origVocalsFile = repo.vocalsFile(report.songId).takeIf { it.exists() }
     val accBgmFile = repo.accompanimentFile(report.songId).takeIf { it.exists() }
     val canPlayAny = hasTempMine || origVocalsFile != null
@@ -101,6 +106,7 @@ fun VocalReportScreen(
     var showOriginal by remember { mutableStateOf(true) }
     var showMine by remember { mutableStateOf(true) }
     var showRulesDialog by remember { mutableStateOf(false) }
+    var showDeleteAudioDialog by remember { mutableStateOf(false) }
 
     // v2.0 低调试验区：我的音色满分示范版（默认折叠在报告底部）
     var showTimbreLab by remember { mutableStateOf(false) }
@@ -190,11 +196,12 @@ fun VocalReportScreen(
     }
 
     fun preparePlayers() {
-        if (minePlayer == null && hasTempMine && tempUserWavFile != null) {
+        val uWav = resolvedUserWav
+        if (minePlayer == null && uWav != null) {
             runCatching {
                 minePlayer = MediaPlayer().apply {
                     setAudioAttributes(mediaAttrs())
-                    setDataSource(tempUserWavFile.absolutePath)
+                    setDataSource(uWav.absolutePath)
                     prepare()
                 }
             }
@@ -327,11 +334,34 @@ fun VocalReportScreen(
             isPlaying = false
             isPlayingDemo = false
             generatedDemo?.let { d ->
-                if (d.vocalOnlyFile != tempUserWavFile) runCatching { d.vocalOnlyFile.delete() }
+                if (d.vocalOnlyFile != resolvedUserWav) runCatching { d.vocalOnlyFile.delete() }
                 runCatching { d.fullMixFile.delete() }
             }
-            repo.deleteTemporaryReviewFile(tempUserWavFile)
         }
+    }
+
+    if (showDeleteAudioDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAudioDialog = false },
+            title = { Text("删除本场干声录音？", fontWeight = FontWeight.Bold) },
+            text = { Text("仅删除你的本场干声音频以释放空间（评分报告与双轨曲线仍会保留）。删除后将无法再回放「听我的」或重新生成音色版。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pausePlayback()
+                    runCatching { minePlayer?.stop(); minePlayer?.release() }
+                    minePlayer = null
+                    repo.deleteReportAudio(report.id)
+                    if (audioMode == ReviewAudioMode.MINE || audioMode == ReviewAudioMode.BOTH) {
+                        audioMode = ReviewAudioMode.ORIGINAL
+                    }
+                    applyMixVolumes()
+                    showDeleteAudioDialog = false
+                }) { Text("删除干声", color = KTVColors.NeonRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAudioDialog = false }) { Text("取消") }
+            }
+        )
     }
 
     if (showRulesDialog) {
@@ -607,14 +637,28 @@ fun VocalReportScreen(
                 }
             }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("点击任意乐句直接跳转连续播放", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
-                Text(
-                    if (hasTempMine) "退出即删录音 · 共 ${report.phrases.size} 句" else "仅原唱 · 共 ${report.phrases.size} 句",
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = KTVColors.NeonCyan
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("点任意乐句跳转连续播 · 共 ${report.phrases.size} 句", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                if (hasTempMine) {
+                    val sz = repo.reportAudioSizeLabel(report.id)?.let { " ($it)" } ?: ""
+                    Text(
+                        "🗑 删干声$sz",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = KTVColors.NeonRed,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(KTVColors.NeonRed.copy(alpha = 0.16f))
+                            .clickable { showDeleteAudioDialog = true }
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                } else {
+                    Text("仅原唱", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                }
             }
 
             // 5. 独立滚动逐句快捷书签列表
@@ -956,7 +1000,7 @@ fun VocalReportScreen(
                                     .background(KTVColors.NeonPink.copy(alpha = if (!isGeneratingDemo && hasTempMine && origVocalsFile != null && accBgmFile != null) 0.24f else 0.08f))
                                     .border(0.9.dp, KTVColors.NeonPink.copy(alpha = 0.5f), RoundedCornerShape(9.dp))
                                     .clickable(enabled = !isGeneratingDemo && hasTempMine && origVocalsFile != null && accBgmFile != null) {
-                                        val uFile = tempUserWavFile ?: return@clickable
+                                        val uFile = resolvedUserWav ?: return@clickable
                                         val vFile = origVocalsFile ?: return@clickable
                                         val bFile = accBgmFile ?: return@clickable
                                         VoiceDemoLabService.saveServerUrl(context, seedVcUrl)
@@ -978,7 +1022,7 @@ fun VocalReportScreen(
                                                 )
                                             }.onSuccess { res ->
                                                 generatedDemo = res
-                                                labStatus = "✓ 生成完成（退出报告自动清理）"
+                                                labStatus = "✓ 生成完成（点下方播放或保存到本地）"
                                             }.onFailure { err ->
                                                 labStatus = err.message ?: "生成失败"
                                             }
@@ -997,10 +1041,10 @@ fun VocalReportScreen(
                                     .background(KTVColors.NeonCyan.copy(alpha = 0.20f))
                                     .border(0.9.dp, KTVColors.NeonCyan.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
                                     .clickable(enabled = !isGeneratingDemo) {
-                                        val uFile = tempUserWavFile?.takeIf { it.exists() }
+                                        val uFile = resolvedUserWav
                                         val bFile = accBgmFile
                                         if (uFile == null) {
-                                            labStatus = "历史报告不保留干声，请唱完一曲后在当次报告体验。"
+                                            labStatus = "本场干声已删除或为旧版未保留记录，新唱一曲后将自动保留干声。"
                                             return@clickable
                                         }
                                         if (bFile == null) {
@@ -1041,7 +1085,22 @@ fun VocalReportScreen(
                         }
 
                         if (!hasTempMine) {
-                            Text("历史报告不保留干声，请唱完一曲后在当次报告体验。", fontSize = 10.sp, color = KTVColors.TextSecondary)
+                            Text("本场干声已删除或为旧版未保留记录，新唱一曲后将自动保留干声（可随时删除）。", fontSize = 10.sp, color = KTVColors.TextSecondary)
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("✓ 本场干声已保留，历史报告也可随时回放/生成", fontSize = 10.sp, color = KTVColors.NeonGreen.copy(alpha = 0.85f))
+                                Text(
+                                    "删除干声",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KTVColors.NeonRed,
+                                    modifier = Modifier.clickable { showDeleteAudioDialog = true }
+                                )
+                            }
                         }
                         labStatus?.let { st ->
                             Text(st, fontSize = 10.5.sp, color = KTVColors.NeonAmber)

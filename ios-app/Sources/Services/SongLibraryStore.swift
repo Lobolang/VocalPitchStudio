@@ -10,6 +10,7 @@ public final class SongLibraryStore {
     public var isImporting: Bool = false
     public var importProgress: SeparationProgress = SeparationProgress(stage: "", fraction: 0)
     public var errorMessage: String?
+    public var audioStoreVersion: Int = 0
     public let aiModelManager = AIModelManager()
 
     private let separationService = CoreMLSeparationService()
@@ -49,13 +50,71 @@ public final class SongLibraryStore {
         songDirectory(for: songId).appendingPathComponent("lyrics.lrc")
     }
 
-    /// 仅存系统临时目录的当次复盘干声路径（退出报告页立即物理删除，不永久保存）
+    /// 报告专属持久化干声路径（Documents/Reports/<reportId>.m4a，支持历史复盘回放与 AI 音色生成，且可随时单独删除或随报告一并删除）
+    public func reportAudioURL(for reportId: String) -> URL {
+        reportsRootURL.appendingPathComponent("\(reportId).m4a")
+    }
+
+    public func existingReportAudioURL(for reportId: String) -> URL? {
+        let url = reportAudioURL(for: reportId)
+        return fm.fileExists(atPath: url.path) ? url : nil
+    }
+
+    public func hasReportAudio(for reportId: String) -> Bool {
+        fm.fileExists(atPath: reportAudioURL(for: reportId).path)
+    }
+
+    public func reportAudioSizeLabel(for reportId: String) -> String? {
+        let url = reportAudioURL(for: reportId)
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let bytes = (attrs[.size] as? NSNumber)?.int64Value, bytes > 0 else {
+            return nil
+        }
+        let mb = Double(bytes) / 1_048_576.0
+        return mb >= 0.1 ? String(format: "%.1fMB", mb) : "\(max(1, bytes / 1024))KB"
+    }
+
+    /// 将本次跟唱录制完成的干声持久化保存到对应唱功报告，便于日后在历史报告中回放与 AI 生成
+    @discardableResult
+    public func saveReportAudio(from tempURL: URL?, for reportId: String) -> URL? {
+        guard let src = tempURL, fm.fileExists(atPath: src.path) else { return nil }
+        let dst = reportAudioURL(for: reportId)
+        if src.standardizedFileURL == dst.standardizedFileURL { return dst }
+        try? fm.removeItem(at: dst)
+        do {
+            try fm.moveItem(at: src, to: dst)
+            audioStoreVersion += 1
+            return dst
+        } catch {
+            do {
+                try fm.copyItem(at: src, to: dst)
+                try? fm.removeItem(at: src)
+                audioStoreVersion += 1
+                return dst
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    /// 仅删除某条报告对应的干声录音（保留评分、雷达图与音高曲线）
+    public func deleteReportAudio(for reportId: String) {
+        let url = reportAudioURL(for: reportId)
+        try? fm.removeItem(at: url)
+        audioStoreVersion += 1
+    }
+
+    /// 跟唱过程中写入系统临时目录的未结算录音路径（未完成打分直接退出时清理）
     public func temporaryReviewURL(takeId: String) -> URL {
         fm.temporaryDirectory.appendingPathComponent("vps_review_\(takeId).m4a")
     }
 
     public func deleteTemporaryReviewFile(at url: URL?) {
         guard let url else { return }
+        // 绝不误删已持久化保存在 Documents/Reports/ 的报告干声
+        if url.standardizedFileURL.path.hasPrefix(reportsRootURL.standardizedFileURL.path) {
+            return
+        }
         try? fm.removeItem(at: url)
     }
 
@@ -164,8 +223,9 @@ public final class SongLibraryStore {
                     analysis.phrases,
                     lrc: embedded,
                     duration: analysis.duration,
-                    isAiSeparated: analysis.separationMode == "ai_mdx"
+                    isAiSeparated: analysis.separationMode == "ai_mdx" || analysis.separationMode == "coreml_mdx"
                 )
+                analysis.frames = CoreMLSeparationService.syncFramesWithPhrases(analysis.frames, phrases: analysis.phrases)
                 let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
                 try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
             }
@@ -337,8 +397,9 @@ public final class SongLibraryStore {
                 analysis.phrases,
                 lrc: lrc,
                 duration: analysis.duration,
-                isAiSeparated: analysis.separationMode == "ai_mdx"
+                isAiSeparated: analysis.separationMode == "ai_mdx" || analysis.separationMode == "coreml_mdx"
             )
+            analysis.frames = CoreMLSeparationService.syncFramesWithPhrases(analysis.frames, phrases: analysis.phrases)
             let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
             try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
         }
@@ -421,7 +482,43 @@ public final class SongLibraryStore {
     public func deleteReport(_ report: VocalReport) {
         let url = reportsRootURL.appendingPathComponent("\(report.id).json")
         try? fm.removeItem(at: url)
+        try? fm.removeItem(at: reportAudioURL(for: report.id))
+        audioStoreVersion += 1
         loadReports()
+    }
+
+    /// 直接基于已分离好的 vocals.m4a + accompaniment.m4a 快速精修制谱（约 1.5 秒：升级 AI-VAD 去伴奏 Miss + 三段转音精细切分）
+    @discardableResult
+    public func reanalyzeSongFromSeparatedStems(_ song: SongPackage) async -> ReferenceAnalysis? {
+        let destDir = songDirectory(for: song.id)
+        let vocURL = vocalsURL(for: song.id)
+        let accURL = accompanimentURL(for: song.id)
+        guard fm.fileExists(atPath: vocURL.path), fm.fileExists(atPath: accURL.path) else {
+            return loadAnalysis(for: song.id)
+        }
+        let existingLrc = loadLyrics(for: song.id)
+        let service = separationService
+        let songId = song.id
+        let title = song.title
+        let mode = song.separationMode
+        let result = await Task.detached(priority: .userInitiated) {
+            try? service.reanalyzeFromSeparatedStems(
+                songId: songId,
+                title: title,
+                outputDirectory: destDir,
+                separationMode: mode,
+                lrc: existingLrc
+            )
+        }.value
+        if let updatedAnalysis = result {
+            var updatedPkg = song
+            updatedPkg.estimatedKey = updatedAnalysis.estimatedKey
+            updatedPkg.estimatedBpm = updatedAnalysis.estimatedBpm
+            let metaURL = destDir.appendingPathComponent("meta.json")
+            try? JSONEncoder().encode(updatedPkg).write(to: metaURL, options: .atomic)
+            loadSongs()
+        }
+        return result
     }
 
     /// 为曲库中已有歌曲一键使用本地免费 AI 模型重新分离人声与纯伴奏
@@ -461,9 +558,11 @@ public final class SongLibraryStore {
             }.value
 
             if let lrc = existingLrc, !lrc.lines.isEmpty {
+                let isAi = (analysis.separationMode == "ai_mdx" || analysis.separationMode == "coreml_mdx")
                 analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
-                    analysis.phrases, lrc: lrc, duration: analysis.duration, isAiSeparated: analysis.separationMode == "ai_mdx"
+                    analysis.phrases, lrc: lrc, duration: analysis.duration, isAiSeparated: isAi
                 )
+                analysis.frames = CoreMLSeparationService.syncFramesWithPhrases(analysis.frames, phrases: analysis.phrases)
                 let jsonURL = destDir.appendingPathComponent("reference_analysis.json")
                 try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
             }
@@ -483,14 +582,15 @@ public final class SongLibraryStore {
 
     public func deleteAllReports() {
         if let files = try? fm.contentsOfDirectory(at: reportsRootURL, includingPropertiesForKeys: nil) {
-            for f in files where f.pathExtension == "json" {
+            for f in files where f.pathExtension == "json" || f.pathExtension == "m4a" || f.pathExtension == "wav" {
                 try? fm.removeItem(at: f)
             }
         }
+        audioStoreVersion += 1
         loadReports()
     }
 
-    /// 为已有歌曲一键联网匹配精准同步 LRC 歌词，并自动过滤前奏/间奏/尾奏
+    /// 为已有歌曲一键联网匹配精准同步 LRC 歌词，并基于已分离音轨重跑 AI-VAD + 多段转音精修制谱
     @discardableResult
     public func searchOnlineLyrics(for song: SongPackage) async -> Bool {
         guard let lrc = await LRCParser.fetchOnlineLyrics(rawTitle: song.title, duration: song.duration),
@@ -499,12 +599,15 @@ public final class SongLibraryStore {
         }
         let serialized = LRCParser.serialize(lrc)
         try? serialized.write(to: lyricsURL(for: song.id), atomically: true, encoding: .utf8)
-        if var analysis = loadAnalysis(for: song.id) {
+        if await reanalyzeSongFromSeparatedStems(song) == nil, var analysis = loadAnalysis(for: song.id) {
+            let isAi = (analysis.separationMode == "ai_mdx" || analysis.separationMode == "coreml_mdx")
             analysis.phrases = CoreMLSeparationService.filterPhrasesWithLyrics(
                 analysis.phrases,
                 lrc: lrc,
-                duration: analysis.duration
+                duration: analysis.duration,
+                isAiSeparated: isAi
             )
+            analysis.frames = CoreMLSeparationService.syncFramesWithPhrases(analysis.frames, phrases: analysis.phrases)
             let jsonURL = songDirectory(for: song.id).appendingPathComponent("reference_analysis.json")
             try? JSONEncoder().encode(analysis).write(to: jsonURL, options: .atomic)
         }

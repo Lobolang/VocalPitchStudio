@@ -308,6 +308,16 @@ fun SongLibraryScreen(
                                                 scope.launch { repo.reseparateWithAi(song) }
                                             }
                                         )
+                                    } else if (song.separationMode == "ai_mdx" && !isImporting) {
+                                        Text(
+                                            "精修制谱",
+                                            fontSize = 12.sp,
+                                            color = KTVColors.NeonAmber,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.clickable {
+                                                scope.launch { repo.reanalyzeSongFromSeparatedStems(song) }
+                                            }
+                                        )
                                     }
                                     if (!song.hasLyrics) {
                                         Text(

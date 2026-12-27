@@ -256,4 +256,80 @@ final class VocalCueAnalyzerTests: XCTestCase {
         }
         XCTAssertEqual(emittedCount, 0, "外放乱跳串音应被全部拦截")
     }
+
+    func testQuantizeNotesSplitsThreeNoteMelismaAndPreservesVibrato() {
+        // 1. 模拟《烟火里的尘埃》“埃”三段连贯转音（A4 69 -> 平滑滑至 B4 71 -> 平滑落至 G4 67）
+        var melismaFrames: [PitchFrame] = []
+        let hop = 0.01
+        var t = 0.0
+        func appendPitch(_ midi: Double, count: Int) {
+            for _ in 0..<count {
+                melismaFrames.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(midi), midi: midi, confidence: 0.9, rmsDb: -16.0, isVoiced: true))
+                t += hop
+            }
+        }
+        appendPitch(69.0, count: 35) // A4 350ms
+        for k in 1...6 { appendPitch(69.0 + 2.0 * Double(k) / 6.0, count: 1) } // 60ms 连贯滑音
+        appendPitch(71.0, count: 30) // B4 300ms
+        for k in 1...6 { appendPitch(71.0 - 4.0 * Double(k) / 6.0, count: 1) } // 60ms 连贯滑落
+        appendPitch(67.0, count: 35) // G4 350ms
+
+        let notes = CoreMLSeparationService.quantizeNotes(in: melismaFrames, hopSeconds: hop)
+        XCTAssertEqual(notes.count, 3, "三段连贯转音必须拆出 3 块独立音符条，不能吞并成一整块 A4")
+        XCTAssertEqual(notes[0].midiPitch, 69.0, accuracy: 0.6)
+        XCTAssertEqual(notes[1].midiPitch, 71.0, accuracy: 0.6)
+        XCTAssertEqual(notes[2].midiPitch, 67.0, accuracy: 0.6)
+
+        // 2. 模拟自然颤音长音（A4 69 ± 0.45 半音 6Hz 摆动 1 秒）不应被误切成碎块
+        var vibFrames: [PitchFrame] = []
+        for k in 0..<100 {
+            let tk = Double(k) * hop
+            let m = 69.0 + 0.45 * sin(2.0 * .pi * 6.0 * tk)
+            vibFrames.append(PitchFrame(time: tk, frequency: PitchMath.midiToFreq(m), midi: m, confidence: 0.9, rmsDb: -16.0, isVoiced: true))
+        }
+        let vibNotes = CoreMLSeparationService.quantizeNotes(in: vibFrames, hopSeconds: hop)
+        XCTAssertEqual(vibNotes.count, 1, "自然颤音长音应保持为 1 块完整音符")
+        XCTAssertEqual(vibNotes[0].midiPitch, 69.0, accuracy: 0.3)
+    }
+
+    func testAiVadDropsInstrumentalSoloButKeepsClimaxPostLyricVocal() {
+        let sr = 1000.0
+        let dur = 20.0
+        let total = Int(sr * dur)
+        var monoVoc = [Float](repeating: 0.0005, count: total)
+        var monoAcc = [Float](repeating: 0.15, count: total)
+
+        // 1. 0..3s 前奏纯乐器微弱串音（ratio ~ 10%）
+        for i in 1000..<2500 { monoVoc[i] = 0.05 }
+        // 2. 5..8s 正常歌词演唱（ratio ~ 60%）
+        for i in 5000..<8000 { monoVoc[i] = 0.20 }
+        // 3. 11..13s 歌词外高潮长拖音（ratio ~ 75%，大音量）
+        for i in 11000..<13000 { monoVoc[i] = 0.26 }
+        // 4. 16..18s 无歌词吉他独奏微串音（ratio ~ 8%）
+        for i in 16000..<18000 { monoVoc[i] = 0.045 }
+
+        let lrc = LRCLyrics(lines: [LRCLine(time: 5.0, text: "尘埃", endTime: 19.0)])
+        let rawFrames = [
+            PitchFrame(time: 1.5, frequency: 440.0, midi: 69.0, confidence: 0.75, rmsDb: -26.0, isVoiced: true), // 前奏乐器
+            PitchFrame(time: 6.5, frequency: 440.0, midi: 69.0, confidence: 0.85, rmsDb: -14.0, isVoiced: true), // 歌词内人声
+            PitchFrame(time: 12.0, frequency: 523.25, midi: 72.0, confidence: 0.60, rmsDb: -12.0, isVoiced: true), // 歌词外高潮长拖音
+            PitchFrame(time: 17.0, frequency: 330.0, midi: 64.0, confidence: 0.80, rmsDb: -27.0, isVoiced: true), // 无歌词吉他间奏
+        ]
+
+        let filtered = CoreMLSeparationService.filterInstrumentalFrames(
+            frames: rawFrames,
+            monoVocal: monoVoc,
+            monoAcc: monoAcc,
+            sampleRate: sr,
+            duration: dur,
+            lrc: lrc,
+            isAiSeparated: true,
+            adaptiveRmsDb: -44.0,
+            vocalP95Db: -12.0
+        )
+        XCTAssertFalse(filtered[0].isVoiced, "前奏纯乐器串音必须被拦截")
+        XCTAssertTrue(filtered[1].isVoiced, "歌词内正常演唱必须保留")
+        XCTAssertTrue(filtered[2].isVoiced, "高潮长拖音即使超出歌词估时也必须由 AI-VAD 保留")
+        XCTAssertFalse(filtered[3].isVoiced, "无歌词纯吉他间奏串音必须被拦截不判 Miss")
+    }
 }

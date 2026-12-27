@@ -43,6 +43,7 @@ fun HistoryScreen(
     onOpenReport: (VocalReport) -> Unit
 ) {
     val reports by repo.reports.collectAsState()
+    val audioVer by repo.audioStoreVersion.collectAsState()
     val dateFmt = remember { SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()) }
     var showClearAllDialog by remember { mutableStateOf(false) }
 
@@ -125,19 +126,53 @@ fun HistoryScreen(
                                     fontSize = 11.5.sp,
                                     color = KTVColors.TextSecondary
                                 )
-                                Text(dateFmt.format(Date(rep.recordedAtMs)), fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                val sizeLbl = remember(audioVer, rep.id) { repo.reportAudioSizeLabel(rep.id) }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(dateFmt.format(Date(rep.recordedAtMs)), fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                    if (sizeLbl != null) {
+                                        Text(
+                                            "🎙 含干声 $sizeLbl",
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = KTVColors.NeonGreen,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(KTVColors.NeonGreen.copy(alpha = 0.16f))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
                             }
-                            Text(
-                                "删除",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KTVColors.NeonRed,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(KTVColors.NeonRed.copy(alpha = 0.16f))
-                                    .clickable { repo.deleteReport(rep) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                val hasAudio = remember(audioVer, rep.id) { repo.hasReportAudio(rep.id) }
+                                if (hasAudio) {
+                                    Text(
+                                        "删干声",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KTVColors.NeonAmber,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(KTVColors.NeonAmber.copy(alpha = 0.16f))
+                                            .clickable { repo.deleteReportAudio(rep.id) }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Text(
+                                    "删除",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KTVColors.NeonRed,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(KTVColors.NeonRed.copy(alpha = 0.16f))
+                                        .clickable { repo.deleteReport(rep) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
                         }
                     }
                 }

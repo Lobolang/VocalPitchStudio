@@ -41,6 +41,9 @@ class SongLibraryRepository(private val context: Context) {
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    private val _audioStoreVersion = MutableStateFlow(0)
+    val audioStoreVersion: StateFlow<Int> = _audioStoreVersion.asStateFlow()
+
     init {
         reloadAll()
     }
@@ -50,10 +53,50 @@ class SongLibraryRepository(private val context: Context) {
     fun vocalsFile(songId: String): File = File(songDir(songId), "vocals.wav")
     fun lyricsFile(songId: String): File = File(songDir(songId), "lyrics.lrc")
 
+    /** 报告专属持久化干声文件（支持历史报告随时回放与 AI 音色生成，且支持单独删除或随报告一并删除） */
+    fun reportAudioFile(reportId: String): File = File(reportsRoot, "$reportId.wav")
+
+    fun existingReportAudioFile(reportId: String): File? =
+        reportAudioFile(reportId).takeIf { it.exists() && it.length() > 44L }
+
+    fun hasReportAudio(reportId: String): Boolean = existingReportAudioFile(reportId) != null
+
+    fun reportAudioSizeLabel(reportId: String): String? {
+        val f = existingReportAudioFile(reportId) ?: return null
+        val mb = f.length().toDouble() / 1_048_576.0
+        return if (mb >= 0.1) String.format("%.1fMB", mb) else "${maxOf(1L, f.length() / 1024L)}KB"
+    }
+
+    fun saveReportAudio(tempFile: File?, reportId: String): File? {
+        if (tempFile == null || !tempFile.exists() || tempFile.length() <= 44L) return null
+        val dst = reportAudioFile(reportId)
+        if (tempFile.canonicalPath == dst.canonicalPath) return dst
+        return try {
+            dst.delete()
+            if (!tempFile.renameTo(dst)) {
+                tempFile.copyTo(dst, overwrite = true)
+                tempFile.delete()
+            }
+            _audioStoreVersion.value += 1
+            dst
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun deleteReportAudio(reportId: String) {
+        runCatching { reportAudioFile(reportId).delete() }
+        _audioStoreVersion.value += 1
+    }
+
     fun temporaryReviewFile(takeId: String): File = File(context.cacheDir, "vps_review_$takeId.wav")
 
     fun deleteTemporaryReviewFile(file: File?) {
-        try { file?.delete() } catch (_: Exception) {}
+        if (file == null) return
+        // 绝不误删已持久化在 reports/ 下的报告干声
+        val inReports = runCatching { file.canonicalPath.startsWith(reportsRoot.canonicalPath) }.getOrDefault(false)
+        if (inReports) return
+        try { file.delete() } catch (_: Exception) {}
     }
 
     fun reloadAll() {
@@ -255,10 +298,38 @@ class SongLibraryRepository(private val context: Context) {
                 artist = lrc.artist?.takeIf { it.isNotBlank() } ?: song.artist
             )
             File(songDir(song.id), "meta.json").writeText(gson.toJson(updatedPkg))
+            reanalyzeSongFromSeparatedStems(updatedPkg)
             reloadAll()
         } catch (e: Exception) {
             _errorMessage.value = "导入 LRC 失败：${e.message}"
         }
+    }
+
+    suspend fun reanalyzeSongFromSeparatedStems(song: SongPackage): ReferenceAnalysis? = withContext(Dispatchers.IO) {
+        val dir = songDir(song.id)
+        if (!vocalsFile(song.id).exists() || !accompanimentFile(song.id).exists()) {
+            return@withContext loadAnalysis(song.id)
+        }
+        val existingLrc = loadLyrics(song.id)
+        val result = runCatching {
+            SongSeparationService.reanalyzeFromSeparatedStems(
+                songId = song.id,
+                title = song.title,
+                outputDir = dir,
+                separationMode = song.separationMode,
+                lrc = existingLrc
+            )
+        }.getOrNull()
+        if (result != null) {
+            File(dir, "reference_analysis.json").writeText(gson.toJson(result))
+            val updatedPkg = song.copy(
+                estimatedKey = result.estimatedKey,
+                estimatedBpm = result.estimatedBpm
+            )
+            File(dir, "meta.json").writeText(gson.toJson(updatedPkg))
+            reloadAll()
+        }
+        result
     }
 
     fun loadAnalysis(songId: String): ReferenceAnalysis? {
@@ -285,6 +356,8 @@ class SongLibraryRepository(private val context: Context) {
 
     fun deleteReport(report: VocalReport) {
         File(reportsRoot, "${report.id}.json").delete()
+        reportAudioFile(report.id).delete()
+        _audioStoreVersion.value += 1
         reloadAll()
     }
 
@@ -335,7 +408,8 @@ class SongLibraryRepository(private val context: Context) {
     }
 
     fun deleteAllReports() {
-        reportsRoot.listFiles()?.filter { it.extension == "json" }?.forEach { it.delete() }
+        reportsRoot.listFiles()?.filter { it.extension == "json" || it.extension == "wav" || it.extension == "m4a" }?.forEach { it.delete() }
+        _audioStoreVersion.value += 1
         reloadAll()
     }
 
@@ -343,17 +417,23 @@ class SongLibraryRepository(private val context: Context) {
         val lrc = LRCParser.fetchOnlineLyrics(song.title, song.duration)
         if (lrc == null || lrc.lines.isEmpty()) return@withContext false
         lyricsFile(song.id).writeText(LRCParser.serialize(lrc))
-        loadAnalysis(song.id)?.let { analysis ->
-            val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(
-                analysis.phrases, lrc, analysis.duration, isAiSeparated = analysis.separationMode == "ai_mdx"
-            )
-            File(songDir(song.id), "reference_analysis.json").writeText(gson.toJson(analysis.copy(phrases = updatedPhrases)))
-        }
         val updatedPkg = song.copy(
             hasLyrics = true,
             artist = lrc.artist?.takeIf { it.isNotBlank() } ?: song.artist
         )
         File(songDir(song.id), "meta.json").writeText(gson.toJson(updatedPkg))
+        if (reanalyzeSongFromSeparatedStems(updatedPkg) == null) {
+            loadAnalysis(song.id)?.let { analysis ->
+                val isAi = analysis.separationMode == "ai_mdx" || analysis.separationMode == "coreml_mdx"
+                val updatedPhrases = SongSeparationService.filterPhrasesWithLyrics(
+                    analysis.phrases, lrc, analysis.duration, isAiSeparated = isAi
+                )
+                val synced = SongSeparationService.syncFramesWithPhrases(analysis.frames, updatedPhrases)
+                File(songDir(song.id), "reference_analysis.json").writeText(
+                    gson.toJson(analysis.copy(frames = synced, phrases = updatedPhrases))
+                )
+            }
+        }
         reloadAll()
         true
     }

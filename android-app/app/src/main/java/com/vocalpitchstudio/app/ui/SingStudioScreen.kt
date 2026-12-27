@@ -182,6 +182,15 @@ fun SingStudioScreen(
         if (autoSeek && isPlayingSong) performSeek(pointA)
     }
 
+    LaunchedEffect(song.id) {
+        val cur = analysis
+        if (cur != null && cur.analysisVersion < com.vocalpitchstudio.app.audio.SongSeparationService.CURRENT_ANALYSIS_VERSION) {
+            repo.reanalyzeSongFromSeparatedStems(song)?.let { upgraded ->
+                analysis = upgraded
+            }
+        }
+    }
+
     LaunchedEffect(analysis) {
         val first = analysis?.phrases?.firstOrNull()
         if (first != null) {
@@ -208,9 +217,12 @@ fun SingStudioScreen(
             userFrames = frames,
             config = ScoringConfig(allowOctaveShift = allowOctaveShift, keyTransposeSemitones = pitchShift.toDouble())
         )
+        // 持久化保存本场干声至 reports/<report.id>.wav，历史报告也能回放与生成（可随时删除）
+        val savedAudio = repo.saveReportAudio(tempReviewFile, report.id)
+        if (savedAudio != null) tempReviewFile = savedAudio
         repo.saveReport(report)
         navigatedToReport = true
-        onFinishedReport(report, ref, tempReviewFile)
+        onFinishedReport(report, ref, savedAudio ?: tempReviewFile)
     }
 
     LaunchedEffect(currentTime, isPaused, isStudyMode, isABLoopEnabled) {
