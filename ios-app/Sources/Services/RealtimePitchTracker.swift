@@ -348,7 +348,8 @@ public final class RealtimePitchTracker {
 
         let anchor = keyMaxima.first(where: { $0.val >= 0.84 * maxPeakVal }) ?? keyMaxima[0]
         let bestPeak = keyMaxima.max(by: { $0.val < $1.val }) ?? anchor
-        var candByTau: [Int: (tau: Int, val: Double)] = [anchor.tau: anchor, bestPeak.tau: bestPeak]
+        var candByTau: [Int: (tau: Int, val: Double)] = [anchor.tau: anchor]
+        candByTau[bestPeak.tau] = bestPeak
         for p in keyMaxima where p.val >= 0.72 * maxPeakVal {
             candByTau[p.tau] = p
         }
