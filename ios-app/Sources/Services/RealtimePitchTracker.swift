@@ -183,7 +183,8 @@ public final class RealtimePitchTracker {
         var y2 = 0.0
         for i in 0..<n {
             let x0 = Double(samples[i])
-            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            let ff = b0 * x0 + b1 * x1 + b2 * x2
+            let y0 = ff - a1 * y1 - a2 * y2
             centered[i] = Float(y0)
             x2 = x1; x1 = x0
             y2 = y1; y1 = y0
@@ -352,15 +353,24 @@ public final class RealtimePitchTracker {
             candByTau[p.tau] = p
         }
         // 纳入 anchor 与 bestPeak 的 tau/4、tau/3、tau/2、2*tau 谐波/次谐波候选，确保真主唱不被 3*tau/4*tau 漏筛
-        for base in [anchor, bestPeak] {
-            for mult in [0.25, 1.0 / 3.0, 0.5, 2.0] {
+        let bases: [(tau: Int, val: Double)] = [anchor, bestPeak]
+        let mults: [Double] = [0.25, 1.0 / 3.0, 0.5, 2.0]
+        let minSubVal = 0.58 * maxPeakVal
+        for base in bases {
+            for mult in mults {
                 let targetTau = Double(base.tau) * mult
                 if targetTau >= Double(minTau) && targetTau < Double(maxTau) {
-                    let tol = max(2, Int((targetTau * 0.065).rounded()))
-                    if let bestNear = keyMaxima
-                        .filter({ abs(Double($0.tau) - targetTau) <= Double(tol) && $0.val >= 0.58 * maxPeakVal })
-                        .max(by: { $0.val < $1.val }) {
-                        candByTau[bestNear.tau] = bestNear
+                    let tol = Double(max(2, Int((targetTau * 0.065).rounded())))
+                    var bestNear: (tau: Int, val: Double)?
+                    for p in keyMaxima {
+                        if abs(Double(p.tau) - targetTau) <= tol && p.val >= minSubVal {
+                            if bestNear == nil || p.val > bestNear!.val {
+                                bestNear = p
+                            }
+                        }
+                    }
+                    if let bn = bestNear {
+                        candByTau[bn.tau] = bn
                     }
                 }
             }

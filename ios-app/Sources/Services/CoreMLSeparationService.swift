@@ -1648,6 +1648,7 @@ public final class CoreMLSeparationService: Sendable {
             guard elapsed >= 3.2 && remaining >= 2.0 else { continue }
 
             // 在 [tLrc - 0.35s, tLrc + 0.35s] 内寻找最优切分点（优先无声帧，其次能量最低气口帧）
+            guard curStartIdx + 10 < frames.count - 10 else { break }
             var bestIdx = -1
             var bestUnvoicedDist = Double.infinity
             var quietestIdx = -1

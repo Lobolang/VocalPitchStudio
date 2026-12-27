@@ -38,22 +38,51 @@ jobs:
         working-directory: ios-app
         run: xcodegen generate
 
-      - name: Run iOS Unit Tests on Simulator
+      - name: Compile iOS App & Unit Tests (Simulator)
         working-directory: ios-app
+        timeout-minutes: 10
         run: |
           set +e
           set -o pipefail
           SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; sims=[x['udid'] for k,v in sorted(d.items(), reverse=True) if 'iOS' in k for x in v if x.get('isAvailable') and 'iPhone' in x.get('name','')]; print(sims[0] if sims else '')")
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
           echo "Using Simulator UDID: $SIM_ID"
           if [ -n "$SIM_ID" ]; then
-            xcodebuild test \
+            xcodebuild build-for-testing \
               -project VocalPitchStudio.xcodeproj \
               -scheme VocalPitchStudio \
               -destination "id=$SIM_ID" \
+              -derivedDataPath build_sim \
+              CODE_SIGNING_ALLOWED=NO 2>&1 | tee test_build.log
+            STATUS=$?
+            if [ $STATUS -ne 0 ]; then
+              grep -E "error:|fatal:" test_build.log | head -n 25 | while IFS= read -r line; do echo "::error::$line"; done
+              exit $STATUS
+            fi
+          fi
+
+      - name: Run iOS Unit Tests on Simulator
+        working-directory: ios-app
+        timeout-minutes: 10
+        run: |
+          set +e
+          set -o pipefail
+          if [ -n "${SIM_ID:-}" ]; then
+            xcrun simctl boot "$SIM_ID" 2>/dev/null || true
+            xcrun simctl bootstatus "$SIM_ID" -b
+            xcodebuild test-without-building \
+              -project VocalPitchStudio.xcodeproj \
+              -scheme VocalPitchStudio \
+              -destination "id=$SIM_ID" \
+              -derivedDataPath build_sim \
+              -parallel-testing-enabled NO \
+              -test-timeouts-enabled YES \
+              -default-test-execution-time-allowance 30 \
+              -maximum-test-execution-time-allowance 60 \
               CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log
             STATUS=$?
             if [ $STATUS -ne 0 ]; then
-              grep -E "error:|FAILED|fatal:" test.log | head -n 25 | while IFS= read -r line; do echo "::error::$line"; done
+              grep -E "error:|FAILED|fatal:|Test Case" test.log | tail -n 30 | while IFS= read -r line; do echo "::error::$line"; done
               exit $STATUS
             fi
           else
