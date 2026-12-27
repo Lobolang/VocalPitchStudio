@@ -24,8 +24,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -369,7 +371,10 @@ private fun OnlineSongSearchDialog(
     var keyword by remember { mutableStateOf("") }
     var selectedSource by remember { mutableStateOf(OnlineMusicSource.NETEASE) }
     var results by remember { mutableStateOf<List<OnlineSongItem>>(emptyList()) }
+    var currentPage by remember { mutableIntStateOf(1) }
+    var hasMore by remember { mutableStateOf(false) }
     var isSearching by remember { mutableStateOf(false) }
+    var isLoadingMore by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var lastSearchMs by remember { mutableLongStateOf(0L) }
 
@@ -383,26 +388,65 @@ private fun OnlineSongSearchDialog(
         val q = keyword.trim()
         if (q.isEmpty()) return
         val now = System.currentTimeMillis()
-        if (now - lastSearchMs < 1000L && isSearching) return
+        if (now - lastSearchMs < 800L && isSearching) return
         lastSearchMs = now
 
         isSearching = true
+        isLoadingMore = false
+        currentPage = 1
+        hasMore = false
         errorText = null
         scope.launch {
             try {
                 val apiBase = OnlineMusicService.getApiBaseUrl(context)
                 val useCustom = OnlineMusicService.hasCustomApiUrl(context)
                 val list = withContext(Dispatchers.IO) {
-                    OnlineMusicService.searchSongs(apiBase, q, src, useCustomApi = useCustom)
+                    OnlineMusicService.searchSongs(apiBase, q, src, count = 25, page = 1, useCustomApi = useCustom)
                 }
-                results = list
-                if (list.isEmpty()) {
+                val seen = HashSet<String>()
+                val unique = list.filter { seen.add("${it.source}-${it.urlId}") }
+                results = unique
+                hasMore = list.size >= 15
+                if (unique.isEmpty()) {
                     errorText = "未找到「$q」，可切换「网易云 / 酷我(周杰伦)」音源重试。"
                 }
             } catch (e: Throwable) {
                 errorText = e.message ?: "搜索失败"
             } finally {
                 isSearching = false
+            }
+        }
+    }
+
+    fun loadMore() {
+        val q = keyword.trim()
+        if (q.isEmpty() || !hasMore || isSearching || isLoadingMore) return
+        isLoadingMore = true
+        val nextPage = currentPage + 1
+        val src = selectedSource
+        scope.launch {
+            try {
+                val apiBase = OnlineMusicService.getApiBaseUrl(context)
+                val useCustom = OnlineMusicService.hasCustomApiUrl(context)
+                val more = withContext(Dispatchers.IO) {
+                    OnlineMusicService.searchSongs(apiBase, q, src, count = 25, page = nextPage, useCustomApi = useCustom)
+                }
+                val seen = results.map { "${it.source}-${it.urlId}" }.toHashSet()
+                val fresh = more.mapIndexedNotNull { idx, item ->
+                    if (!seen.add("${item.source}-${item.urlId}")) null
+                    else item.copy(id = "${item.source}-${item.urlId}-p$nextPage-$idx")
+                }
+                if (fresh.isEmpty()) {
+                    hasMore = false
+                } else {
+                    results = results + fresh
+                    currentPage = nextPage
+                    hasMore = more.size >= 12
+                }
+            } catch (_: Throwable) {
+                hasMore = false
+            } finally {
+                isLoadingMore = false
             }
         }
     }
@@ -591,7 +635,7 @@ private fun OnlineSongSearchDialog(
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("🎵", fontSize = 40.sp)
                         Text("搜歌后一键下载 + 自动歌词 + AI 分离", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                        Text("支持切换「网易云 / JOOX华语」双源，也可点「⚙ 音源/直链」贴音频网址或自定义 Meting 接口。", fontSize = 11.5.sp, color = KTVColors.TextSecondary)
+                        Text("支持切换「网易云 / 酷我(周杰伦) / JOOX」三源（网易云与酷我均国内免翻墙直连），也可点「⚙ 音源/直链」贴音频网址。", fontSize = 11.5.sp, color = KTVColors.TextSecondary)
                     }
                 }
             } else {
@@ -630,6 +674,37 @@ private fun OnlineSongSearchDialog(
                                     .clickable { onPickSong(item) }
                                     .padding(horizontal = 11.dp, vertical = 7.dp)
                             )
+                        }
+                    }
+
+                    item(key = "footer-load-more") {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            when {
+                                isLoadingMore -> {
+                                    Text("正在加载第 ${currentPage + 1} 页…", fontSize = 12.sp, color = KTVColors.TextSecondary)
+                                }
+                                hasMore -> {
+                                    LaunchedEffect(results.size) { loadMore() }
+                                    Text(
+                                        "加载更多（已显示 ${results.size} 首）",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KTVColors.NeonCyan,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(KTVColors.NeonCyan.copy(alpha = 0.18f))
+                                            .border(0.9.dp, KTVColors.NeonCyan.copy(alpha = 0.45f), CircleShape)
+                                            .clickable { loadMore() }
+                                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                                    )
+                                }
+                                else -> {
+                                    Text("已显示全部搜索结果（共 ${results.size} 首）", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                                }
+                            }
                         }
                     }
                 }

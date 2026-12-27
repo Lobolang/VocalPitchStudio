@@ -8,7 +8,10 @@ struct OnlineSongSearchView: View {
     @State private var keyword: String = ""
     @State private var selectedSource: OnlineMusicSource = .netease
     @State private var results: [OnlineSongItem] = []
+    @State private var currentPage: Int = 1
+    @State private var hasMore: Bool = false
     @State private var isSearching: Bool = false
+    @State private var isLoadingMore: Bool = false
     @State private var searchError: String?
     @State private var lastSearchDate: Date = .distantPast
 
@@ -167,6 +170,42 @@ struct OnlineSongSearchView: View {
                                 .padding(.vertical, 4)
                                 .listRowBackground(Color.white.opacity(0.05))
                             }
+
+                            // 底部自动翻页 / 点击加载更多
+                            HStack {
+                                Spacer()
+                                if isLoadingMore {
+                                    HStack(spacing: 8) {
+                                        ProgressView().tint(KTVTheme.neonCyan)
+                                        Text("正在加载第 \(currentPage + 1) 页…")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.vertical, 10)
+                                } else if hasMore {
+                                    Button {
+                                        loadNextPage()
+                                    } label: {
+                                        Text("加载更多（已显示 \(results.count) 首）")
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, 8)
+                                            .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
+                                            .overlay(Capsule().stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.9))
+                                            .foregroundStyle(KTVTheme.neonCyan)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(.vertical, 8)
+                                    .onAppear { loadNextPage() }
+                                } else {
+                                    Text("已显示全部搜索结果（共 \(results.count) 首）")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.vertical, 10)
+                                }
+                                Spacer()
+                            }
+                            .listRowBackground(Color.clear)
                         }
                         .listStyle(.plain)
                         .scrollContentBackground(.hidden)
@@ -259,24 +298,67 @@ struct OnlineSongSearchView: View {
     private func triggerSearch() {
         let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
-        // 防抖：至少间隔 1 秒，防止触发公共 API 频率限制
         let now = Date()
-        if now.timeIntervalSince(lastSearchDate) < 1.0 && isSearching { return }
+        if now.timeIntervalSince(lastSearchDate) < 0.8 && isSearching { return }
         lastSearchDate = now
 
         isSearching = true
+        isLoadingMore = false
+        currentPage = 1
+        hasMore = false
         searchError = nil
+        let src = selectedSource
         Task {
             do {
-                let items = try await OnlineMusicService.searchSongs(keyword: q, source: selectedSource)
-                results = items
-                if items.isEmpty {
+                let items = try await OnlineMusicService.searchSongs(keyword: q, source: src, count: 25, page: 1)
+                var seen = Set<String>()
+                let unique = items.filter { seen.insert("\($0.source)-\($0.urlId)").inserted }
+                results = unique
+                hasMore = items.count >= 15
+                if unique.isEmpty {
                     searchError = "未找到「\(q)」，可尝试切换「网易云 / 酷我(周杰伦)」音源重试。"
                 }
             } catch {
                 searchError = error.localizedDescription
             }
             isSearching = false
+        }
+    }
+
+    private func loadNextPage() {
+        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, hasMore, !isSearching, !isLoadingMore else { return }
+        isLoadingMore = true
+        let nextPage = currentPage + 1
+        let src = selectedSource
+        Task {
+            do {
+                let more = try await OnlineMusicService.searchSongs(keyword: q, source: src, count: 25, page: nextPage)
+                var seen = Set(results.map { "\($0.source)-\($0.urlId)" })
+                let fresh = more.enumerated().compactMap { idx, item -> OnlineSongItem? in
+                    guard seen.insert("\(item.source)-\(item.urlId)").inserted else { return nil }
+                    return OnlineSongItem(
+                        id: "\(item.source)-\(item.urlId)-p\(nextPage)-\(idx)",
+                        name: item.name,
+                        artist: item.artist,
+                        album: item.album,
+                        urlId: item.urlId,
+                        lyricId: item.lyricId,
+                        source: item.source,
+                        directAudioURL: item.directAudioURL
+                    )
+                }
+                if fresh.isEmpty {
+                    hasMore = false
+                } else {
+                    results.append(contentsOf: fresh)
+                    currentPage = nextPage
+                    hasMore = more.count >= 12
+                }
+            } catch {
+                hasMore = false
+            }
+            isLoadingMore = false
         }
     }
 }

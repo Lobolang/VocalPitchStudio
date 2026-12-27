@@ -110,23 +110,25 @@ public enum OnlineMusicService {
         return lower.contains("meting") && !lower.contains("gdstudio")
     }
 
-    /// 搜索在线歌曲（网易云默认国内官方直连，绝不因海外节点报 TLS 错误）
+    /// 搜索在线歌曲（网易云 / 酷我默认国内官方直连，支持每页 25 条翻页加载）
     public static func searchSongs(
         keyword: String,
         source: OnlineMusicSource,
-        count: Int = 15
+        count: Int = 25,
+        page: Int = 1
     ) async throws -> [OnlineSongItem] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        let safePage = max(1, page)
 
         // 1. 网易云 / 酷我默认优先走国内官方直连搜索（无需代理、零 TLS 故障、响应极快）
         if source == .netease && !hasCustomApiURL {
-            if let direct = try? await searchNeteaseDirect(keyword: trimmed, limit: count), !direct.isEmpty {
+            if let direct = try? await searchNeteaseDirect(keyword: trimmed, limit: count, page: safePage), !direct.isEmpty {
                 return direct
             }
         }
         if source == .kuwo && !hasCustomApiURL {
-            if let kuwo = try? await searchKuwoDirect(keyword: trimmed, limit: count), !kuwo.isEmpty {
+            if let kuwo = try? await searchKuwoDirect(keyword: trimmed, limit: count, page: safePage), !kuwo.isEmpty {
                 return kuwo
             }
         }
@@ -147,7 +149,7 @@ public enum OnlineMusicService {
                     URLQueryItem(name: "source", value: source.rawValue),
                     URLQueryItem(name: "name", value: trimmed),
                     URLQueryItem(name: "count", value: "\(count)"),
-                    URLQueryItem(name: "pages", value: "1"),
+                    URLQueryItem(name: "pages", value: "\(safePage)"),
                 ]
             }
             guard let url = comps?.url else { throw OnlineMusicError.invalidEndpoint }
@@ -162,7 +164,7 @@ public enum OnlineMusicService {
             URLQueryItem(name: "source", value: source.rawValue),
             URLQueryItem(name: "name", value: trimmed),
             URLQueryItem(name: "count", value: "\(count)"),
-            URLQueryItem(name: "pages", value: "1"),
+            URLQueryItem(name: "pages", value: "\(safePage)"),
         ]
         guard let url = comps?.url else { throw OnlineMusicError.invalidEndpoint }
         do {
@@ -173,13 +175,15 @@ public enum OnlineMusicService {
         }
     }
 
-    /// 网易云官方国内直连搜歌（music.163.com）
-    private static func searchNeteaseDirect(keyword: String, limit: Int) async throws -> [OnlineSongItem] {
+    /// 网易云官方国内直连搜歌（music.163.com，支持 offset 翻页）
+    private static func searchNeteaseDirect(keyword: String, limit: Int, page: Int = 1) async throws -> [OnlineSongItem] {
+        let offset = max(0, (page - 1) * limit)
         var comps = URLComponents(string: "https://music.163.com/api/cloudsearch/pc")
         comps?.queryItems = [
             URLQueryItem(name: "s", value: keyword),
             URLQueryItem(name: "type", value: "1"),
             URLQueryItem(name: "limit", value: "\(limit)"),
+            URLQueryItem(name: "offset", value: "\(offset)"),
         ]
         guard let url = comps?.url else { return [] }
         let data = try await fetchData(from: url, timeout: 10)
@@ -225,16 +229,17 @@ public enum OnlineMusicService {
         return items
     }
 
-    /// 酷我官方国内直连搜歌（https://search.kuwo.cn，支持周杰伦等腾讯/酷我版权曲库，自动过滤 <60s 彩铃）
-    private static func searchKuwoDirect(keyword: String, limit: Int) async throws -> [OnlineSongItem] {
+    /// 酷我官方国内直连搜歌（https://search.kuwo.cn，支持 pn 翻页，自动过滤 <60s 彩铃）
+    private static func searchKuwoDirect(keyword: String, limit: Int, page: Int = 1) async throws -> [OnlineSongItem] {
+        let pn = max(0, page - 1)
         var comps = URLComponents(string: "https://search.kuwo.cn/r.s")
         comps?.queryItems = [
             URLQueryItem(name: "all", value: keyword),
             URLQueryItem(name: "ft", value: "music"),
             URLQueryItem(name: "rformat", value: "json"),
             URLQueryItem(name: "encoding", value: "utf8"),
-            URLQueryItem(name: "rn", value: "\(max(limit + 8, 20))"),
-            URLQueryItem(name: "pn", value: "0"),
+            URLQueryItem(name: "rn", value: "\(max(limit + 6, 30))"),
+            URLQueryItem(name: "pn", value: "\(pn)"),
         ]
         guard let url = comps?.url else { return [] }
         let data = try await fetchData(from: url, timeout: 10)

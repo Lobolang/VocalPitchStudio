@@ -73,25 +73,29 @@ object OnlineMusicService {
         apiBase: String,
         keyword: String,
         source: OnlineMusicSource,
-        count: Int = 15,
+        count: Int = 25,
+        page: Int = 1,
         useCustomApi: Boolean = false
     ): List<OnlineSongItem> {
         val q = keyword.trim()
         if (q.isEmpty()) return emptyList()
+        val safePage = maxOf(1, page)
         val enc = URLEncoder.encode(q, "UTF-8")
 
-        // 1. 网易云 / 酷我默认优先直连国内官方接口，零 TLS 报错
+        // 1. 网易云 / 酷我默认优先直连国内官方接口，支持每页 25 条翻页，零 TLS 报错
         if (source == OnlineMusicSource.NETEASE && !useCustomApi) {
+            val offset = (safePage - 1) * count
             val direct = runCatching {
-                val body = httpGetString("https://music.163.com/api/cloudsearch/pc?s=$enc&type=1&limit=$count", 10_000)
+                val body = httpGetString("https://music.163.com/api/cloudsearch/pc?s=$enc&type=1&limit=$count&offset=$offset", 10_000)
                 parseNeteaseCloudSearchJson(body)
             }.getOrDefault(emptyList())
             if (direct.isNotEmpty()) return direct
         }
         if (source == OnlineMusicSource.KUWO && !useCustomApi) {
             val kuwo = runCatching {
-                val rn = maxOf(count + 8, 20)
-                val body = httpGetString("https://search.kuwo.cn/r.s?all=$enc&ft=music&rformat=json&encoding=utf8&rn=$rn&pn=0", 10_000)
+                val rn = maxOf(count + 6, 30)
+                val pn = safePage - 1
+                val body = httpGetString("https://search.kuwo.cn/r.s?all=$enc&ft=music&rformat=json&encoding=utf8&rn=$rn&pn=$pn", 10_000)
                 parseKuwoSearchText(body).take(count)
             }.getOrDefault(emptyList())
             if (kuwo.isNotEmpty()) return kuwo
@@ -103,7 +107,7 @@ object OnlineMusicService {
             val reqUrl = if (isMetingStyle(apiBase)) {
                 "$apiBase${sep}server=${source.apiValue}&type=search&id=$enc"
             } else {
-                "$apiBase${sep}types=search&source=${source.apiValue}&name=$enc&count=$count&pages=1"
+                "$apiBase${sep}types=search&source=${source.apiValue}&name=$enc&count=$count&pages=$safePage"
             }
             val body = httpGetString(reqUrl, 12_000)
             return parseSearchJson(body, source.apiValue)
@@ -111,11 +115,11 @@ object OnlineMusicService {
 
         // 3. JOOX 或兜底走 GDStudio
         return try {
-            val reqUrl = "$GDSTUDIO_API_URL?types=search&source=${source.apiValue}&name=$enc&count=$count&pages=1"
+            val reqUrl = "$GDSTUDIO_API_URL?types=search&source=${source.apiValue}&name=$enc&count=$count&pages=$safePage"
             val body = httpGetString(reqUrl, 10_000)
             parseSearchJson(body, source.apiValue)
         } catch (e: Exception) {
-            throw IllegalStateException("当前网络直连海外 ${source.displayName} 受限，请切换左侧「网易云(国内直连)」即可直接搜歌！")
+            throw IllegalStateException("当前网络直连海外 ${source.displayName} 受限，请切换左侧「网易云 / 酷我(周杰伦)」即可直接搜歌！")
         }
     }
 
