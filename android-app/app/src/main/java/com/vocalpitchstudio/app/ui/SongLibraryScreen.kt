@@ -63,6 +63,7 @@ fun SongLibraryScreen(
     val progress by repo.importProgress.collectAsState()
     val errorMsg by repo.errorMessage.collectAsState()
     val refiningSongId by repo.refiningSongId.collectAsState()
+    KeepScreenOnEffect(enabled = isImporting || refiningSongId != null, reason = "song_import")
     val statusMsg by repo.statusMessage.collectAsState()
     val aiReady by repo.aiModelManager.isModelReady.collectAsState()
     val aiEnabled by repo.aiModelManager.useAiSeparation.collectAsState()

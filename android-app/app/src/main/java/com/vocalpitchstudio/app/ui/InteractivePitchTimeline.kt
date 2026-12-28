@@ -90,6 +90,7 @@ fun InteractivePitchTimeline(
     playbackTime: Double? = null,
     showOriginal: Boolean = true,
     showMine: Boolean = true,
+    keepScreenOn: Boolean = isLive,
     isFullscreenInstance: Boolean = false,
     initialViewport: TimelineViewportSnapshot? = null,
     onViewportChanged: ((TimelineViewportSnapshot) -> Unit)? = null,
@@ -783,6 +784,7 @@ fun InteractivePitchTimeline(
             onDismissRequest = { fullscreenSeedViewport = null },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
+            KeepScreenOnEffect(enabled = keepScreenOn, reason = "fullscreen_timeline")
             Column(
                 modifier = Modifier
                     .fillMaxSize()

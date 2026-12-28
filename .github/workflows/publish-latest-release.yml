@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：修复复盘与练声仪音高时间轴点击全屏时跳回开头的问题（进出全屏双向保持当前时间与音高视口定位），并完整包含 v2.3 全局 SWIPE+MPM 抗次谐波引擎与双端一键诊断日志。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：新增唱歌/练声仪/回放/AI分离期间全场景防息屏常亮保护（含全屏模式与后台返回恢复，停止/暂停自动恢复系统息屏），并完整包含 v2.3 全局 SWIPE+MPM 音高引擎、全屏视口保持与双端一键诊断日志。",
                               "minOSVersion": min_os
                           }
                       ],

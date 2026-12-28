@@ -1,6 +1,36 @@
 import AVFoundation
 import Foundation
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// 全局防息屏管理器（按原因引用计数，唱歌/实时识音/回放/AI分离期间保持屏幕常亮，停止或暂停自动恢复系统息屏）
+@MainActor
+public enum ScreenAwakeKeeper {
+    private static var activeReasons: Set<String> = []
+
+    public static func setActive(_ active: Bool, reason: String) {
+        if active {
+            activeReasons.insert(reason)
+        } else {
+            activeReasons.remove(reason)
+        }
+        reapply(forceRefresh: false)
+    }
+
+    public static func reapply(forceRefresh: Bool = true) {
+        #if canImport(UIKit)
+        let shouldDisable = !activeReasons.isEmpty
+        if forceRefresh && shouldDisable {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        if UIApplication.shared.isIdleTimerDisabled != shouldDisable {
+            UIApplication.shared.isIdleTimerDisabled = shouldDisable
+        }
+        #endif
+    }
+}
 
 /// 音频收音防串音模式（短命名，单行绝不换行）
 public enum AudioRoutingMode: String, CaseIterable, Identifiable {
@@ -18,9 +48,13 @@ public enum AudioRoutingMode: String, CaseIterable, Identifiable {
 @Observable
 public final class AudioEngineManager {
     // MARK: - Published UI State
-    public var isRunning: Bool = false
+    public var isRunning: Bool = false {
+        didSet { updateScreenAwake() }
+    }
     public var isPlayingSong: Bool = false
-    public var isPaused: Bool = false
+    public var isPaused: Bool = false {
+        didSet { updateScreenAwake() }
+    }
     public var currentTime: Double = 0.0
     public var songDuration: Double = 0.0
 
@@ -31,7 +65,9 @@ public final class AudioEngineManager {
 
     // 练声仪当次临时录音回放状态（绝不永久保存，v1.8 支持暂停、继续与竖线拖动定位）
     public var hasLiveRecording: Bool = false
-    public var isPlayingLiveRecording: Bool = false
+    public var isPlayingLiveRecording: Bool = false {
+        didSet { updateScreenAwake() }
+    }
     public var livePlaybackTime: Double?
     public var liveRecordingDuration: Double = 0.0
 
@@ -113,6 +149,11 @@ public final class AudioEngineManager {
                 self.refreshDynamicMicGate()
             }
         }
+    }
+
+    private func updateScreenAwake() {
+        let shouldKeepAwake = (isRunning && !isPaused) || isPlayingLiveRecording
+        ScreenAwakeKeeper.setActive(shouldKeepAwake, reason: "audio_engine")
     }
 
     /// 每次启动音频前构建全新 AVAudioEngine 与节点（必须在 AVAudioSession 激活后调用，彻底避免蓝牙/有线耳机切换导致 -10868）

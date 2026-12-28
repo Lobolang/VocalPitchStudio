@@ -156,6 +156,7 @@ fun VocalReportScreen(
     var minePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var origPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
+    KeepScreenOnEffect(enabled = isPlaying || isPlayingDemo, reason = "report_playback")
     var playbackTime by remember { mutableDoubleStateOf(max(0.0, (report.phrases.firstOrNull()?.startTime ?: 0.0) - 0.2)) }
     var focusTime by remember { mutableStateOf<Double?>(playbackTime) }
     var isScrubbingBar by remember { mutableStateOf(false) }
@@ -682,6 +683,7 @@ fun VocalReportScreen(
                         playbackTime = shownT,
                         showOriginal = showOriginal,
                         showMine = showMine,
+                        keepScreenOn = isPlaying,
                         onScrubStart = {
                             wasPlayingBeforeScrub = isPlaying
                             pausePlayback()

@@ -7,9 +7,13 @@ import Observation
 public final class SongLibraryStore {
     public var songs: [SongPackage] = []
     public var reports: [VocalReport] = []
-    public var isImporting: Bool = false
+    public var isImporting: Bool = false {
+        didSet { updateImportScreenAwake() }
+    }
     public var importProgress: SeparationProgress = SeparationProgress(stage: "", fraction: 0)
-    public var refiningSongId: String?
+    public var refiningSongId: String? {
+        didSet { updateImportScreenAwake() }
+    }
     public var statusMessage: String?
     public var errorMessage: String?
     public var audioStoreVersion: Int = 0
@@ -34,6 +38,10 @@ public final class SongLibraryStore {
 
     public init() {
         reloadAll()
+    }
+
+    private func updateImportScreenAwake() {
+        ScreenAwakeKeeper.setActive(isImporting || refiningSongId != nil, reason: "song_import")
     }
 
     public func songDirectory(for songId: String) -> URL {

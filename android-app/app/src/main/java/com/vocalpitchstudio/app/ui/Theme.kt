@@ -1,5 +1,6 @@
 package com.vocalpitchstudio.app.ui
 
+import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -7,11 +8,38 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import java.util.WeakHashMap
+
+private val screenAwakeReasonsByView = WeakHashMap<View, MutableSet<String>>()
+
+/**
+ * 防息屏副作用（按 Window 对应根 View 引用计数，同时兼容主页面与全屏 Dialog）：
+ * 唱歌/实时识音/音频回放/AI分离期间保持屏幕常亮，停止、暂停或离页自动恢复系统休眠。
+ */
+@Composable
+fun KeepScreenOnEffect(enabled: Boolean, reason: String) {
+    val view = LocalView.current
+    DisposableEffect(view, enabled, reason) {
+        val reasons = screenAwakeReasonsByView.getOrPut(view) { mutableSetOf() }
+        if (enabled) reasons.add(reason) else reasons.remove(reason)
+        view.keepScreenOn = reasons.isNotEmpty()
+        onDispose {
+            val current = screenAwakeReasonsByView[view]
+            current?.remove(reason)
+            view.keepScreenOn = current?.isNotEmpty() == true
+            if (current != null && current.isEmpty()) {
+                screenAwakeReasonsByView.remove(view)
+            }
+        }
+    }
+}
 
 object KTVColors {
     val BgTop = Color(0xFF171438)

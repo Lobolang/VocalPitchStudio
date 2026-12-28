@@ -732,6 +732,7 @@ fun SingStudioScreen(
             onDismissRequest = { showFullscreenRoll = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
+            KeepScreenOnEffect(enabled = isRunning && !isPaused, reason = "fullscreen_ktv")
             Column(
                 modifier = Modifier
                     .fillMaxSize()

@@ -153,8 +153,15 @@ struct VocalReportView: View {
             }
         }
         .onDisappear {
+            ScreenAwakeKeeper.setActive(false, reason: "report_playback")
             tearDownPlayers()
             cleanUpDemoLab()
+        }
+        .onChange(of: isPlaying) { _, _ in
+            ScreenAwakeKeeper.setActive(isPlaying || isPlayingDemo, reason: "report_playback")
+        }
+        .onChange(of: isPlayingDemo) { _, _ in
+            ScreenAwakeKeeper.setActive(isPlaying || isPlayingDemo, reason: "report_playback")
         }
         .sheet(isPresented: $showRulesSheet) {
             scoringFormulaSheet

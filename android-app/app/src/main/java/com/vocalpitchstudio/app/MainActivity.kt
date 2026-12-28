@@ -22,6 +22,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +38,7 @@ import com.vocalpitchstudio.app.model.ReferenceAnalysis
 import com.vocalpitchstudio.app.model.SongPackage
 import com.vocalpitchstudio.app.model.VocalReport
 import com.vocalpitchstudio.app.ui.HistoryScreen
+import com.vocalpitchstudio.app.ui.KeepScreenOnEffect
 import com.vocalpitchstudio.app.ui.KTVColors
 import com.vocalpitchstudio.app.ui.LiveTunerScreen
 import com.vocalpitchstudio.app.ui.SingStudioScreen
@@ -74,6 +76,14 @@ private fun VocalAssistantApp(
     repo: SongLibraryRepository
 ) {
     val context = LocalContext.current
+    val isAudioRunning by audio.isRunning.collectAsState()
+    val isAudioPaused by audio.isPaused.collectAsState()
+    val isPlayingLiveRec by audio.isPlayingLiveRecording.collectAsState()
+    KeepScreenOnEffect(
+        enabled = (isAudioRunning && !isAudioPaused) || isPlayingLiveRec,
+        reason = "audio_engine"
+    )
+
     var selectedTab by remember { mutableIntStateOf(0) }
     var activeSingSong by remember { mutableStateOf<SongPackage?>(null) }
     var activeReport by remember { mutableStateOf<ActiveReportState?>(null) }
