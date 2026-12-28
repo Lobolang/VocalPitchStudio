@@ -136,7 +136,7 @@ object SwiftF0OnnxEngine {
                     PitchFrame(
                         time = tSec,
                         frequency = hz,
-                        midi = PitchMath.hzToMidi(hz),
+                        midi = PitchMath.freqToMidi(hz),
                         confidence = conf,
                         rmsDb = rmsDb,
                         isVoiced = true,

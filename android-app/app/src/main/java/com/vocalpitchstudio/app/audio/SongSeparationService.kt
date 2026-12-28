@@ -526,7 +526,7 @@ object SongSeparationService {
         var vibratoCount = 0
         var glissCount = 0
         for (note in allNotes) {
-            val cue = cueSheet.noteCues[note.id] ?: continue
+            val cue = cueSheet.noteCues[VocalCueSheet.noteKey(note)] ?: continue
             if (cue.isFalsetto) falsettoCount++
             if (cue.hasVibrato) vibratoCount++
             if (cue.slideKind == VocalSlideKind.UP || cue.slideKind == VocalSlideKind.DOWN || cue.slideKind == VocalSlideKind.RUN) glissCount++

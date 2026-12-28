@@ -6,7 +6,6 @@ import android.provider.OpenableColumns
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.vocalpitchstudio.app.model.ReferenceAnalysis
-import com.vocalpitchstudio.app.model.ScoringConfig
 import com.vocalpitchstudio.app.model.SeparationProgress
 import com.vocalpitchstudio.app.model.VocalReport
 import kotlinx.coroutines.Dispatchers

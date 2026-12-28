@@ -87,7 +87,7 @@ fun AIExtensionsHubScreen(
     val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
-                val item = liveRepo.analyzeMediaUri(uri, repo.aiModelManager.activeModelFile())
+                val item = liveRepo.analyzeMediaUri(uri, repo.aiModelManager.activeModelFileOrNull())
                 if (item != null) onOpenLiveItem(item)
             }
         }

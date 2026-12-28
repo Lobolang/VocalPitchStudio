@@ -578,7 +578,7 @@ fun VocalReportScreen(
                             originalReport = report,
                             reference = reference,
                             rawUserWav = rawUserWav,
-                            aiModelFile = repo.aiModelManager.activeModelFile(),
+                            aiModelFile = repo.aiModelManager.activeModelFileOrNull(),
                             settings = AIExtensionSettings.current
                         ) { p -> purifyProgress = p }
                     }.onSuccess { res ->

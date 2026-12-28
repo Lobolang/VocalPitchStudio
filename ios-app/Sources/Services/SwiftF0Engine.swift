@@ -201,7 +201,7 @@ public final class SwiftF0Engine: @unchecked Sendable {
                          hz <= maxFrequency
 
             if voiced {
-                let midi = PitchMath.hzToMidi(hz)
+                let midi = PitchMath.freqToMidi(hz)
                 frames.append(PitchFrame(
                     time: tSec,
                     frequency: hz,
