@@ -540,9 +540,10 @@ class AudioEngineController(private val cacheDir: File? = null) {
                     )
                 } else 0f
                 val isSpeaker = _routingMode.value == AndroidRoutingMode.SPEAKER_AEC && _isPlayingSong.value
-                // 配合 2 帧音高锁定防乱跳 + C4-C6 轻声高音 -10dB 专项放行：外放不串音，轻唱高音也能稳收！
-                val gate = if (isSpeaker) (-41.0 + outVol * 7.0) else -56.0
-                val clarity = if (isSpeaker) 0.52 else 0.42
+                val softGate = isSpeaker && AIExtensionSettings.current.enableSoftVoiceSpeakerGate
+                // 默认保持 -41..-34dB；仅当用户主动开启「外放轻声/气声友好门限」扩展时放宽 10dB
+                val gate = if (isSpeaker) (-41.0 + outVol * 7.0 + if (softGate) -10.0 else 0.0) else -56.0
+                val clarity = if (isSpeaker) (if (softGate) 0.44 else 0.52) else 0.42
                 val minFreq = if (isSpeaker) 90.0 else 60.0
                 return RealtimePitchTracker(
                     frameSize = frameSize,
@@ -550,7 +551,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
                     maxFrequency = 1180.0,
                     clarityThreshold = clarity,
                     rmsDbThreshold = gate,
-                    requireStableOnset = isSpeaker
+                    requireStableOnset = isSpeaker && !softGate
                 )
             }
 

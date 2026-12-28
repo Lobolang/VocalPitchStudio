@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -56,7 +59,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.vocalpitchstudio.app.audio.AICoachMessage
+import com.vocalpitchstudio.app.audio.AIExtensionSettings
+import com.vocalpitchstudio.app.audio.AIVocalCoachService
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
+import com.vocalpitchstudio.app.audio.VocalPurifyService
 import com.vocalpitchstudio.app.audio.VocalScoringEngine
 import com.vocalpitchstudio.app.audio.VoiceDemoLabService
 import com.vocalpitchstudio.app.model.DiagnosisItem
@@ -64,6 +71,7 @@ import com.vocalpitchstudio.app.model.PhraseEvaluation
 import com.vocalpitchstudio.app.model.PitchFrame
 import com.vocalpitchstudio.app.model.PitchMath
 import com.vocalpitchstudio.app.model.ReferenceAnalysis
+import com.vocalpitchstudio.app.model.SeparationProgress
 import com.vocalpitchstudio.app.model.VocalReport
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -98,9 +106,32 @@ fun VocalReportScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val extSettings by AIExtensionSettings.state.collectAsState()
     val audioVer by repo.audioStoreVersion.collectAsState()
-    val resolvedUserWav = remember(audioVer, report.id, tempUserWavFile) {
+
+    // v2.4 可选扩展：外放干声 AI 提纯重算（非破坏式）与大模型 AI 声乐私教
+    var purifiedResult by remember(report.id) { mutableStateOf(VocalPurifyService.loadCachedResult(context, report.id)) }
+    var usePurifiedView by remember(report.id) { mutableStateOf(false) }
+    var isPurifying by remember { mutableStateOf(false) }
+    var purifyProgress by remember { mutableStateOf(SeparationProgress("", 0f)) }
+    var purifyError by remember { mutableStateOf<String?>(null) }
+
+    var showCoachSection by remember { mutableStateOf(true) }
+    var coachMessages by remember(report.id) { mutableStateOf<List<AICoachMessage>>(emptyList()) }
+    var coachQuestion by remember { mutableStateOf("") }
+    var isCoachLoading by remember { mutableStateOf(false) }
+    var coachError by remember { mutableStateOf<String?>(null) }
+
+    val activeReport = if (usePurifiedView) (purifiedResult?.refinedReport ?: report) else report
+    val rawUserWav = remember(audioVer, report.id, tempUserWavFile) {
         repo.existingReportAudioFile(report.id) ?: tempUserWavFile?.takeIf { it.exists() }
+    }
+    val resolvedUserWav = remember(audioVer, report.id, tempUserWavFile, usePurifiedView, purifiedResult) {
+        if (usePurifiedView) {
+            VocalPurifyService.existingPurifiedAudioFile(context, report.id) ?: rawUserWav
+        } else {
+            rawUserWav
+        }
     }
     val hasTempMine = resolvedUserWav != null
     val origVocalsFile = repo.vocalsFile(report.songId).takeIf { it.exists() }
@@ -310,6 +341,15 @@ fun VocalReportScreen(
         preparePlayers()
     }
 
+    LaunchedEffect(usePurifiedView, purifiedResult) {
+        if (purifiedResult != null) {
+            val wasPlaying = isPlaying
+            val curT = playbackTime
+            preparePlayers()
+            syncPlayersTo(curT, startPlaying = wasPlaying)
+        }
+    }
+
     LaunchedEffect(isPlaying, audioMode) {
         while (isPlaying) {
             val lagSec = report.estimatedLatencyMs / 1000.0
@@ -360,6 +400,8 @@ fun VocalReportScreen(
                     runCatching { minePlayer?.stop(); minePlayer?.release() }
                     minePlayer = null
                     repo.deleteReportAudio(report.id)
+                    purifiedResult = null
+                    usePurifiedView = false
                     if (audioMode == ReviewAudioMode.MINE || audioMode == ReviewAudioMode.BOTH) {
                         audioMode = ReviewAudioMode.ORIGINAL
                     }
@@ -451,29 +493,38 @@ fun VocalReportScreen(
                 modifier = Modifier.clickable { onBack() }
             )
             Column(modifier = Modifier.weight(1f)) {
+                val deltaPts = activeReport.totalScore1000 - report.totalScore1000
                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
-                        "${report.totalScore1000}",
+                        "${activeReport.totalScore1000}",
                         fontSize = 24.sp,
                         fontWeight = FontWeight.Black,
                         color = KTVColors.NeonPink
                     )
                     Text("/1000", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.TextSecondary)
                     Text(
-                        report.grade,
+                        activeReport.grade,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Black,
-                        color = KTVColors.colorForGrade(report.grade),
+                        color = KTVColors.colorForGrade(activeReport.grade),
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(KTVColors.colorForGrade(report.grade).copy(alpha = 0.2f))
+                            .background(KTVColors.colorForGrade(activeReport.grade).copy(alpha = 0.2f))
                             .padding(horizontal = 6.dp, vertical = 1.dp)
                     )
+                    if (usePurifiedView && deltaPts != 0) {
+                        Text(
+                            if (deltaPts > 0) "+$deltaPts ↑" else "$deltaPts",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (deltaPts > 0) KTVColors.NeonGreen else KTVColors.NeonAmber
+                        )
+                    }
                 }
                 Text(
-                    "${report.title} · 完整度 ${report.dimensions.completeness.toInt()}%",
+                    "${activeReport.title} · 完整度 ${activeReport.dimensions.completeness.toInt()}%${if (usePurifiedView) " · AI高精版" else ""}",
                     fontSize = 10.5.sp,
-                    color = KTVColors.TextSecondary,
+                    color = if (usePurifiedView) KTVColors.NeonGreen else KTVColors.TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -491,9 +542,9 @@ fun VocalReportScreen(
                             val verLabel = runCatching {
                                 val pi = context.packageManager.getPackageInfo(context.packageName, 0)
                                 val buildNo = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi)
-                                "v${pi.versionName ?: "2.3.0"} Build $buildNo"
-                            }.getOrDefault("v2.3.0 Build 23")
-                            debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report, reference, verLabel)
+                                "v${pi.versionName ?: "2.4.0"} Build $buildNo"
+                            }.getOrDefault("v2.4.0 Build 26")
+                            debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(activeReport, reference, verLabel)
                             copiedDebugLog = false
                             showDebugLogDialog = true
                         }
@@ -513,6 +564,123 @@ fun VocalReportScreen(
             }
         }
 
+        // v2.4 可选扩展：外放干声 AI 提纯重算与原版对比横幅
+        if (extSettings.enableSpeakerPurifyExtension && rawUserWav != null && reference != null) {
+            fun runPurify() {
+                if (isPurifying) return
+                isPurifying = true
+                purifyError = null
+                purifyProgress = SeparationProgress("正在准备 AI 干声提纯...", 0.05f)
+                scope.launch {
+                    runCatching {
+                        VocalPurifyService.purifyAndReevaluate(
+                            context = context,
+                            originalReport = report,
+                            reference = reference,
+                            rawUserWav = rawUserWav,
+                            aiModelFile = repo.aiModelManager.activeModelFile(),
+                            settings = AIExtensionSettings.current
+                        ) { p -> purifyProgress = p }
+                    }.onSuccess { res ->
+                        purifiedResult = res
+                        usePurifiedView = true
+                    }.onFailure { err ->
+                        purifyError = "提纯失败：${err.message ?: err.javaClass.simpleName}"
+                    }
+                    isPurifying = false
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.05f))
+                    .border(0.9.dp, KTVColors.NeonCyan.copy(alpha = 0.34f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val res = purifiedResult
+                when {
+                    isPurifying -> {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = KTVColors.NeonCyan)
+                                Text(purifyProgress.stage, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan)
+                            }
+                            Text("${(purifyProgress.fraction * 100).toInt()}%", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                        }
+                        LinearProgressIndicator(
+                            progress = { purifyProgress.fraction.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = KTVColors.NeonPink,
+                            trackColor = Color.White.copy(alpha = 0.1f)
+                        )
+                    }
+                    res != null -> {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "✨ 伴奏串音 -${res.bleedReductionDb.toInt()}dB · ${res.pitchEngine}",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KTVColors.NeonGreen
+                            )
+                            Text("重新提纯", fontSize = 10.sp, color = KTVColors.TextSecondary, modifier = Modifier.clickable { runPurify() })
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (!usePurifiedView) KTVColors.NeonCyan.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.06f))
+                                    .clickable { usePurifiedView = false }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("原始实时版 (${report.totalScore1000})", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = if (!usePurifiedView) KTVColors.NeonCyan else KTVColors.TextSecondary)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .then(if (usePurifiedView) Modifier.background(KTVColors.AccentBrush) else Modifier.background(Color.White.copy(alpha = 0.06f)))
+                                    .clickable { usePurifiedView = true }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("✨ AI高精版 (${res.refinedReport.totalScore1000})", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = if (usePurifiedView) Color.White else KTVColors.TextSecondary)
+                            }
+                        }
+                        Text(
+                            "音准 ${report.dimensions.pitch.toInt()}→${res.refinedReport.dimensions.pitch.toInt()} · 气息 ${report.dimensions.breathStability.toInt()}→${res.refinedReport.dimensions.breathStability.toInt()} · 覆盖 ${report.dimensions.completeness.toInt()}%→${res.refinedReport.dimensions.completeness.toInt()}%",
+                            fontSize = 10.sp,
+                            color = KTVColors.TextSecondary
+                        )
+                    }
+                    else -> {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("✨ 外放干声 AI 提纯重算（可选扩展）", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                Text("抠掉外放伴奏串音并重算高精分，保留原分随时对比", fontSize = 10.sp, color = KTVColors.TextSecondary)
+                            }
+                            Text(
+                                "AI 提纯",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(KTVColors.AccentBrush)
+                                    .clickable { runPurify() }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+                purifyError?.let { Text(it, fontSize = 10.5.sp, color = KTVColors.NeonRed) }
+            }
+        }
+
         // 双 Tab 切换器
         Row(
             modifier = Modifier
@@ -529,7 +697,7 @@ fun VocalReportScreen(
         if (selectedTab == 0) {
             // === Tab 0：全曲连续播放 + 三模式秒切 + 可点可拖吸顶双轨曲线 ===
             val shownT = if (isScrubbingBar) scrubBarTime else playbackTime
-            val activePhraseIdx = report.phrases.firstOrNull { shownT in it.startTime..it.endTime }?.phraseIndex
+            val activePhraseIdx = activeReport.phrases.firstOrNull { shownT in it.startTime..it.endTime }?.phraseIndex
 
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -634,11 +802,11 @@ fun VocalReportScreen(
 
                     // 3. 曲线显隐 + 紧凑实时音高偏差条
                     val rf = findNearestVoiced(reference?.frames.orEmpty(), shownT)
-                    val uf = findNearestVoiced(report.userFrames, shownT)
+                    val uf = findNearestVoiced(activeReport.userFrames, shownT)
                     val rName = rf?.let { PitchMath.midiToNoteName(it.midi) } ?: "--"
                     val uName = uf?.let { PitchMath.midiToNoteName(it.midi) } ?: "--"
                     val centStr = if (rf != null && uf != null) {
-                        val diff = ((uf.midi - report.octaveShiftSemitones) - rf.midi) * 100.0
+                        val diff = ((uf.midi - activeReport.octaveShiftSemitones) - rf.midi) * 100.0
                         String.format("%+.0f¢", diff)
                     } else "--"
 
@@ -674,11 +842,11 @@ fun VocalReportScreen(
 
                     // 4. 可点击/可拖动连续定位的双轨时间轴
                     InteractivePitchTimeline(
-                        frames = report.userFrames,
+                        frames = activeReport.userFrames,
                         referenceFrames = reference?.frames.orEmpty(),
                         referenceNotes = reference?.phrases?.flatMap { it.notes }.orEmpty(),
                         isLive = false,
-                        octaveShiftSemitones = report.octaveShiftSemitones,
+                        octaveShiftSemitones = activeReport.octaveShiftSemitones,
                         focusTime = focusTime,
                         playbackTime = shownT,
                         showOriginal = showOriginal,
@@ -710,7 +878,7 @@ fun VocalReportScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("点任意乐句跳转连续播 · 共 ${report.phrases.size} 句", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                Text("点任意乐句跳转连续播 · 共 ${activeReport.phrases.size} 句", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
                 if (hasTempMine) {
                     val sz = repo.reportAudioSizeLabel(report.id)?.let { " ($it)" } ?: ""
                     Text(
@@ -736,7 +904,7 @@ fun VocalReportScreen(
                     .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(report.phrases, key = { it.phraseIndex }) { ph ->
+                items(activeReport.phrases, key = { it.phraseIndex }) { ph ->
                     val isCurrent = activePhraseIdx == ph.phraseIndex
                     Column(
                         modifier = Modifier
@@ -799,8 +967,8 @@ fun VocalReportScreen(
             }
         } else {
             // === Tab 1：1000分制总分 + 六维雷达 + 分音区实测热力 + 逐曲数据诊断 ===
-            val diag = report.diagnostics
-            val breakdown = report.dimensions.scoreBreakdown1000()
+            val diag = activeReport.diagnostics
+            val breakdown = activeReport.dimensions.scoreBreakdown1000()
 
             Column(
                 modifier = Modifier
@@ -817,20 +985,25 @@ fun VocalReportScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
-                                Text("综合唱功总分", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.TextSecondary)
+                                Text(
+                                    if (usePurifiedView) "综合唱功总分（AI 提纯高精版）" else "综合唱功总分",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (usePurifiedView) KTVColors.NeonGreen else KTVColors.TextSecondary
+                                )
                                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    Text("${report.totalScore1000}", fontSize = 40.sp, fontWeight = FontWeight.Black, color = KTVColors.NeonPink)
+                                    Text("${activeReport.totalScore1000}", fontSize = 40.sp, fontWeight = FontWeight.Black, color = KTVColors.NeonPink)
                                     Text("/ 1000 分", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.72f))
                                 }
                             }
                             Column(horizontalAlignment = Alignment.End) {
-                                Text(report.grade, fontSize = 30.sp, fontWeight = FontWeight.Black, color = KTVColors.colorForGrade(report.grade))
+                                Text(activeReport.grade, fontSize = 30.sp, fontWeight = FontWeight.Black, color = KTVColors.colorForGrade(activeReport.grade))
                                 Text("六维实得分直加", fontSize = 10.sp, color = KTVColors.TextSecondary)
                             }
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            report.personaTags.take(4).forEach { tag ->
+                            activeReport.personaTags.take(4).forEach { tag ->
                                 Text(
                                     tag,
                                     fontSize = 11.sp,
@@ -844,9 +1017,9 @@ fun VocalReportScreen(
                             }
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            MiniMetric("有效音域", "${report.lowestNote ?: "--"}–${report.highestNote ?: "--"}", Modifier.weight(1f))
-                            MiniMetric("颤音/滑音", "${report.vibratoCount}次 / ${report.glissandoCount}次", Modifier.weight(1f))
-                            MiniMetric("对齐/八度", "${report.estimatedLatencyMs.toInt()}ms / ${report.octaveShiftSemitones}", Modifier.weight(1f))
+                            MiniMetric("有效音域", "${activeReport.lowestNote ?: "--"}–${activeReport.highestNote ?: "--"}", Modifier.weight(1f))
+                            MiniMetric("颤音/滑音", "${activeReport.vibratoCount}次 / ${activeReport.glissandoCount}次", Modifier.weight(1f))
+                            MiniMetric("对齐/八度", "${activeReport.estimatedLatencyMs.toInt()}ms / ${activeReport.octaveShiftSemitones}", Modifier.weight(1f))
                         }
                     }
                 }
@@ -855,7 +1028,7 @@ fun VocalReportScreen(
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("六维唱功能力雷达（满分 1000 分）", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                        RadarChart(dimensions = report.dimensions, modifier = Modifier.fillMaxWidth().height(225.dp))
+                        RadarChart(dimensions = activeReport.dimensions, modifier = Modifier.fillMaxWidth().height(225.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                             breakdown.forEach { item ->
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -979,6 +1152,181 @@ fun VocalReportScreen(
                             report.summaryAdvice.forEach { tip ->
                                 Text("• $tip", fontSize = 13.sp, color = Color.White.copy(alpha = 0.9f))
                             }
+                        }
+                    }
+                }
+
+                // 4.5 大模型 API：AI 声乐私教 1 对 1 点评（可选扩展，不配 Key 自动收纳）
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(REPORT_PURPLE.copy(alpha = 0.11f))
+                        .border(1.dp, REPORT_PURPLE.copy(alpha = 0.36f), RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showCoachSection = !showCoachSection },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("🎓 AI 声乐私教 1 对 1 点评", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Text(
+                            if (extSettings.isCoachConfigured) "${extSettings.coachProvider.displayName} ${if (showCoachSection) "▴" else "▾"}" else "未配置 API",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = REPORT_PURPLE,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(REPORT_PURPLE.copy(alpha = 0.22f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+
+                    if (showCoachSection) {
+                        if (!extSettings.isCoachConfigured) {
+                            Text(
+                                "在底部「✨ AI扩展」中填入 DeepSeek / 通义千问 / Gemini / OpenAI API Key 即可基于本场实测数据生成专属私教复盘与多轮问答。",
+                                fontSize = 11.sp,
+                                color = KTVColors.TextSecondary
+                            )
+                        } else {
+                            fun requestInitialReview() {
+                                if (isCoachLoading) return
+                                isCoachLoading = true
+                                coachError = null
+                                coachMessages = emptyList()
+                                scope.launch {
+                                    runCatching {
+                                        AIVocalCoachService.generateInitialReview(activeReport, reference, AIExtensionSettings.current)
+                                    }.onSuccess { text ->
+                                        coachMessages = listOf(AICoachMessage(role = "assistant", content = text))
+                                    }.onFailure { err ->
+                                        coachError = err.message ?: "请求失败"
+                                    }
+                                    isCoachLoading = false
+                                }
+                            }
+
+                            if (coachMessages.isEmpty() && !isCoachLoading) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(KTVColors.AccentBrush)
+                                        .clickable { requestInitialReview() }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("✨ 生成本场 AI 声乐私教点评", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                }
+                            } else {
+                                coachMessages.forEach { msg ->
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (msg.role == "assistant") Color.Black.copy(alpha = 0.34f) else KTVColors.NeonCyan.copy(alpha = 0.12f))
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Text(
+                                            if (msg.role == "assistant") "🎓 声乐私教" else "我",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (msg.role == "assistant") REPORT_PURPLE else KTVColors.NeonCyan
+                                        )
+                                        Text(msg.content, fontSize = 12.sp, color = Color.White.copy(alpha = 0.92f), lineHeight = 18.sp)
+                                        if (msg.role == "assistant") {
+                                            val links = AIVocalCoachService.extractTimestampLinks(msg.content)
+                                            if (links.isNotEmpty()) {
+                                                Row(
+                                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    links.forEach { link ->
+                                                        Text(
+                                                            "▶ ${link.label}",
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = KTVColors.NeonCyan,
+                                                            modifier = Modifier
+                                                                .clip(CircleShape)
+                                                                .background(KTVColors.NeonCyan.copy(alpha = 0.2f))
+                                                                .clickable { jumpToCompareAndPlay(link.seconds) }
+                                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (isCoachLoading) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = REPORT_PURPLE)
+                                        Text("私教正在结合实测音高与气息数据思考中…", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                                    }
+                                }
+
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedTextField(
+                                        value = coachQuestion,
+                                        onValueChange = { coachQuestion = it },
+                                        singleLine = true,
+                                        placeholder = { Text("追问私教：如“高潮 A4 怎么不挤卡？”", fontSize = 11.sp, color = KTVColors.TextSecondary) },
+                                        modifier = Modifier.weight(1f),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedTextColor = Color.White,
+                                            unfocusedTextColor = Color.White,
+                                            focusedBorderColor = REPORT_PURPLE,
+                                            unfocusedBorderColor = Color.White.copy(alpha = 0.16f)
+                                        )
+                                    )
+                                    Text(
+                                        "发送",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(KTVColors.AccentBrush)
+                                            .clickable(enabled = !isCoachLoading && coachQuestion.trim().isNotEmpty()) {
+                                                val q = coachQuestion.trim()
+                                                val prior = coachMessages
+                                                coachMessages = coachMessages + AICoachMessage(role = "user", content = q)
+                                                coachQuestion = ""
+                                                isCoachLoading = true
+                                                coachError = null
+                                                scope.launch {
+                                                    runCatching {
+                                                        AIVocalCoachService.sendFollowUp(activeReport, reference, prior, q, AIExtensionSettings.current)
+                                                    }.onSuccess { reply ->
+                                                        coachMessages = coachMessages + AICoachMessage(role = "assistant", content = reply)
+                                                    }.onFailure { err ->
+                                                        coachError = err.message ?: "追问失败"
+                                                    }
+                                                    isCoachLoading = false
+                                                }
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                                    )
+                                }
+
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                    Text(
+                                        "重新生成点评",
+                                        fontSize = 10.5.sp,
+                                        color = KTVColors.TextSecondary,
+                                        modifier = Modifier.clickable(enabled = !isCoachLoading) { requestInitialReview() }
+                                    )
+                                }
+                            }
+                            coachError?.let { Text(it, fontSize = 11.sp, color = KTVColors.NeonRed) }
                         }
                     }
                 }

@@ -450,4 +450,49 @@ final class VocalScoringEngineTests: XCTestCase {
         XCTAssertLessThan(badRep.dimensions.pitch, 25.0, "持续跑调 +2.5 半音绝不可放水，实测 \(badRep.dimensions.pitch)")
         XCTAssertLessThan(badRep.dimensions.expression, 65.0, "平淡无强弱对比演唱感情分必须明显偏低，实测 \(badRep.dimensions.expression)")
     }
+
+    func testV240SwiftF0NeuralPitchAndCoachHelpers() throws {
+        // 1. 验证端侧内置 116KB SwiftF0 神经权重已打包且可用
+        let engine = SwiftF0Engine.shared
+        XCTAssertTrue(engine.isAvailable, "swift_f0_weights.bin 必须已内置到 App Bundle 中")
+        XCTAssertGreaterThanOrEqual(engine.modelSizeKB, 100)
+
+        // 2. 验证 SwiftF0 神经推理在 440Hz 复合泛音与 207.65Hz+纯五度和声(次谐波陷阱)上的精确度
+        let sr = 44100.0
+        let count = Int(sr * 1.2)
+        var sig440 = [Float](repeating: 0, count: count)
+        var sigHarmony = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let t = Double(i) / sr
+            let a = 0.30 * sin(2.0 * .pi * 440.0 * t)
+            let b = 0.16 * sin(2.0 * .pi * 880.0 * t)
+            sig440[i] = Float(a + b)
+
+            let h1 = 0.28 * sin(2.0 * .pi * 207.65 * t)
+            let h2 = 0.22 * sin(2.0 * .pi * 415.30 * t)
+            let h3 = 0.18 * sin(2.0 * .pi * 311.13 * t)
+            sigHarmony[i] = Float(h1 + h2 + h3)
+        }
+
+        let frames440 = try XCTUnwrap(engine.extractTrack(monoSamples: sig440, sampleRate: sr, hopSize: 441, rmsDbThreshold: -55.0))
+        let mid440 = frames440.dropFirst(15).dropLast(15).filter { $0.isVoiced && $0.frequency > 0 }.map(\.frequency).sorted()
+        XCTAssertFalse(mid440.isEmpty, "440Hz 信号应被 SwiftF0 识别为有声")
+        let med440 = mid440[mid440.count / 2]
+        XCTAssertEqual(med440, 440.0, accuracy: 3.5, "SwiftF0 440Hz 偏差过大：\(med440)")
+
+        let framesHarm = try XCTUnwrap(engine.extractTrack(monoSamples: sigHarmony, sampleRate: sr, hopSize: 441, rmsDbThreshold: -55.0))
+        let midHarm = framesHarm.dropFirst(15).dropLast(15).filter { $0.isVoiced && $0.frequency > 0 }.map(\.frequency).sorted()
+        XCTAssertFalse(midHarm.isEmpty, "207.65Hz+五度和声应被 SwiftF0 识别为有声")
+        let medHarm = midHarm[midHarm.count / 2]
+        XCTAssertEqual(medHarm, 207.65, accuracy: 4.5, "SwiftF0 在纯五度和声下不得掉入 103.8Hz 次谐波：实测 \(medHarm)")
+
+        // 3. 验证 AI 声乐私教时间戳解析与端点归一化
+        let links = AIVocalCoachService.extractTimestampLinks(from: "失分集中在 [02:46 第19句] 和 [03:05 第21句]，另外 02:46 重复应去重。")
+        XCTAssertEqual(links.count, 2)
+        XCTAssertEqual(links[0].seconds, 166.0, accuracy: 0.1)
+        XCTAssertEqual(links[1].seconds, 185.0, accuracy: 0.1)
+
+        let ep = try AIVocalCoachService.normalizedEndpoint(from: "https://api.deepseek.com/v1/")
+        XCTAssertEqual(ep.absoluteString, "https://api.deepseek.com/v1/chat/completions")
+    }
 }

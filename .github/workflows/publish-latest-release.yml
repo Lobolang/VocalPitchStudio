@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：新增唱歌/练声仪/回放/AI分离期间全场景防息屏常亮保护（含全屏模式与后台返回恢复，停止/暂停自动恢复系统息屏），并完整包含 v2.3 全局 SWIPE+MPM 音高引擎、全屏视口保持与双端一键诊断日志。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：全新上线「✨ AI 扩展工坊」（零侵入原有功能，全部独立开关）：1）内置端侧轻量 SwiftF0 神经音高引擎（116KB 离线可用）；2）外放录歌 AI 提纯干声与高精复盘（保留原分随时切换对比 + 可选轻声友好门限）；3）任意 Live 视频/录音 AI 剥离伴奏拆音高与扒唱分析（支持关联原曲打分与导出纯人声/伴奏）；4）兼容 OpenAI 协议的大模型 AI 声乐私教 1 对 1 点评与多轮追问。",
                               "minOSVersion": min_os
                           }
                       ],

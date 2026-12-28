@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="live_analyses" path="live_analyses/" />
+    <files-path name="reports" path="reports/" />
+    <cache-path name="cache" path="." />
+</paths>

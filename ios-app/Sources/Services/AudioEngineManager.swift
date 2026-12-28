@@ -212,15 +212,16 @@ public final class AudioEngineManager {
                 isAccompanimentEnabled ? accompanimentVolume : 0.0,
                 isGuideVocalEnabled ? guideVocalVolume : 0.0
             )
-            // 配合 2 帧音高锁定防乱跳，门限可安全放宽至 -42..-35 dB（C4 以上再宽 10 dB），轻唱高音不再漏录！
-            let baseGate = -42.0 + Double(outVol) * 7.0
+            // 配合 2 帧音高锁定防乱跳，默认门限 -42..-35 dB；仅当用户主动开启「外放轻声/气声友好门限」扩展时再放宽 10 dB
+            let softOffset: Double = AIExtensionSettings.shared.enableSoftVoiceSpeakerGate ? -10.0 : 0.0
+            let baseGate = -42.0 + Double(outVol) * 7.0 + softOffset
             pitchTracker = RealtimePitchTracker(
                 frameSize: 2048,
                 minFrequency: 90.0,
                 maxFrequency: 1180.0,
-                clarityThreshold: 0.52,
+                clarityThreshold: AIExtensionSettings.shared.enableSoftVoiceSpeakerGate ? 0.44 : 0.52,
                 rmsDbThreshold: baseGate,
-                requireStableOnset: true
+                requireStableOnset: !AIExtensionSettings.shared.enableSoftVoiceSpeakerGate
             )
         }
     }
@@ -284,8 +285,9 @@ public final class AudioEngineManager {
             ? max(isAccompanimentEnabled ? accompanimentVolume : 0.0, isGuideVocalEnabled ? guideVocalVolume : 0.0)
             : 0.0
         let isSpeakerPlay = forPlayback && routingMode == .speakerAEC
-        let micGate: Double = isSpeakerPlay ? (-42.0 + Double(outVol) * 7.0) : -56.0
-        let clarity: Double = isSpeakerPlay ? 0.52 : 0.42
+        let softGateOn = isSpeakerPlay && AIExtensionSettings.shared.enableSoftVoiceSpeakerGate
+        let micGate: Double = isSpeakerPlay ? (-42.0 + Double(outVol) * 7.0 + (softGateOn ? -10.0 : 0.0)) : -56.0
+        let clarity: Double = isSpeakerPlay ? (softGateOn ? 0.44 : 0.52) : 0.42
         let minFreq: Double = isSpeakerPlay ? 90.0 : 60.0
 
         pitchTracker = RealtimePitchTracker(
@@ -294,7 +296,7 @@ public final class AudioEngineManager {
             maxFrequency: 1180.0,
             clarityThreshold: clarity,
             rmsDbThreshold: micGate,
-            requireStableOnset: isSpeakerPlay
+            requireStableOnset: isSpeakerPlay && !softGateOn
         )
     }
 
@@ -788,8 +790,9 @@ public final class AudioEngineManager {
             }
             lastFrameTimestamp = rawTime
 
+            let softGate = AIExtensionSettings.shared.enableSoftVoiceSpeakerGate
             let spkFloor: Double = (isPlayingSong && routingMode == .speakerAEC)
-                ? max(-42.0, speakerLevelMonitor.get() - 13.0)
+                ? (softGate ? max(-52.0, speakerLevelMonitor.get() - 22.0) : max(-42.0, speakerLevelMonitor.get() - 13.0))
                 : -90.0
             let frame = pitchTracker.processRealtimeFrame(
                 samples: window,

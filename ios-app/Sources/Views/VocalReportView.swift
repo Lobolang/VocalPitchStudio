@@ -51,6 +51,20 @@ struct VocalReportView: View {
     @State private var syncTimer: Timer?
     @State private var hasInitializedReport: Bool = false
 
+    // v2.4 可选扩展：外放干声 AI 提纯重算（非破坏式对比）与大模型 AI 声乐私教
+    @State private var extSettings = AIExtensionSettings.shared
+    @State private var purifiedResult: PurifiedReviewResult?
+    @State private var usePurifiedView: Bool = false
+    @State private var isPurifying: Bool = false
+    @State private var purifyProgress: SeparationProgress = SeparationProgress(stage: "", fraction: 0)
+    @State private var purifyError: String?
+
+    @State private var showCoachSection: Bool = true
+    @State private var coachMessages: [AICoachMessage] = []
+    @State private var coachQuestionInput: String = ""
+    @State private var isCoachLoading: Bool = false
+    @State private var coachError: String?
+
     // v2.0 低调试验区：我的音色满分示范版（含 BGM 回放，默认折叠在报告底部）
     @State private var showTimbreLab: Bool = false
     @State private var seedVCServerURL: String = VoiceDemoLabService.savedServerURL
@@ -70,7 +84,11 @@ struct VocalReportView: View {
         self.tempUserAudioURL = tempUserAudioURL
     }
 
-    private var resolvedUserAudioURL: URL? {
+    private var activeReport: VocalReport {
+        usePurifiedView ? (purifiedResult?.refinedReport ?? report) : report
+    }
+
+    private var rawUserAudioURL: URL? {
         _ = library.audioStoreVersion
         if let persisted = library.existingReportAudioURL(for: report.id) {
             return persisted
@@ -79,6 +97,14 @@ struct VocalReportView: View {
             return url
         }
         return nil
+    }
+
+    private var resolvedUserAudioURL: URL? {
+        _ = library.audioStoreVersion
+        if usePurifiedView, let purified = VocalPurifyService.existingPurifiedAudioURL(for: report.id) {
+            return purified
+        }
+        return rawUserAudioURL
     }
 
     private var hasTempUserAudio: Bool {
@@ -116,6 +142,11 @@ struct VocalReportView: View {
                     .padding(.horizontal)
                     .padding(.top, 6)
 
+                if extSettings.enableSpeakerPurifyExtension && rawUserAudioURL != nil && reference != nil {
+                    purifyExtensionBanner
+                        .padding(.horizontal)
+                }
+
                 Picker("报告视图", selection: $selectedTab) {
                     ForEach(ReportTab.allCases, id: \.self) { tab in
                         Text(tab.rawValue).tag(tab)
@@ -136,6 +167,9 @@ struct VocalReportView: View {
         .onAppear {
             if !hasInitializedReport {
                 hasInitializedReport = true
+                if let cached = VocalPurifyService.loadCachedResult(for: report.id) {
+                    purifiedResult = cached
+                }
                 if hasTempUserAudio && originalVocalsURL != nil {
                     audioMode = .both
                 } else if hasTempUserAudio {
@@ -150,6 +184,16 @@ struct VocalReportView: View {
             }
             if minePlayer == nil && origPlayer == nil && demoPlayer == nil {
                 prepareReviewPlayers()
+            }
+        }
+        .onChange(of: usePurifiedView) { _, _ in
+            let wasPlaying = isPlaying
+            let curT = playbackTime
+            prepareReviewPlayers()
+            if wasPlaying {
+                startPlayback(from: curT)
+            } else {
+                syncPlayersPosition(to: curT, keepPlaying: false)
             }
         }
         .onDisappear {
@@ -180,32 +224,39 @@ struct VocalReportView: View {
     }
 
     private var compactHeaderBar: some View {
-        HStack(spacing: 10) {
+        let cur = activeReport
+        let delta = cur.totalScore1000 - report.totalScore1000
+        return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text("\(report.totalScore1000)")
+                    Text("\(cur.totalScore1000)")
                         .font(.system(size: 30, weight: .black, design: .rounded))
                         .foregroundStyle(KTVTheme.accentGradient)
                         .monospacedDigit()
                     Text("/1000")
                         .font(.caption2.bold().monospacedDigit())
                         .foregroundStyle(.secondary)
-                    Text(report.grade)
+                    Text(cur.grade)
                         .font(.caption.weight(.black))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(KTVTheme.neonPink.opacity(0.24), in: Capsule())
                         .foregroundStyle(KTVTheme.neonPink)
+                    if usePurifiedView && delta != 0 {
+                        Text(delta > 0 ? "+\(delta) ↑" : "\(delta)")
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(delta > 0 ? KTVTheme.neonGreen : KTVTheme.neonAmber)
+                    }
                 }
-                Text("\(report.title) · 完整度 \(Int(report.dimensions.completeness))%")
+                Text("\(cur.title) · 完整度 \(Int(cur.dimensions.completeness))%\(usePurifiedView ? " · AI提纯高精版" : "")")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(usePurifiedView ? KTVTheme.neonGreen : .secondary)
                     .lineLimit(1)
             }
             Spacer()
             HStack(spacing: 6) {
                 Button {
-                    debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: reference)
+                    debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report: cur, reference: reference)
                     copiedDebugLog = false
                     showDebugLogSheet = true
                 } label: {
@@ -239,8 +290,9 @@ struct VocalReportView: View {
 
     // MARK: - Tab 1: 全曲连续播放 + 三模式秒切 + 可点可拖吸顶双轨曲线
     private var phraseCompareSplitView: some View {
+        let cur = activeReport
         let shownT = isScrubbingBar ? scrubBarTime : playbackTime
-        let activePhraseIdx = report.phrases.first(where: { shownT >= $0.startTime && shownT <= $0.endTime })?.phraseIndex
+        let activePhraseIdx = cur.phrases.first(where: { shownT >= $0.startTime && shownT <= $0.endTime })?.phraseIndex
 
         return VStack(spacing: 9) {
             VStack(alignment: .leading, spacing: 8) {
@@ -333,11 +385,11 @@ struct VocalReportView: View {
 
                 // 4. 可点击/可拖动连续定位的双轨曲线时间轴
                 InteractivePitchTimelineView(
-                    frames: report.userFrames,
+                    frames: cur.userFrames,
                     referenceFrames: reference?.frames ?? [],
                     referenceNotes: reference?.phrases.flatMap(\.notes) ?? [],
                     isLive: false,
-                    octaveShiftSemitones: report.octaveShiftSemitones,
+                    octaveShiftSemitones: cur.octaveShiftSemitones,
                     focusTime: focusedPhraseTime,
                     playbackTime: shownT,
                     showOriginal: showOriginalTrack,
@@ -369,7 +421,7 @@ struct VocalReportView: View {
 
             // 5. 底部独立滚动逐句快捷书签列表（点哪句直接跳到哪句连续往后播）
             HStack(spacing: 8) {
-                Text("点任意乐句跳转连续播 · 共 \(report.phrases.count) 句")
+                Text("点任意乐句跳转连续播 · 共 \(cur.phrases.count) 句")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -400,7 +452,7 @@ struct VocalReportView: View {
 
             ScrollView {
                 LazyVStack(spacing: 8) {
-                    ForEach(report.phrases) { phrase in
+                    ForEach(cur.phrases) { phrase in
                         phraseBookmarkRow(phrase, isCurrent: activePhraseIdx == phrase.phraseIndex)
                     }
                 }
@@ -441,13 +493,14 @@ struct VocalReportView: View {
 
     @ViewBuilder
     private func livePitchReadoutCompact(at curT: Double) -> some View {
+        let cur = activeReport
         let refFrame = nearestVoiced(in: reference?.frames ?? [], at: curT)
-        let usrFrame = nearestVoiced(in: report.userFrames, at: curT)
+        let usrFrame = nearestVoiced(in: cur.userFrames, at: curT)
         let refName = refFrame.map { PitchMath.midiToNoteName($0.midi) } ?? "--"
         let usrName = usrFrame.map { PitchMath.midiToNoteName($0.midi) } ?? "--"
         let centText: String = {
             if let r = refFrame, let u = usrFrame {
-                let diff = ((u.midi - Double(report.octaveShiftSemitones)) - r.midi) * 100.0
+                let diff = ((u.midi - Double(cur.octaveShiftSemitones)) - r.midi) * 100.0
                 return String(format: "%+.0f¢", diff)
             }
             return "--"
@@ -517,8 +570,9 @@ struct VocalReportView: View {
 
     // MARK: - Tab 2: 1000分制总分 + 六维雷达 + 逐曲实测数据驱动诊断（每条支持一键跳回合听！）
     private var overviewScrollView: some View {
-        let diag = report.diagnostics
-        let breakdown = report.dimensions.scoreBreakdown1000
+        let cur = activeReport
+        let diag = cur.diagnostics
+        let breakdown = cur.dimensions.scoreBreakdown1000
 
         return ScrollView {
             VStack(spacing: 14) {
@@ -527,11 +581,11 @@ struct VocalReportView: View {
                     VStack(spacing: 12) {
                         HStack(alignment: .center) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("综合唱功总分")
+                                Text(usePurifiedView ? "综合唱功总分（AI 提纯高精版）" : "综合唱功总分")
                                     .font(.caption.bold())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(usePurifiedView ? KTVTheme.neonGreen : .secondary)
                                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                    Text("\(report.totalScore1000)")
+                                    Text("\(cur.totalScore1000)")
                                         .font(.system(size: 46, weight: .black, design: .rounded))
                                         .foregroundStyle(KTVTheme.accentGradient)
                                         .monospacedDigit()
@@ -542,9 +596,9 @@ struct VocalReportView: View {
                             }
                             Spacer()
                             VStack(alignment: .trailing, spacing: 4) {
-                                Text(report.grade)
+                                Text(cur.grade)
                                     .font(.system(size: 32, weight: .black, design: .rounded))
-                                    .foregroundStyle(KTVTheme.color(forGrade: report.grade))
+                                    .foregroundStyle(KTVTheme.color(forGrade: cur.grade))
                                 Text("六维实得分直加")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -553,7 +607,7 @@ struct VocalReportView: View {
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach(report.personaTags, id: \.self) { tag in
+                                ForEach(cur.personaTags, id: \.self) { tag in
                                     Text(tag)
                                         .font(.caption.weight(.semibold))
                                         .padding(.horizontal, 11)
@@ -566,9 +620,9 @@ struct VocalReportView: View {
                         }
 
                         HStack(spacing: 8) {
-                            metricBox(title: "有效音域", value: "\(report.lowestNote ?? "--")–\(report.highestNote ?? "--")")
-                            metricBox(title: "颤音 / 滑音", value: "\(report.vibratoCount)次 / \(report.glissandoCount)次")
-                            metricBox(title: "对齐 / 八度", value: "\(Int(report.estimatedLatencyMs))ms / \(report.octaveShiftSemitones >= 0 ? "+\(report.octaveShiftSemitones)" : "\(report.octaveShiftSemitones)")")
+                            metricBox(title: "有效音域", value: "\(cur.lowestNote ?? "--")–\(cur.highestNote ?? "--")")
+                            metricBox(title: "颤音 / 滑音", value: "\(cur.vibratoCount)次 / \(cur.glissandoCount)次")
+                            metricBox(title: "对齐 / 八度", value: "\(Int(cur.estimatedLatencyMs))ms / \(cur.octaveShiftSemitones >= 0 ? "+\(cur.octaveShiftSemitones)" : "\(cur.octaveShiftSemitones)")")
                         }
                     }
                 }
@@ -579,7 +633,7 @@ struct VocalReportView: View {
                         Text("六维唱功能力雷达（满分 1000 分）")
                             .font(.headline)
 
-                        RadarChartView(dimensions: report.dimensions)
+                        RadarChartView(dimensions: cur.dimensions)
                             .frame(height: 235)
 
                         VStack(spacing: 8) {
@@ -721,10 +775,356 @@ struct VocalReportView: View {
                     }
                 }
 
+                // 4.5 大模型 API：AI 声乐私教 1 对 1 点评（可选扩展，不配置密钥自动收纳）
+                aiVocalCoachSection
+
                 // 5. 低调折叠的实验室入口（仅本次有临时干声时可生成，不喧宾夺主）
                 discreetTimbreLabSection
             }
             .padding()
+        }
+    }
+
+    // MARK: - v2.4 扩展 1：外放干声 AI 提纯重算与原版对比横幅
+    private var purifyExtensionBanner: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if isPurifying {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.75).tint(KTVTheme.neonCyan)
+                    Text(purifyProgress.stage)
+                        .font(.caption2.bold())
+                        .foregroundStyle(KTVTheme.neonCyan)
+                    Spacer()
+                    Text("\(Int(purifyProgress.fraction * 100))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: purifyProgress.fraction)
+                    .tint(KTVTheme.neonPink)
+            } else if let res = purifiedResult {
+                HStack(spacing: 6) {
+                    Text("✨ 伴奏串音 -\(String(format: "%.0f", res.bleedReductionDb))dB · \(res.pitchEngine)")
+                        .font(.caption2.bold())
+                        .foregroundStyle(KTVTheme.neonGreen)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("重新提纯") {
+                        runPurifyAndReevaluate()
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        usePurifiedView = false
+                    } label: {
+                        Text("原始实时版 (\(report.totalScore1000))")
+                            .font(.caption2.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(!usePurifiedView ? KTVTheme.neonCyan.opacity(0.24) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                            .foregroundStyle(!usePurifiedView ? KTVTheme.neonCyan : .secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        usePurifiedView = true
+                    } label: {
+                        Text("✨ AI高精版 (\(res.refinedReport.totalScore1000))")
+                            .font(.caption2.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(usePurifiedView ? AnyShapeStyle(KTVTheme.accentGradient) : AnyShapeStyle(Color.white.opacity(0.06)), in: RoundedRectangle(cornerRadius: 8))
+                            .foregroundStyle(usePurifiedView ? .white : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                let p0 = Int(report.dimensions.pitch), p1 = Int(res.refinedReport.dimensions.pitch)
+                let b0 = Int(report.dimensions.breathStability), b1 = Int(res.refinedReport.dimensions.breathStability)
+                let c0 = Int(report.dimensions.completeness), c1 = Int(res.refinedReport.dimensions.completeness)
+                Text("音准 \(p0)→\(p1) · 气息 \(b0)→\(b1) · 覆盖 \(c0)%→\(c1)%（切至 AI高精版时「听我的」自动播放提纯纯干声）")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("✨ 外放干声 AI 提纯重算（可选扩展）")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                        Text("用 Kim_Vocal_2 抠掉外放伴奏串音并重算高精分，保留原分随时对比")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        runPurifyAndReevaluate()
+                    } label: {
+                        Text("AI 提纯")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(KTVTheme.accentGradient, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let err = purifyError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(KTVTheme.neonRed)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white.opacity(0.05))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(KTVTheme.neonCyan.opacity(0.32), lineWidth: 0.9))
+        )
+    }
+
+    private func runPurifyAndReevaluate() {
+        guard !isPurifying, let rawURL = rawUserAudioURL, let ref = reference else { return }
+        isPurifying = true
+        purifyError = nil
+        purifyProgress = SeparationProgress(stage: "正在准备 AI 干声提纯...", fraction: 0.05)
+        let aiURL = library.aiModelManager.activeModelURL()
+        let snap = AIExtensionSettings.currentSnapshot
+        let origRep = report
+        Task {
+            do {
+                let res = try await VocalPurifyService.purifyAndReevaluate(
+                    originalReport: origRep,
+                    reference: ref,
+                    rawUserAudioURL: rawURL,
+                    aiModelURL: aiURL,
+                    settings: snap,
+                    onProgress: { p in
+                        Task { @MainActor in purifyProgress = p }
+                    }
+                )
+                await MainActor.run {
+                    purifiedResult = res
+                    usePurifiedView = true
+                    isPurifying = false
+                }
+            } catch {
+                await MainActor.run {
+                    purifyError = "提纯失败：\(error.localizedDescription)"
+                    isPurifying = false
+                }
+            }
+        }
+    }
+
+    // MARK: - v2.4 扩展 2：大模型 API「AI 声乐私教 1 对 1 点评」
+    private var aiVocalCoachSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { showCoachSection.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("🎓 AI 声乐私教 1 对 1 点评")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text(extSettings.isCoachConfigured ? extSettings.coachProvider.displayName : "未配置 API")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(mixPurple.opacity(0.24), in: Capsule())
+                        .foregroundStyle(mixPurple)
+                    Image(systemName: showCoachSection ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if showCoachSection {
+                if !extSettings.isCoachConfigured {
+                    Text("在底部「✨ AI 扩展」中填入任意 OpenAI 兼容 API Key（DeepSeek / 通义千问 / Gemini / OpenAI）即可一键基于本场实测数据生成专属声乐私教复盘与多轮问答。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    if coachMessages.isEmpty && !isCoachLoading {
+                        Button {
+                            requestInitialCoachReview()
+                        } label: {
+                            Label("✨ 生成本场 AI 声乐私教点评", systemImage: "sparkles")
+                                .font(.caption.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    LinearGradient(colors: [mixPurple, KTVTheme.neonCyan], startPoint: .leading, endPoint: .trailing),
+                                    in: RoundedRectangle(cornerRadius: 11)
+                                )
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        ForEach(coachMessages) { msg in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(msg.role == "assistant" ? "🎓 声乐私教" : "我")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(msg.role == "assistant" ? mixPurple : KTVTheme.neonCyan)
+                                Text(msg.content)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .textSelection(.enabled)
+
+                                if msg.role == "assistant" {
+                                    let links = AIVocalCoachService.extractTimestampLinks(from: msg.content)
+                                    if !links.isEmpty {
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 6) {
+                                                ForEach(links) { link in
+                                                    Button {
+                                                        jumpToCompareAndPlay(at: link.seconds)
+                                                    } label: {
+                                                        Label("▶ \(link.label)", systemImage: "play.circle.fill")
+                                                            .font(.caption2.bold().monospacedDigit())
+                                                            .padding(.horizontal, 8)
+                                                            .padding(.vertical, 4)
+                                                            .background(KTVTheme.neonCyan.opacity(0.20), in: Capsule())
+                                                            .foregroundStyle(KTVTheme.neonCyan)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(
+                                (msg.role == "assistant" ? Color.black.opacity(0.32) : KTVTheme.neonCyan.opacity(0.10)),
+                                in: RoundedRectangle(cornerRadius: 11)
+                            )
+                        }
+
+                        if isCoachLoading {
+                            HStack(spacing: 8) {
+                                ProgressView().scaleEffect(0.8).tint(mixPurple)
+                                Text("私教正在结合你的音高与气息数据思考中…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            TextField("继续追问私教：如“高潮 A4 怎么不挤卡？”", text: $coachQuestionInput)
+                                .font(.caption)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(Color.black.opacity(0.34), in: Capsule())
+                                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.9))
+
+                            Button {
+                                sendCoachFollowUp()
+                            } label: {
+                                Text("发送")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        LinearGradient(colors: [mixPurple, KTVTheme.neonCyan], startPoint: .leading, endPoint: .trailing),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isCoachLoading || coachQuestionInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button("重新生成点评") {
+                                requestInitialCoachReview()
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .buttonStyle(.plain)
+                            .disabled(isCoachLoading)
+                        }
+                    }
+
+                    if let err = coachError {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(KTVTheme.neonRed)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(mixPurple.opacity(0.10))
+                .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(mixPurple.opacity(0.34), lineWidth: 1))
+        )
+    }
+
+    private func requestInitialCoachReview() {
+        guard !isCoachLoading else { return }
+        isCoachLoading = true
+        coachError = nil
+        coachMessages = []
+        let cur = activeReport
+        let ref = reference
+        let snap = AIExtensionSettings.currentSnapshot
+        Task {
+            do {
+                let text = try await AIVocalCoachService.generateInitialReview(report: cur, reference: ref, config: snap)
+                await MainActor.run {
+                    coachMessages = [AICoachMessage(role: "assistant", content: text)]
+                    isCoachLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    coachError = error.localizedDescription
+                    isCoachLoading = false
+                }
+            }
+        }
+    }
+
+    private func sendCoachFollowUp() {
+        let q = coachQuestionInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !isCoachLoading else { return }
+        let prior = coachMessages
+        coachMessages.append(AICoachMessage(role: "user", content: q))
+        coachQuestionInput = ""
+        isCoachLoading = true
+        coachError = nil
+        let cur = activeReport
+        let ref = reference
+        let snap = AIExtensionSettings.currentSnapshot
+        Task {
+            do {
+                let reply = try await AIVocalCoachService.sendFollowUp(
+                    report: cur,
+                    reference: ref,
+                    history: prior,
+                    question: q,
+                    config: snap
+                )
+                await MainActor.run {
+                    coachMessages.append(AICoachMessage(role: "assistant", content: reply))
+                    isCoachLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    coachError = error.localizedDescription
+                    isCoachLoading = false
+                }
+            }
         }
     }
 
@@ -930,6 +1330,8 @@ struct VocalReportView: View {
         minePlayer?.stop()
         minePlayer = nil
         library.deleteReportAudio(for: report.id)
+        purifiedResult = nil
+        usePurifiedView = false
         if audioMode == .mine || audioMode == .both {
             audioMode = .original
         }

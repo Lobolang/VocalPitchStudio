@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Assessment
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material3.Icon
@@ -32,14 +33,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import com.vocalpitchstudio.app.audio.AIExtensionSettings
 import com.vocalpitchstudio.app.audio.AudioEngineController
+import com.vocalpitchstudio.app.audio.LiveAnalysisItem
+import com.vocalpitchstudio.app.audio.LiveAnalysisRepository
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
+import com.vocalpitchstudio.app.audio.SwiftF0OnnxEngine
 import com.vocalpitchstudio.app.model.ReferenceAnalysis
 import com.vocalpitchstudio.app.model.SongPackage
 import com.vocalpitchstudio.app.model.VocalReport
+import com.vocalpitchstudio.app.ui.AIExtensionsHubScreen
 import com.vocalpitchstudio.app.ui.HistoryScreen
 import com.vocalpitchstudio.app.ui.KeepScreenOnEffect
 import com.vocalpitchstudio.app.ui.KTVColors
+import com.vocalpitchstudio.app.ui.LiveAnalysisScreen
 import com.vocalpitchstudio.app.ui.LiveTunerScreen
 import com.vocalpitchstudio.app.ui.SingStudioScreen
 import com.vocalpitchstudio.app.ui.SongLibraryScreen
@@ -49,11 +56,14 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     private val audioController by lazy { AudioEngineController(applicationContext.cacheDir) }
     private val libraryRepo by lazy { SongLibraryRepository(applicationContext) }
+    private val liveRepo by lazy { LiveAnalysisRepository(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AIExtensionSettings.init(applicationContext)
+        SwiftF0OnnxEngine.init(applicationContext)
         setContent {
-            VocalAssistantApp(audioController, libraryRepo)
+            VocalAssistantApp(audioController, libraryRepo, liveRepo)
         }
     }
 
@@ -73,7 +83,8 @@ private data class ActiveReportState(
 @Composable
 private fun VocalAssistantApp(
     audio: AudioEngineController,
-    repo: SongLibraryRepository
+    repo: SongLibraryRepository,
+    liveRepo: LiveAnalysisRepository
 ) {
     val context = LocalContext.current
     val isAudioRunning by audio.isRunning.collectAsState()
@@ -87,6 +98,7 @@ private fun VocalAssistantApp(
     var selectedTab by remember { mutableIntStateOf(0) }
     var activeSingSong by remember { mutableStateOf<SongPackage?>(null) }
     var activeReport by remember { mutableStateOf<ActiveReportState?>(null) }
+    var activeLiveItem by remember { mutableStateOf<LiveAnalysisItem?>(null) }
     var pendingMicAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -114,6 +126,21 @@ private fun VocalAssistantApp(
             repo = repo,
             tempUserWavFile = state.tempWavFile,
             onBack = { activeReport = null }
+        )
+        return
+    }
+
+    // 全屏 Live 视频 / 录音 AI 扒唱分析页
+    activeLiveItem?.let { liveItem ->
+        LiveAnalysisScreen(
+            item = liveItem,
+            liveRepo = liveRepo,
+            songRepo = repo,
+            onBack = { activeLiveItem = null },
+            onOpenMatchedReport = { rep, ref, vocalsFile ->
+                activeLiveItem = null
+                activeReport = ActiveReportState(rep, ref, vocalsFile)
+            }
         )
         return
     }
@@ -167,6 +194,13 @@ private fun VocalAssistantApp(
                     label = { Text("唱功报告") },
                     colors = itemColors
                 )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Default.AutoAwesome, contentDescription = "AI扩展") },
+                    label = { Text("AI扩展") },
+                    colors = itemColors
+                )
             }
         }
     ) { innerPadding ->
@@ -185,11 +219,16 @@ private fun VocalAssistantApp(
                     repo = repo,
                     onOpenSingStudio = { song -> activeSingSong = song }
                 )
-                else -> HistoryScreen(
+                2 -> HistoryScreen(
                     repo = repo,
                     onOpenReport = { rep ->
                         activeReport = ActiveReportState(rep, repo.loadAnalysis(rep.songId), repo.existingReportAudioFile(rep.id))
                     }
+                )
+                else -> AIExtensionsHubScreen(
+                    repo = repo,
+                    liveRepo = liveRepo,
+                    onOpenLiveItem = { item -> activeLiveItem = item }
                 )
             }
         }

@@ -380,4 +380,21 @@ class VocalScoringEngineTest {
         assertTrue("Expected offKey pitch < 25, got ${badRep.dimensions.pitch}", badRep.dimensions.pitch < 25.0)
         assertTrue("Expected flat expression < 65, got ${badRep.dimensions.expression}", badRep.dimensions.expression < 65.0)
     }
+
+    @Test
+    fun testV240AIExtensionsCoachLinksAndSafeDefaults() {
+        val snap = com.vocalpitchstudio.app.audio.AIExtensionSnapshot()
+        assertTrue("Soft speaker gate must default to false to preserve existing behavior", !snap.enableSoftVoiceSpeakerGate)
+        assertTrue("Coach should be unconfigured without API key", !snap.isCoachConfigured)
+
+        val links = com.vocalpitchstudio.app.audio.AIVocalCoachService.extractTimestampLinks(
+            "重点问题在 [02:46 第19句] 与 [03:05 第21句]，复述 02:46 应去重。"
+        )
+        assertEquals(2, links.size)
+        assertEquals(166.0, links[0].seconds, 0.1)
+        assertEquals(185.0, links[1].seconds, 0.1)
+
+        val ep = com.vocalpitchstudio.app.audio.AIVocalCoachService.normalizedEndpoint("https://api.deepseek.com/v1/")
+        assertEquals("https://api.deepseek.com/v1/chat/completions", ep)
+    }
 }

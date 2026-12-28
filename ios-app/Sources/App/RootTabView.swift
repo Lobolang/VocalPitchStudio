@@ -22,6 +22,12 @@ struct RootTabView: View {
                     Label("唱功报告", systemImage: "chart.bar.doc.horizontal")
                 }
                 .tag(2)
+
+            AIExtensionsHubView()
+                .tabItem {
+                    Label("AI 扩展", systemImage: "sparkles")
+                }
+                .tag(3)
         }
         .tint(KTVTheme.neonPink)
     }

@@ -1329,7 +1329,7 @@ object VocalScoringEngine {
     fun buildDebugDiagnosticLog(
         report: VocalReport,
         reference: ReferenceAnalysis?,
-        appVersionLabel: String = "v2.3.0 Build 23"
+        appVersionLabel: String = "v2.4.0 Build 26"
     ): String {
         val lines = ArrayList<String>()
         lines.add("=== VocalPitchStudio Debug Log (Android $appVersionLabel) ===")

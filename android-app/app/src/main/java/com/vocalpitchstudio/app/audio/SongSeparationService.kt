@@ -287,6 +287,266 @@ object SongSeparationService {
         val vocalDomRatio: FloatArray
     )
 
+    data class ExtensionStemResult(
+        val sampleRate: Int,
+        val totalFrames: Int,
+        val usedAi: Boolean,
+        val bleedReductionDb: Double,
+        val adaptiveRmsDb: Double,
+        val vocalP95Db: Double,
+        val stats: StreamingStats
+    )
+
+    /** v2.4 扩展：外放干声 AI 提纯 / Live 视频音频分离复用入口 */
+    fun separateAudioForExtension(
+        sourceFile: File,
+        vocalsOutWav: File,
+        accOutWav: File,
+        originalOutWav: File? = null,
+        aiModelFile: File? = null,
+        onProgress: (SeparationProgress) -> Unit
+    ): ExtensionStemResult {
+        vocalsOutWav.parentFile?.mkdirs()
+        val workDir = vocalsOutWav.parentFile ?: sourceFile.parentFile!!
+        val tempDecoded = File(workDir, ".tmp_ext_dec_${System.nanoTime()}.pcm")
+        val tempVoc = File(workDir, ".tmp_ext_voc_${System.nanoTime()}.pcm")
+        val tempAcc = File(workDir, ".tmp_ext_acc_${System.nanoTime()}.pcm")
+
+        try {
+            onProgress(SeparationProgress("正在解码媒体音轨...", 0.08f))
+            val (sampleRate, totalFrames) = decodeToStereoPcm16File(sourceFile, tempDecoded) { p ->
+                onProgress(SeparationProgress("正在解码媒体音轨...", 0.08f + p * 0.14f))
+            }
+            require(totalFrames > N_FFT) { "媒体时长过短或无有效音轨" }
+
+            if (originalOutWav != null) {
+                writeNormalizedWavFromRaw(tempDecoded, originalOutWav, sampleRate, totalFrames, 1.0f)
+            }
+
+            var usedAi = false
+            val stats = if (aiModelFile != null && aiModelFile.exists()) {
+                onProgress(SeparationProgress("Kim_Vocal_2 ONNX 提纯分离人声中...", 0.25f))
+                try {
+                    val s = MdxNetSeparator.separateStreaming(
+                        modelFile = aiModelFile,
+                        inputPcm = tempDecoded,
+                        outVocPcm = tempVoc,
+                        outAccPcm = tempAcc,
+                        sampleRate = sampleRate,
+                        totalFrames = totalFrames
+                    ) { p ->
+                        onProgress(SeparationProgress("Kim_Vocal_2 ONNX 提纯分离人声中...", 0.25f + p * 0.55f))
+                    }
+                    usedAi = true
+                    s
+                } catch (_: Throwable) {
+                    separateStreamingSTFT(tempDecoded, tempVoc, tempAcc, sampleRate, totalFrames) { p ->
+                        onProgress(SeparationProgress("DSP 频域提纯分离中...", 0.25f + p * 0.55f))
+                    }
+                }
+            } else {
+                onProgress(SeparationProgress("DSP 频域提纯分离中...", 0.25f))
+                separateStreamingSTFT(tempDecoded, tempVoc, tempAcc, sampleRate, totalFrames) { p ->
+                    onProgress(SeparationProgress("DSP 频域提纯分离中...", 0.25f + p * 0.55f))
+                }
+            }
+
+            onProgress(SeparationProgress("正在写入提纯人声与伴奏音轨...", 0.86f))
+            val vocGain = computeNormGain(stats.vocRms, targetRms = 0.24f, maxGain = 4.5f)
+            val accGain = computeNormGain(stats.accRms, targetRms = 0.25f, maxGain = 4.5f)
+            writeNormalizedWavFromRaw(tempVoc, vocalsOutWav, sampleRate, totalFrames, vocGain)
+            writeNormalizedWavFromRaw(tempAcc, accOutWav, sampleRate, totalFrames, accGain)
+
+            val (adaptiveRms, vocalP95Db) = computeThresholdAndP95FromEnv(stats.vocBlockDbs, vocGain, isAiSeparated = usedAi)
+            val vocE = max(1e-12, (stats.vocRms * stats.vocRms).toDouble())
+            val accE = max(1e-12, (stats.accRms * stats.accRms).toDouble())
+            val bleedDb = round(max(0.0, 10.0 * log10((vocE + accE) / vocE) + (if (usedAi) 12.0 else 5.0)) * 10.0) / 10.0
+            onProgress(SeparationProgress("提纯分离完成", 1.0f))
+
+            return ExtensionStemResult(
+                sampleRate = sampleRate,
+                totalFrames = totalFrames,
+                usedAi = usedAi,
+                bleedReductionDb = bleedDb,
+                adaptiveRmsDb = adaptiveRms,
+                vocalP95Db = vocalP95Db,
+                stats = stats
+            )
+        } finally {
+            runCatching { tempDecoded.delete() }
+            runCatching { tempVoc.delete() }
+            runCatching { tempAcc.delete() }
+        }
+    }
+
+    /** 基于 SWIPE+MPM 对单个 WAV 提取不经过歌词裁剪的用户音高轨（供外放提纯降级路径复用） */
+    fun extractSimpleTrackFromWav(
+        wavFile: File,
+        sampleRate: Int,
+        hopSamples: Int,
+        rmsDbThreshold: Double
+    ): List<PitchFrame> {
+        val frameSize = 2048
+        val tracker = RealtimePitchTracker(
+            frameSize = frameSize,
+            minFrequency = 75.0,
+            maxFrequency = 1200.0,
+            clarityThreshold = 0.44,
+            rmsDbThreshold = rmsDbThreshold
+        )
+        val rawList = ArrayList<PitchFrame>()
+        val ring = FloatArray(frameSize + hopSamples * 4)
+        var ringCount = 0
+        var totalConsumed = 0L
+        val window = FloatArray(frameSize)
+        val readBuf = ByteArray(8192)
+
+        BufferedInputStream(FileInputStream(wavFile), 65536).use { ins ->
+            var skipped = 0L
+            while (skipped < 44) {
+                val s = ins.skip(44 - skipped)
+                if (s <= 0) break
+                skipped += s
+            }
+            while (true) {
+                val r = ins.read(readBuf)
+                if (r <= 0) break
+                val stereoFrames = r / 4
+                for (i in 0 until stereoFrames) {
+                    val b = i * 4
+                    val ls = ((readBuf[b + 1].toInt() shl 8) or (readBuf[b].toInt() and 0xFF)).toShort()
+                    val rs = ((readBuf[b + 3].toInt() shl 8) or (readBuf[b + 2].toInt() and 0xFF)).toShort()
+                    val mono = 0.5f * (ls + rs) / 32768.0f
+                    if (ringCount < ring.size) ring[ringCount++] = mono
+                    if (ringCount >= frameSize) {
+                        System.arraycopy(ring, 0, window, 0, frameSize)
+                        val centerTime = (totalConsumed + frameSize * 0.5) / sampleRate.toDouble()
+                        rawList.add(tracker.processRealtimeFrame(window, sampleRate.toDouble(), centerTime))
+                        val rem = ringCount - hopSamples
+                        if (rem > 0) System.arraycopy(ring, hopSamples, ring, 0, rem)
+                        ringCount = max(0, rem)
+                        totalConsumed += hopSamples
+                    }
+                }
+            }
+        }
+        return rawList
+    }
+
+    /** v2.4 扩展：Live 视频 / 任意录音扒唱全流程（抽音 -> 分离 -> SwiftF0 拆音高 -> 唱法画像） */
+    fun analyzeLiveMediaForExtension(
+        sourceFile: File,
+        itemId: String,
+        title: String,
+        originalOutWav: File,
+        vocalsOutWav: File,
+        accOutWav: File,
+        aiModelFile: File?,
+        useNeuralF0: Boolean,
+        onProgress: (SeparationProgress) -> Unit
+    ): Pair<ReferenceAnalysis, LiveVocalProfile> {
+        val stem = separateAudioForExtension(
+            sourceFile = sourceFile,
+            vocalsOutWav = vocalsOutWav,
+            accOutWav = accOutWav,
+            originalOutWav = originalOutWav,
+            aiModelFile = aiModelFile
+        ) { p ->
+            onProgress(SeparationProgress(p.stage, p.fraction * 0.74f))
+        }
+
+        val duration = stem.totalFrames.toDouble() / stem.sampleRate.toDouble()
+        val f0Hop = max(1, (stem.sampleRate * 0.01).roundToInt())
+        val f0HopSec = f0Hop.toDouble() / stem.sampleRate.toDouble()
+
+        val useSwiftF0 = useNeuralF0 && SwiftF0OnnxEngine.isAvailable
+        onProgress(SeparationProgress(if (useSwiftF0) "SwiftF0 神经音高提取中..." else "高精度人声音高提取中...", 0.80f))
+
+        val rawNeural = if (useSwiftF0) {
+            SwiftF0OnnxEngine.extractTrackFromWav(
+                wavFile = vocalsOutWav,
+                hopSamples = f0Hop,
+                minFrequency = 72.0,
+                maxFrequency = 1200.0,
+                rmsDbThreshold = stem.adaptiveRmsDb,
+                confidenceThreshold = if (stem.usedAi) 0.48 else 0.56
+            )
+        } else null
+
+        val rawList = rawNeural ?: extractSimpleTrackFromWav(
+            wavFile = vocalsOutWav,
+            sampleRate = stem.sampleRate,
+            hopSamples = f0Hop,
+            rmsDbThreshold = stem.adaptiveRmsDb
+        )
+        val pitchEngineName = if (rawNeural != null) "SwiftF0 神经 F0" else "SWIPE+MPM"
+
+        val bridged = bridgeShortVoicedGaps(rawList, stem.adaptiveRmsDb)
+        val cleaned = cleanReferenceOctaveOutliers(bridged)
+        val filtered = filterFramesWithAiVad(
+            frames = cleaned,
+            vocalDominanceEnv = stem.stats.vocalDomRatio,
+            envBlockSec = 0.04,
+            duration = duration,
+            lrc = null,
+            isAiSeparated = stem.usedAi,
+            rmsDbThreshold = stem.adaptiveRmsDb,
+            vocalP95Db = stem.vocalP95Db
+        )
+        val pruned = pruneIsolatedVoicedBlips(filtered, f0HopSec)
+        val phrases = segmentPhrases(pruned, f0HopSec, lrc = null)
+        val syncedFrames = syncFramesWithPhrases(pruned, phrases)
+
+        val analysis = ReferenceAnalysis(
+            songId = itemId,
+            title = title,
+            duration = round(duration * 1000.0) / 1000.0,
+            sampleRate = stem.sampleRate,
+            hopSeconds = f0HopSec,
+            estimatedBpm = estimateBpmFromEnv(stem.stats.vocBlockEnvs, blockSec = 0.04),
+            estimatedKey = estimateKey(syncedFrames),
+            separationMode = if (stem.usedAi) "ai_mdx" else "dsp_offline_v2",
+            frames = syncedFrames,
+            phrases = phrases,
+            analysisVersion = CURRENT_ANALYSIS_VERSION
+        )
+
+        onProgress(SeparationProgress("正在识别假声、颤音、滑音与音域画像...", 0.94f))
+        val cueSheet = VocalCueAnalyzer.analyze(analysis)
+        val voicedMidis = syncedFrames.filter { it.isVoiced && it.midi > 0 }.map { it.midi }.sorted()
+        val voicedDbs = syncedFrames.filter { it.isVoiced && it.midi > 0 }.map { it.rmsDb }.sorted()
+        val lowMidi = if (voicedMidis.size >= 10) voicedMidis[(voicedMidis.size * 0.03).toInt()] else (voicedMidis.firstOrNull() ?: 60.0)
+        val highMidi = if (voicedMidis.size >= 10) voicedMidis[min(voicedMidis.lastIndex, (voicedMidis.size * 0.97).toInt())] else (voicedMidis.lastOrNull() ?: 60.0)
+        val dynRange = if (voicedDbs.size >= 10) {
+            max(0.0, voicedDbs[min(voicedDbs.lastIndex, (voicedDbs.size * 0.95).toInt())] - voicedDbs[(voicedDbs.size * 0.10).toInt()])
+        } else 0.0
+
+        val allNotes = phrases.flatMap { it.notes }
+        var falsettoCount = 0
+        var vibratoCount = 0
+        var glissCount = 0
+        for (note in allNotes) {
+            val cue = cueSheet.noteCues[note.id] ?: continue
+            if (cue.isFalsetto) falsettoCount++
+            if (cue.hasVibrato) vibratoCount++
+            if (cue.slideKind == VocalSlideKind.UP || cue.slideKind == VocalSlideKind.DOWN || cue.slideKind == VocalSlideKind.RUN) glissCount++
+        }
+        val falsettoPct = if (allNotes.isEmpty()) 0 else ((falsettoCount * 100.0) / allNotes.size).roundToInt()
+
+        val profile = LiveVocalProfile(
+            lowestNote = if (voicedMidis.isEmpty()) "--" else PitchMath.midiToNoteName(lowMidi),
+            highestNote = if (voicedMidis.isEmpty()) "--" else PitchMath.midiToNoteName(highMidi),
+            spanSemitones = if (voicedMidis.isEmpty()) 0.0 else round((highMidi - lowMidi) * 10.0) / 10.0,
+            falsettoRatioPercent = falsettoPct,
+            vibratoCount = vibratoCount,
+            glissandoCount = glissCount,
+            dynamicRangeDb = round(dynRange * 10.0) / 10.0,
+            separationEngine = if (stem.usedAi) "Kim_Vocal_2 ONNX" else "DSP 分离",
+            pitchEngine = pitchEngineName
+        )
+        return analysis to profile
+    }
+
     /**
      * 零 OOM 流式解码（v1.4 彻底修复安卓 FLAC `Failed to instantiate extractor.`）：
      * 1) 自动扫描前 512KB 查找 "fLaC" 魔数（自动跳过国内 FLAC 头部常见的 ID3v2 附加标签）
@@ -913,53 +1173,70 @@ object SongSeparationService {
         lrc: LRCLyrics?,
         isAiSeparated: Boolean = false
     ): List<PitchFrame> {
-        val frameSize = 2048
-        val tracker = RealtimePitchTracker(
-            frameSize = frameSize,
-            minFrequency = 82.0,
-            maxFrequency = 1200.0,
-            clarityThreshold = if (isAiSeparated) 0.46 else 0.60,
-            rmsDbThreshold = rmsDbThreshold
-        )
-        val rawList = ArrayList<PitchFrame>()
-        val ring = FloatArray(frameSize + hopSamples * 4)
-        var ringCount = 0
-        var totalConsumed = 0L
-        val window = FloatArray(frameSize)
-        val readBuf = ByteArray(8192)
+        val extCfg = AIExtensionSettings.current
+        val neuralFrames = if (extCfg.enableNeuralF0 && extCfg.useNeuralF0ForReference) {
+            SwiftF0OnnxEngine.extractTrackFromWav(
+                wavFile = vocalsWav,
+                hopSamples = hopSamples,
+                minFrequency = 82.0,
+                maxFrequency = 1200.0,
+                rmsDbThreshold = rmsDbThreshold,
+                confidenceThreshold = if (isAiSeparated) 0.48 else 0.56
+            )
+        } else null
 
-        BufferedInputStream(FileInputStream(vocalsWav), 65536).use { ins ->
-            var skipped = 0L
-            while (skipped < 44) {
-                val s = ins.skip(44 - skipped)
-                if (s <= 0) break
-                skipped += s
-            }
+        val rawList = if (neuralFrames != null) {
+            ArrayList(neuralFrames)
+        } else {
+            val frameSize = 2048
+            val tracker = RealtimePitchTracker(
+                frameSize = frameSize,
+                minFrequency = 82.0,
+                maxFrequency = 1200.0,
+                clarityThreshold = if (isAiSeparated) 0.46 else 0.60,
+                rmsDbThreshold = rmsDbThreshold
+            )
+            val list = ArrayList<PitchFrame>()
+            val ring = FloatArray(frameSize + hopSamples * 4)
+            var ringCount = 0
+            var totalConsumed = 0L
+            val window = FloatArray(frameSize)
+            val readBuf = ByteArray(8192)
 
-            while (true) {
-                val r = ins.read(readBuf)
-                if (r <= 0) break
-                val stereoFrames = r / 4
-                for (i in 0 until stereoFrames) {
-                    val b = i * 4
-                    val ls = ((readBuf[b + 1].toInt() shl 8) or (readBuf[b].toInt() and 0xFF)).toShort()
-                    val rs = ((readBuf[b + 3].toInt() shl 8) or (readBuf[b + 2].toInt() and 0xFF)).toShort()
-                    val mono = 0.5f * (ls + rs) / 32768.0f
-                    if (ringCount < ring.size) {
-                        ring[ringCount++] = mono
-                    }
-                    if (ringCount >= frameSize) {
-                        System.arraycopy(ring, 0, window, 0, frameSize)
-                        val centerTime = (totalConsumed + frameSize * 0.5) / sampleRate.toDouble()
-                        rawList.add(tracker.processRealtimeFrame(window, sampleRate.toDouble(), centerTime))
+            BufferedInputStream(FileInputStream(vocalsWav), 65536).use { ins ->
+                var skipped = 0L
+                while (skipped < 44) {
+                    val s = ins.skip(44 - skipped)
+                    if (s <= 0) break
+                    skipped += s
+                }
 
-                        val rem = ringCount - hopSamples
-                        if (rem > 0) System.arraycopy(ring, hopSamples, ring, 0, rem)
-                        ringCount = max(0, rem)
-                        totalConsumed += hopSamples
+                while (true) {
+                    val r = ins.read(readBuf)
+                    if (r <= 0) break
+                    val stereoFrames = r / 4
+                    for (i in 0 until stereoFrames) {
+                        val b = i * 4
+                        val ls = ((readBuf[b + 1].toInt() shl 8) or (readBuf[b].toInt() and 0xFF)).toShort()
+                        val rs = ((readBuf[b + 3].toInt() shl 8) or (readBuf[b + 2].toInt() and 0xFF)).toShort()
+                        val mono = 0.5f * (ls + rs) / 32768.0f
+                        if (ringCount < ring.size) {
+                            ring[ringCount++] = mono
+                        }
+                        if (ringCount >= frameSize) {
+                            System.arraycopy(ring, 0, window, 0, frameSize)
+                            val centerTime = (totalConsumed + frameSize * 0.5) / sampleRate.toDouble()
+                            list.add(tracker.processRealtimeFrame(window, sampleRate.toDouble(), centerTime))
+
+                            val rem = ringCount - hopSamples
+                            if (rem > 0) System.arraycopy(ring, hopSamples, ring, 0, rem)
+                            ringCount = max(0, rem)
+                            totalConsumed += hopSamples
+                        }
                     }
                 }
             }
+            list
         }
 
         val hopSec = hopSamples.toDouble() / sampleRate.toDouble()

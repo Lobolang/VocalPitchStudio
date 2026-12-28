@@ -111,6 +111,7 @@ public final class SongLibraryStore {
     public func deleteReportAudio(for reportId: String) {
         let url = reportAudioURL(for: reportId)
         try? fm.removeItem(at: url)
+        VocalPurifyService.deleteArtifacts(for: reportId)
         audioStoreVersion += 1
     }
 
@@ -493,6 +494,7 @@ public final class SongLibraryStore {
         let url = reportsRootURL.appendingPathComponent("\(report.id).json")
         try? fm.removeItem(at: url)
         try? fm.removeItem(at: reportAudioURL(for: report.id))
+        VocalPurifyService.deleteArtifacts(for: report.id)
         audioStoreVersion += 1
         loadReports()
     }

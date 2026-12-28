@@ -96,6 +96,7 @@ class SongLibraryRepository(private val context: Context) {
 
     fun deleteReportAudio(reportId: String) {
         runCatching { reportAudioFile(reportId).delete() }
+        VocalPurifyService.deleteArtifacts(context, reportId)
         _audioStoreVersion.value += 1
     }
 
@@ -387,6 +388,7 @@ class SongLibraryRepository(private val context: Context) {
     fun deleteReport(report: VocalReport) {
         File(reportsRoot, "${report.id}.json").delete()
         reportAudioFile(report.id).delete()
+        VocalPurifyService.deleteArtifacts(context, report.id)
         _audioStoreVersion.value += 1
         reloadAll()
     }

@@ -84,8 +84,20 @@ public final class CoreMLSeparationService: Sendable {
             isAiSeparated: isAiSeparated
         )
         var frames: [PitchFrame]
+        let extCfg = AIExtensionSettings.currentSnapshot
 
-        if let f0Model = loadOptionalCoreMLModel(named: "PitchExtractor_SwiftF0") {
+        if extCfg.enableNeuralF0 && extCfg.useNeuralF0ForReference,
+           let neural = SwiftF0Engine.shared.extractTrack(
+                monoSamples: monoVocal,
+                sampleRate: sampleRate,
+                hopSize: f0Hop,
+                minFrequency: 82.0,
+                maxFrequency: 1200.0,
+                rmsDbThreshold: adaptiveRmsDb,
+                confidenceThreshold: isAiSeparated ? 0.48 : 0.56
+           ) {
+            frames = neural
+        } else if let f0Model = loadOptionalCoreMLModel(named: "PitchExtractor_SwiftF0") {
             frames = extractF0WithCoreML(mono: monoVocal, sampleRate: sampleRate, hopSamples: f0Hop, rmsDbThreshold: adaptiveRmsDb, model: f0Model)
         } else {
             // AI 纯人声轨底噪极低：minFrequency 提至 82Hz (E2) 杜绝低音贝斯/底鼓 73Hz 假 D2 残影，高频上限 1200Hz
@@ -235,6 +247,215 @@ public final class CoreMLSeparationService: Sendable {
 
         onProgress?(SeparationProgress(stage: "制谱完成！", fraction: 1.0))
         return analysis
+    }
+
+    // MARK: - v2.4 扩展辅助：外放干声提纯与 Live 视频/录音扒唱分析
+
+    public struct ExtensionStemResult: Sendable {
+        public let monoVocal: [Float]
+        public let monoAcc: [Float]
+        public let sampleRate: Double
+        public let separationMode: String
+        public let bleedReductionDb: Double
+    }
+
+    public func separateAudioForExtension(
+        sourceURL: URL,
+        vocalsOutURL: URL,
+        accompanimentOutURL: URL,
+        originalOutURL: URL? = nil,
+        aiModelURL: URL? = nil,
+        onProgress: (@Sendable (SeparationProgress) -> Void)? = nil
+    ) async throws -> ExtensionStemResult {
+        onProgress?(SeparationProgress(stage: "正在解码媒体音轨...", fraction: 0.10))
+        let (left, right, sampleRate) = try decodeAudioToStereoFloat(url: sourceURL)
+
+        if let origURL = originalOutURL {
+            try writeStereoM4A(left: left, right: right, sampleRate: sampleRate, to: origURL)
+        }
+
+        let mdxModel = loadMdxCoreMLModel(explicitURL: aiModelURL)
+        var separationMode = "dsp_fallback"
+        let vocalL: [Float]
+        let vocalR: [Float]
+        let accL: [Float]
+        let accR: [Float]
+
+        if let model = mdxModel {
+            onProgress?(SeparationProgress(stage: "Kim_Vocal_2 ANE 提纯分离人声中...", fraction: 0.25))
+            if let aiResult = separateWithMdxCoreML(
+                left: left,
+                right: right,
+                model: model,
+                onProgress: { frac in
+                    onProgress?(SeparationProgress(stage: "Kim_Vocal_2 ANE 提纯分离人声中...", fraction: 0.25 + frac * 0.55))
+                }
+            ) {
+                (vocalL, vocalR, accL, accR) = aiResult
+                separationMode = "ai_mdx"
+            } else {
+                (vocalL, vocalR, accL, accR) = try separateStereoSTFT(left: left, right: right, sampleRate: sampleRate, coreMLModel: nil) { frac in
+                    onProgress?(SeparationProgress(stage: "DSP 频域提纯分离中...", fraction: 0.25 + frac * 0.55))
+                }
+            }
+        } else {
+            onProgress?(SeparationProgress(stage: "DSP 频域提纯分离中...", fraction: 0.25))
+            (vocalL, vocalR, accL, accR) = try separateStereoSTFT(left: left, right: right, sampleRate: sampleRate, coreMLModel: nil) { frac in
+                onProgress?(SeparationProgress(stage: "DSP 频域提纯分离中...", fraction: 0.25 + frac * 0.55))
+            }
+        }
+
+        onProgress?(SeparationProgress(stage: "正在写入提纯人声与伴奏音轨...", fraction: 0.88))
+        try writeStereoM4A(left: vocalL, right: vocalR, sampleRate: sampleRate, to: vocalsOutURL)
+        try writeStereoM4A(left: accL, right: accR, sampleRate: sampleRate, to: accompanimentOutURL)
+
+        let n = min(vocalL.count, accL.count)
+        var monoVocal = [Float](repeating: 0, count: n)
+        var monoAcc = [Float](repeating: 0, count: n)
+        var vocE: Double = 1e-12
+        var accE: Double = 1e-12
+        for i in 0..<n {
+            let vm = 0.5 * (vocalL[i] + vocalR[i])
+            let am = 0.5 * (accL[i] + accR[i])
+            monoVocal[i] = vm
+            monoAcc[i] = am
+            vocE += Double(vm * vm)
+            accE += Double(am * am)
+        }
+        let origE = vocE + accE
+        let bleedReductionDb = max(0.0, 10.0 * log10(origE / max(1e-12, vocE)) + (separationMode == "ai_mdx" ? 12.0 : 5.0))
+        onProgress?(SeparationProgress(stage: "提纯分离完成", fraction: 1.0))
+
+        return ExtensionStemResult(
+            monoVocal: monoVocal,
+            monoAcc: monoAcc,
+            sampleRate: sampleRate,
+            separationMode: separationMode,
+            bleedReductionDb: (bleedReductionDb * 10).rounded() / 10
+        )
+    }
+
+    public func analyzeLiveMediaForExtension(
+        sourceURL: URL,
+        itemId: String,
+        title: String,
+        originalOutURL: URL,
+        vocalsOutURL: URL,
+        accompanimentOutURL: URL,
+        aiModelURL: URL?,
+        useNeuralF0: Bool,
+        onProgress: (@Sendable (SeparationProgress) -> Void)? = nil
+    ) async throws -> (analysis: ReferenceAnalysis, profile: LiveVocalProfile) {
+        let stem = try await separateAudioForExtension(
+            sourceURL: sourceURL,
+            vocalsOutURL: vocalsOutURL,
+            accompanimentOutURL: accompanimentOutURL,
+            originalOutURL: originalOutURL,
+            aiModelURL: aiModelURL,
+            onProgress: { p in
+                onProgress?(SeparationProgress(stage: p.stage, fraction: p.fraction * 0.75))
+            }
+        )
+
+        onProgress?(SeparationProgress(stage: useNeuralF0 && SwiftF0Engine.shared.isAvailable ? "SwiftF0 神经音高提取中..." : "高精度人声音高提取中...", fraction: 0.80))
+        let f0Hop = max(1, Int((stem.sampleRate * 0.01).rounded()))
+        let f0HopSec = Double(f0Hop) / stem.sampleRate
+        let isAi = (stem.separationMode == "ai_mdx")
+        let (adaptiveRms, vocalP95Db) = Self.computeVocalLoudnessStats(mono: stem.monoVocal, sampleRate: stem.sampleRate, isAiSeparated: isAi)
+
+        var frames: [PitchFrame]
+        let pitchEngineName: String
+        if useNeuralF0,
+           let neural = SwiftF0Engine.shared.extractTrack(
+                monoSamples: stem.monoVocal,
+                sampleRate: stem.sampleRate,
+                hopSize: f0Hop,
+                minFrequency: 72.0,
+                maxFrequency: 1200.0,
+                rmsDbThreshold: adaptiveRms,
+                confidenceThreshold: isAi ? 0.48 : 0.56
+           ) {
+            frames = neural
+            pitchEngineName = "SwiftF0 神经 F0"
+        } else {
+            let tracker = RealtimePitchTracker(
+                frameSize: 2048,
+                minFrequency: 80.0,
+                maxFrequency: 1200.0,
+                clarityThreshold: isAi ? 0.46 : 0.58,
+                rmsDbThreshold: adaptiveRms
+            )
+            frames = tracker.extractTrack(monoSamples: stem.monoVocal, sampleRate: stem.sampleRate, hopSize: f0Hop)
+            pitchEngineName = "SWIPE+MPM"
+        }
+
+        frames = Self.bridgeShortVoicedGaps(frames: frames, adaptiveRmsDb: adaptiveRms)
+        frames = Self.cleanReferenceOctaveOutliers(frames: frames)
+        let dur = Double(stem.monoVocal.count) / stem.sampleRate
+        frames = Self.filterInstrumentalFrames(
+            frames: frames,
+            monoVocal: stem.monoVocal,
+            monoAcc: stem.monoAcc,
+            sampleRate: stem.sampleRate,
+            duration: dur,
+            lrc: nil,
+            isAiSeparated: isAi,
+            adaptiveRmsDb: adaptiveRms,
+            vocalP95Db: vocalP95Db
+        )
+        frames = Self.pruneIsolatedVoicedBlips(frames: frames, hopSeconds: f0HopSec)
+        let phrases = Self.segmentPhrases(frames: frames, hopSeconds: f0HopSec, lrc: nil)
+        let syncedFrames = Self.syncFramesWithPhrases(frames, phrases: phrases)
+
+        let analysis = ReferenceAnalysis(
+            songId: itemId,
+            title: title,
+            duration: (dur * 1000).rounded() / 1000,
+            sampleRate: Int(stem.sampleRate),
+            hopSeconds: f0HopSec,
+            estimatedBpm: Self.estimateBPM(mono: stem.monoVocal, sampleRate: stem.sampleRate),
+            estimatedKey: Self.estimateKey(frames: syncedFrames),
+            separationMode: stem.separationMode,
+            frames: syncedFrames,
+            phrases: phrases,
+            analysisVersion: Self.currentAnalysisVersion
+        )
+
+        onProgress?(SeparationProgress(stage: "正在识别假声、颤音、滑音与音域画像...", fraction: 0.94))
+        let cueSheet = VocalCueAnalyzer.analyze(reference: analysis)
+        let voicedMidis = syncedFrames.compactMap { ($0.isVoiced && $0.midi > 0) ? $0.midi : nil }.sorted()
+        let voicedDbs = syncedFrames.compactMap { ($0.isVoiced && $0.midi > 0) ? $0.rmsDb : nil }.sorted()
+        let lowMidi = voicedMidis.count >= 10 ? voicedMidis[Int(Double(voicedMidis.count) * 0.03)] : (voicedMidis.first ?? 60)
+        let highMidi = voicedMidis.count >= 10 ? voicedMidis[min(voicedMidis.count - 1, Int(Double(voicedMidis.count) * 0.97))] : (voicedMidis.last ?? 60)
+        let dynRange: Double = voicedDbs.count >= 10
+            ? max(0.0, voicedDbs[min(voicedDbs.count - 1, Int(Double(voicedDbs.count) * 0.95))] - voicedDbs[Int(Double(voicedDbs.count) * 0.10)])
+            : 0.0
+
+        let allNotes = phrases.flatMap(\.notes)
+        var falsettoCount = 0
+        var vibratoCount = 0
+        var glissCount = 0
+        for note in allNotes {
+            if let cue = cueSheet.noteCues[note.id] {
+                if cue.isFalsetto { falsettoCount += 1 }
+                if cue.hasVibrato { vibratoCount += 1 }
+                if cue.slideKind == .up || cue.slideKind == .down || cue.slideKind == .run { glissCount += 1 }
+            }
+        }
+        let falsettoPct = allNotes.isEmpty ? 0 : Int((Double(falsettoCount) * 100.0 / Double(allNotes.count)).rounded())
+
+        let profile = LiveVocalProfile(
+            lowestNote: voicedMidis.isEmpty ? "--" : PitchMath.midiToNoteName(lowMidi),
+            highestNote: voicedMidis.isEmpty ? "--" : PitchMath.midiToNoteName(highMidi),
+            spanSemitones: voicedMidis.isEmpty ? 0.0 : ((highMidi - lowMidi) * 10).rounded() / 10,
+            falsettoRatioPercent: falsettoPct,
+            vibratoCount: vibratoCount,
+            glissandoCount: glissCount,
+            dynamicRangeDb: (dynRange * 10).rounded() / 10,
+            separationEngine: isAi ? "Kim_Vocal_2 ANE" : "DSP 分离",
+            pitchEngine: pitchEngineName
+        )
+        return (analysis, profile)
     }
 
     // MARK: - CoreML Kim_Vocal_2 MDX-Net 模型加载与 Apple Neural Engine 推理
@@ -488,7 +709,9 @@ public final class CoreMLSeparationService: Sendable {
         defer {
             if shouldDeleteClean { try? FileManager.default.removeItem(at: cleanURL) }
         }
-        if let fast = try? decodeWithAVAudioFile(url: cleanURL) {
+        let videoExts: Set<String> = ["mp4", "mov", "m4v", "3gp", "avi"]
+        if !videoExts.contains(cleanURL.pathExtension.lowercased()),
+           let fast = try? decodeWithAVAudioFile(url: cleanURL) {
             return fast
         }
         if let readerRes = try? decodeWithAVAssetReader(url: cleanURL) {
