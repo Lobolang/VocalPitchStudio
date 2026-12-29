@@ -122,6 +122,7 @@ public enum LiveSegmentMatcher {
                 melodyScore: 0,
                 lyricScore: 0,
                 recognizedLyrics: recognizedLyrics,
+                useLyricFusion: false,
                 songDur: songReference.duration
             )
             return LiveSegmentMatchResult(
@@ -177,8 +178,16 @@ public enum LiveSegmentMatcher {
             }
         }
 
-        // Step C: 20ms 精对齐 + 映射到精确乐句范围 + 融合歌词分
-        var candidates: [LiveSegmentCandidate] = []
+        // Step C: 20ms 精对齐 + 映射到精确乐句范围 + 统一尺度的歌词/旋律融合计分
+        struct RawCand {
+            let sIdx: Int
+            let eIdx: Int
+            let offsetSec: Double
+            let keyShift: Int
+            let melodyScore: Double
+            let lyricScore: Double
+        }
+        var rawCands: [RawCand] = []
         for peak in rawPeaks {
             let (fineOffset, fineKeyShift, fineMelody) = refineOffsetFine(
                 clipFrames: clipAnalysis.frames,
@@ -190,23 +199,44 @@ public enum LiveSegmentMatcher {
             let winStart = clipActiveStart + fineOffset
             let winEnd = clipActiveEnd + fineOffset
             let (pStart, pEnd) = mapWindowToPhraseIndices(phrases: phrases, startTime: winStart, endTime: winEnd)
-            let cand = makeCandidate(
-                phrases: phrases,
-                startIdx: pStart,
-                endIdx: pEnd,
-                offsetSec: fineOffset,
-                keyShift: fineKeyShift,
-                melodyScore: fineMelody,
-                lyricScore: nil,
-                recognizedLyrics: normRec.isEmpty ? nil : normRec,
-                songDur: songReference.duration
-            )
-            if !candidates.contains(where: { $0.startPhraseIdx == cand.startPhraseIdx && $0.endPhraseIdx == cand.endPhraseIdx && abs($0.offsetSec - cand.offsetSec) < 3.0 }) {
-                candidates.append(cand)
+            let sIdx = phrases.isEmpty ? 0 : max(0, min(phrases.count - 1, pStart))
+            let eIdx = phrases.isEmpty ? 0 : max(sIdx, min(phrases.count - 1, pEnd))
+            let lyricSc: Double
+            if !normRec.isEmpty && !phrases.isEmpty {
+                let rangeLyric = phrases[sIdx...eIdx].map(\.lyric).joined()
+                lyricSc = computeLyricSimilarity(query: normRec, target: rangeLyric)
+            } else {
+                lyricSc = 0.0
+            }
+            if !rawCands.contains(where: { $0.sIdx == sIdx && $0.eIdx == eIdx && abs($0.offsetSec - fineOffset) < 3.0 }) {
+                rawCands.append(RawCand(sIdx: sIdx, eIdx: eIdx, offsetSec: fineOffset, keyShift: fineKeyShift, melodyScore: fineMelody, lyricScore: lyricSc))
             }
         }
 
-        candidates.sort { $0.combinedScore > $1.combinedScore }
+        // 若识别到有效歌词（至少有一个候选段落歌词匹配度 >= 25），所有候选统一按「55% 旋律 + 45% 歌词」排序，
+        // 彻底拉开旋律完全相同但歌词不同的重复段（主歌一 vs 主歌二、副歌一 vs 副歌二）！
+        let hasUsableLyricMatch = !normRec.isEmpty && rawCands.contains { $0.lyricScore >= 25.0 }
+        var candidates: [LiveSegmentCandidate] = rawCands.map { rc in
+            makeCandidate(
+                phrases: phrases,
+                startIdx: rc.sIdx,
+                endIdx: rc.eIdx,
+                offsetSec: rc.offsetSec,
+                keyShift: rc.keyShift,
+                melodyScore: rc.melodyScore,
+                lyricScore: rc.lyricScore,
+                recognizedLyrics: normRec.isEmpty ? nil : normRec,
+                useLyricFusion: hasUsableLyricMatch,
+                songDur: songReference.duration
+            )
+        }
+
+        candidates.sort {
+            if abs($0.combinedScore - $1.combinedScore) > 0.05 {
+                return $0.combinedScore > $1.combinedScore
+            }
+            return $0.lyricScore > $1.lyricScore
+        }
         if candidates.isEmpty && !phrases.isEmpty {
             let (_, pEnd) = mapWindowToPhraseIndices(phrases: phrases, startTime: 0, endTime: clipAnalysis.duration)
             candidates = [makeCandidate(
@@ -218,6 +248,7 @@ public enum LiveSegmentMatcher {
                 melodyScore: 0,
                 lyricScore: 0,
                 recognizedLyrics: nil,
+                useLyricFusion: false,
                 songDur: songReference.duration
             )]
         }
@@ -801,6 +832,7 @@ public enum LiveSegmentMatcher {
         melodyScore: Double,
         lyricScore explicitLyric: Double?,
         recognizedLyrics: String?,
+        useLyricFusion: Bool,
         songDur: Double
     ) -> LiveSegmentCandidate {
         let sIdx = phrases.isEmpty ? 0 : max(0, min(phrases.count - 1, startIdx))
@@ -821,12 +853,15 @@ public enum LiveSegmentMatcher {
 
         let combined: Double
         let reason: String
-        if lyricSc >= 25.0 && melodyScore >= 25.0 {
-            combined = min(99.0, 0.56 * melodyScore + 0.44 * lyricSc + 6.0)
-            reason = "歌词 + 旋律双重定位"
-        } else if lyricSc >= 38.0 {
-            combined = 0.35 * melodyScore + 0.65 * lyricSc
-            reason = "歌词匹配定位"
+        if useLyricFusion {
+            combined = min(99.0, 0.55 * melodyScore + 0.45 * lyricSc)
+            if lyricSc >= 25.0 && melodyScore >= 25.0 {
+                reason = "歌词 + 旋律双重定位"
+            } else if lyricSc >= 38.0 {
+                reason = "歌词匹配定位"
+            } else {
+                reason = "旋律轮廓定位"
+            }
         } else {
             combined = melodyScore
             reason = "旋律轮廓定位"

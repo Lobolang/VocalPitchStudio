@@ -70,6 +70,7 @@ object LiveSegmentMatcher {
                 melodyScore = 0.0,
                 explicitLyric = 0.0,
                 recognizedLyrics = recognizedLyrics,
+                useLyricFusion = false,
                 songDur = songReference.duration
             )
             return LiveSegmentMatchResult(
@@ -119,7 +120,15 @@ object LiveSegmentMatcher {
             }
         }
 
-        val candidates = ArrayList<LiveSegmentCandidate>()
+        data class RawCand(
+            val sIdx: Int,
+            val eIdx: Int,
+            val offsetSec: Double,
+            val keyShift: Int,
+            val melodyScore: Double,
+            val lyricScore: Double
+        )
+        val rawCands = ArrayList<RawCand>()
         for (peak in rawPeaks) {
             val (fineOffset, fineKeyShift, fineMelody) = refineOffsetFine(
                 clipFrames = clipAnalysis.frames,
@@ -131,23 +140,38 @@ object LiveSegmentMatcher {
             val winStart = clipActiveStart + fineOffset
             val winEnd = clipActiveEnd + fineOffset
             val (pStart, pEnd) = mapWindowToPhraseIndices(phrases, winStart, winEnd)
-            val cand = makeCandidate(
-                phrases = phrases,
-                startIdx = pStart,
-                endIdx = pEnd,
-                offsetSec = fineOffset,
-                keyShift = fineKeyShift,
-                melodyScore = fineMelody,
-                explicitLyric = null,
-                recognizedLyrics = normRec.ifEmpty { null },
-                songDur = songReference.duration
-            )
-            if (candidates.none { it.startPhraseIdx == cand.startPhraseIdx && it.endPhraseIdx == cand.endPhraseIdx && abs(it.offsetSec - cand.offsetSec) < 3.0 }) {
-                candidates.add(cand)
+            val sIdx = if (phrases.isEmpty()) 0 else pStart.coerceIn(0, phrases.lastIndex)
+            val eIdx = if (phrases.isEmpty()) 0 else pEnd.coerceIn(sIdx, phrases.lastIndex)
+            val lyricSc = if (normRec.isNotEmpty() && phrases.isNotEmpty()) {
+                val rangeLyric = phrases.subList(sIdx, eIdx + 1).joinToString("") { it.lyric }
+                computeLyricSimilarity(normRec, rangeLyric)
+            } else 0.0
+
+            if (rawCands.none { it.sIdx == sIdx && it.eIdx == eIdx && abs(it.offsetSec - fineOffset) < 3.0 }) {
+                rawCands.add(RawCand(sIdx, eIdx, fineOffset, fineKeyShift, fineMelody, lyricSc))
             }
         }
 
-        candidates.sortByDescending { it.combinedScore }
+        val hasUsableLyricMatch = normRec.isNotEmpty() && rawCands.any { it.lyricScore >= 25.0 }
+        val candidates = rawCands.map { rc ->
+            makeCandidate(
+                phrases = phrases,
+                startIdx = rc.sIdx,
+                endIdx = rc.eIdx,
+                offsetSec = rc.offsetSec,
+                keyShift = rc.keyShift,
+                melodyScore = rc.melodyScore,
+                explicitLyric = rc.lyricScore,
+                recognizedLyrics = normRec.ifEmpty { null },
+                useLyricFusion = hasUsableLyricMatch,
+                songDur = songReference.duration
+            )
+        }.toMutableList()
+
+        candidates.sortWith { a, b ->
+            if (abs(a.combinedScore - b.combinedScore) > 0.05) b.combinedScore.compareTo(a.combinedScore)
+            else b.lyricScore.compareTo(a.lyricScore)
+        }
         if (candidates.isEmpty() && phrases.isNotEmpty()) {
             val (_, pEnd) = mapWindowToPhraseIndices(phrases, 0.0, clipAnalysis.duration)
             candidates.add(
@@ -160,6 +184,7 @@ object LiveSegmentMatcher {
                     melodyScore = 0.0,
                     explicitLyric = 0.0,
                     recognizedLyrics = null,
+                    useLyricFusion = false,
                     songDur = songReference.duration
                 )
             )
@@ -667,6 +692,7 @@ object LiveSegmentMatcher {
         melodyScore: Double,
         explicitLyric: Double?,
         recognizedLyrics: String?,
+        useLyricFusion: Boolean,
         songDur: Double
     ): LiveSegmentCandidate {
         val sIdx = if (phrases.isEmpty()) 0 else startIdx.coerceIn(0, phrases.lastIndex)
@@ -686,19 +712,16 @@ object LiveSegmentMatcher {
 
         val combined: Double
         val reason: String
-        when {
-            lyricSc >= 25.0 && melodyScore >= 25.0 -> {
-                combined = min(99.0, 0.56 * melodyScore + 0.44 * lyricSc + 6.0)
-                reason = "歌词 + 旋律双重定位"
+        if (useLyricFusion) {
+            combined = min(99.0, 0.55 * melodyScore + 0.45 * lyricSc)
+            reason = when {
+                lyricSc >= 25.0 && melodyScore >= 25.0 -> "歌词 + 旋律双重定位"
+                lyricSc >= 38.0 -> "歌词匹配定位"
+                else -> "旋律轮廓定位"
             }
-            lyricSc >= 38.0 -> {
-                combined = 0.35 * melodyScore + 0.65 * lyricSc
-                reason = "歌词匹配定位"
-            }
-            else -> {
-                combined = melodyScore
-                reason = "旋律轮廓定位"
-            }
+        } else {
+            combined = melodyScore
+            reason = "旋律轮廓定位"
         }
 
         return LiveSegmentCandidate(
