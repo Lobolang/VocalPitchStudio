@@ -106,16 +106,6 @@ fun AIExtensionsHubScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("✨ AI 扩展工坊", fontSize = 21.sp, fontWeight = FontWeight.Black, color = Color.White)
-            Text(
-                "原功能零侵入",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = KTVColors.NeonGreen,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(KTVColors.NeonGreen.copy(alpha = 0.18f))
-                    .padding(horizontal = 9.dp, vertical = 4.dp)
-            )
         }
 
         // 1. 端侧离线 AI 模型中心
@@ -260,11 +250,11 @@ fun AIExtensionsHubScreen(
 
                 if (isAnalyzing) {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .background(Color.White.copy(alpha = 0.05f))
+                            .background(Color.White.copy(alpha = 0.06f))
                             .padding(10.dp)
                     ) {
                         Row(
@@ -272,11 +262,35 @@ fun AIExtensionsHubScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = KTVColors.NeonCyan)
-                                Text(analyzeProgress.stage, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = KTVColors.NeonCyan)
+                                Text(
+                                    analyzeProgress.stage.ifBlank { "正在准备解析..." },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = KTVColors.NeonCyan,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                            Text("${(analyzeProgress.fraction * 100).toInt()}%", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("${(analyzeProgress.fraction * 100).toInt()}%", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.85f))
+                                Text(
+                                    "取消",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.12f))
+                                        .clickable { liveRepo.cancelCurrentAnalysis() }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
                         }
                         LinearProgressIndicator(
                             progress = { analyzeProgress.fraction.coerceIn(0f, 1f) },

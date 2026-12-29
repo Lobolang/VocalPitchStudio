@@ -397,4 +397,113 @@ class VocalScoringEngineTest {
         val ep = com.vocalpitchstudio.app.audio.AIVocalCoachService.normalizedEndpoint("https://api.deepseek.com/v1/")
         assertEquals("https://api.deepseek.com/v1/chat/completions", ep)
     }
+
+    @Test
+    fun testV241CoachMarkdownRawSecondsAndLiveSegmentMatching() {
+        val sampleMd = """
+            # 本场复盘
+            ## 1. 本场核心短板定位
+            - `[184.2 第33句]` 音高平均 **-41¢**，且 `other>150c=22.9%`
+            1. **换声区降 Key 扒唱**：先用 0.85x 慢速跟练
+            ---
+            > 注意放松喉咙
+        """.trimIndent()
+        val blocks = com.vocalpitchstudio.app.ui.AICoachMarkdownParser.parseBlocks(sampleMd)
+        assertEquals(6, blocks.size)
+        assertTrue(blocks[0] is com.vocalpitchstudio.app.ui.AICoachMarkdownBlock.Heading)
+        assertTrue(blocks[1] is com.vocalpitchstudio.app.ui.AICoachMarkdownBlock.Heading)
+        val bullet = blocks[2] as com.vocalpitchstudio.app.ui.AICoachMarkdownBlock.Bullet
+        val spans = com.vocalpitchstudio.app.ui.AICoachMarkdownParser.parseInlineSpans(bullet.text)
+        assertTrue("Expected normalized timestamp 03:04 第33句 in $spans", spans.contains(com.vocalpitchstudio.app.ui.AICoachInlineSpan.Timestamp("03:04 第33句")))
+        assertTrue(spans.contains(com.vocalpitchstudio.app.ui.AICoachInlineSpan.Bold("-41¢")))
+        assertTrue(spans.contains(com.vocalpitchstudio.app.ui.AICoachInlineSpan.Code("other>150c=22.9%")))
+
+        val rawLinks = com.vocalpitchstudio.app.audio.AIVocalCoachService.extractTimestampLinks(
+            "重点在 `[184.2 第33句]` 和 `[210.3 第38句]`，以及 [03:04] 去重。"
+        )
+        assertEquals(2, rawLinks.size)
+        assertEquals("03:04 第33句", rawLinks[0].label)
+        assertEquals(184.2, rawLinks[0].seconds, 0.1)
+        assertEquals("03:30 第38句", rawLinks[1].label)
+        assertEquals(210.3, rawLinks[1].seconds, 0.1)
+
+        // Live 片段「歌词 + 旋律双重定位」与片段打分回归
+        val hop = 0.01
+        val songDur = 40.0
+        val totalN = (songDur / hop).toInt()
+        fun melodyA(lt: Double): Double = when {
+            lt < 2.0 -> 60.0
+            lt < 4.0 -> 62.0
+            lt < 5.5 -> 64.0
+            else -> 62.0
+        }
+        fun melodyB(lt: Double): Double = when {
+            lt < 2.0 -> 67.0
+            lt < 4.0 -> 71.0
+            lt < 5.5 -> 74.0
+            else -> 72.0
+        }
+        data class Seg(val s: Double, val e: Double, val lyr: String, val fn: (Double) -> Double)
+        val specs = listOf(
+            Seg(2.0, 9.0, "北风吹过寂寞的夜空", ::melodyA),
+            Seg(11.0, 18.0, "多少不能原谅的错 却不能重来", ::melodyB),
+            Seg(20.0, 27.0, "窗外雨声敲打着回忆", ::melodyA),
+            Seg(29.0, 36.0, "我从哪里起飞 爱错爱错", ::melodyB)
+        )
+        val songFrames = ArrayList<PitchFrame>(totalN)
+        for (i in 0 until totalN) {
+            val t = i * hop
+            val seg = specs.firstOrNull { t in it.s..it.e }
+            if (seg != null) {
+                val m = seg.fn(t - seg.s)
+                songFrames.add(PitchFrame(t, PitchMath.midiToFreq(m), m, 0.96, -16.0, true, 0.72))
+            } else {
+                songFrames.add(PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false))
+            }
+        }
+        val songPhrases = specs.mapIndexed { idx, seg ->
+            val sub = songFrames.filter { it.time in seg.s..seg.e }
+            val notes = SongSeparationService.quantizeNotes(sub, hop)
+            com.vocalpitchstudio.app.model.VocalPhrase(idx, seg.s, seg.e, seg.lyr, notes)
+        }
+        val songRef = ReferenceAnalysis("seg-test-song", "爱错", songDur, 44100, hop, 90.0, "C Major", "ai_mdx", songFrames, songPhrases)
+
+        val clipFrames = ArrayList<PitchFrame>(900)
+        for (i in 0 until 900) {
+            val t = i * hop
+            if (t in 1.0..8.0) {
+                val m = melodyA(t - 1.0) + 0.08
+                clipFrames.add(PitchFrame(t, PitchMath.midiToFreq(m), m, 0.95, -16.0, true, 0.70))
+            } else {
+                clipFrames.add(PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false))
+            }
+        }
+        val clipAna = ReferenceAnalysis("clip-1", "主歌二片段", 9.0, 44100, hop, 90.0, "C Major", "ai_mdx", clipFrames, SongSeparationService.segmentPhrases(clipFrames, hop))
+
+        val match = com.vocalpitchstudio.app.audio.LiveSegmentMatcher.matchClipSync(
+            clipAnalysis = clipAna,
+            songReference = songRef,
+            recognizedLyrics = "窗外雨声敲打这回忆"
+        )
+        assertTrue(match.isPartialClip)
+        val top = match.candidates.firstOrNull()
+        assertTrue(top != null)
+        assertEquals(2, top!!.startPhraseIdx)
+        assertEquals(19.0, top.offsetSec, 0.15)
+        assertTrue("Expected lyricScore > 60, got ${top.lyricScore}", top.lyricScore > 60.0)
+
+        val evalOut = com.vocalpitchstudio.app.audio.LiveSegmentMatcher.evaluateSegment(
+            clipAnalysis = clipAna,
+            songReference = songRef,
+            candidate = top,
+            segmentOnlyMode = true
+        )
+        assertTrue("Expected segment score >= 850, got ${evalOut.report.totalScore1000}", evalOut.report.totalScore1000 >= 850)
+        assertEquals(1, evalOut.report.phrases.size)
+        assertEquals("窗外雨声敲打着回忆", evalOut.report.phrases.first().lyric)
+        assertEquals(19.0, evalOut.userAudioOffsetSec, 0.15)
+
+        val hits = com.vocalpitchstudio.app.audio.LiveSegmentMatcher.searchPhrasesByKeyword("原谅的错", songPhrases)
+        assertEquals(1, hits.firstOrNull()?.first)
+    }
 }

@@ -52,12 +52,17 @@ public enum AIVocalCoachService {
     }
 
     private static let systemPrompt = """
-    你是一位拥有 15 年流行声乐教学经验的 1 对 1 声乐私教。用户刚唱完一首歌，系统附带了完整的实测声学诊断数据（1000分制六维得分、分音区音分偏差、节奏抢拖拍、气息掉高、吐字明亮度、颤音滑音次数以及得分最低的逐句时间区间与歌词）。
+    你是一位拥有 15 年流行声乐教学经验的 1 对 1 声乐私教。用户刚唱完一首歌，系统附带了实测声学诊断数据（1000分制六维得分、分音区音分偏差、节奏抢拖拍、气息掉高、吐字明亮度、颤音滑音次数以及得分最低的逐句时刻与歌词）。
     请严格基于实测数据给出专业、具体、说人话、可直接照做的复盘指导，不要空泛客套。
-    首次点评请按以下 3 段简洁输出（总字数控制在 320~480 字）：
-    1. **本场核心短板定位**：点出具体哪几个音区或哪 2~3 句问题最大，凡是提到具体乐句请务必使用 `[mm:ss 第X句]` 格式（例如 `[02:46 第19句]`），方便用户一键点击跳回音高图回听。
-    2. **发声原因拆解**：结合音区偏差/尾音掉高/抢拍/动态数据，用通俗声乐原理分析为什么会这样（如换声点硬拉、气口不足、起音慢等）。
-    3. **3 分钟针对性练法**：给出 2~3 条立即可执行的练习步骤（可结合本软件的扒唱 A-B 循环、降 Key、0.85x 慢放或母音练习）。
+
+    排版与表达硬性要求：
+    1. 直接使用以下 3 个二级标题组织内容（不要再写一级 `#` 标题，也不要写 `---` 分割线）：
+       ## 1. 本场核心短板定位
+       ## 2. 发声原因拆解
+       ## 3. 3 分钟针对性练法
+    2. 说人话：严禁直接照搬英文/日志缩写（如 `other>150c`、`rawMed`、`sc35`、`userDyn`、`P85 R91`、`B0`），请全部转成自然中文声乐表达（如“音高偏低 41 音分”、“强弱跨度 9.8 dB”、“气息偏弱”）。
+    3. 凡提到具体乐句，必须严格写成 `[mm:ss 第X句]` 格式（例如 `[03:04 第33句]`），禁止写原始秒数（如 `184.2`），也禁止用反引号包裹时间标签，方便用户一键点击跳回音高图回听。
+    4. 每段用 2~3 条简洁列表（`- **关键词**：具体说明` 或 `1. **步骤名**：操作方法`），总字数控制在 300~450 字。
     """
 
     public static func normalizedEndpoint(from baseURL: String) throws -> URL {
@@ -89,15 +94,35 @@ public enum AIVocalCoachService {
         return "✓ 连接成功（\(ms)ms · \(reply.prefix(16))）"
     }
 
+    /// 构建给私教的完整输入（附带 mm:ss 时刻表，避免大模型照抄原始秒数）
+    public static func buildCoachInputLog(report: VocalReport, reference: ReferenceAnalysis?) -> String {
+        var base = VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: reference)
+        let worst = report.phrases.sorted { $0.score < $1.score }.prefix(8)
+        if !worst.isEmpty {
+            var tableLines: [String] = ["", "--- 待改进乐句 mm:ss 时刻表（引用时请直接使用方括号内格式）---"]
+            for p in worst {
+                let clock = formatClock(p.startTime)
+                let lyr = p.lyric.isEmpty ? "(无歌词)" : p.lyric
+                let rhythmDir = p.onsetOffsetMs > 80 ? "拖拍" : (p.onsetOffsetMs < -80 ? "抢拍" : "节拍稳")
+                tableLines.append(String(
+                    format: "[%@ 第%d句] 得分 %.0f | 音准偏差 %+.0f¢ | %@ %+.0fms | 歌词：%@",
+                    clock, p.phraseIndex + 1, p.score, p.signedCentBias, rhythmDir, p.onsetOffsetMs, lyr
+                ))
+            }
+            base += "\n" + tableLines.joined(separator: "\n")
+        }
+        return base
+    }
+
     /// 生成首次 1 对 1 结构化声乐点评
     public static func generateInitialReview(
         report: VocalReport,
         reference: ReferenceAnalysis?,
         config: AIExtensionSnapshot
     ) async throws -> String {
-        let logText = VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: reference)
+        let logText = buildCoachInputLog(report: report, reference: reference)
         let userContent = """
-        这是我刚唱完的实测声学诊断数据，请给我 1 对 1 声乐私教复盘点评（提到具体句子请务必标出 `[mm:ss 第X句]`）：
+        这是我刚唱完的实测声学诊断数据，请给我 1 对 1 声乐私教复盘点评（提到具体句子请务必标出 `[mm:ss 第X句]`，不要使用原始秒数和英文日志缩写）：
 
         \(logText)
         """
@@ -107,7 +132,7 @@ public enum AIVocalCoachService {
                 .init(role: "user", content: userContent),
             ],
             config: config,
-            maxTokens: 900
+            maxTokens: 950
         )
     }
 
@@ -119,7 +144,7 @@ public enum AIVocalCoachService {
         question: String,
         config: AIExtensionSnapshot
     ) async throws -> String {
-        let logText = VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: reference)
+        let logText = buildCoachInputLog(report: report, reference: reference)
         var msgs: [ChatReq.Msg] = [
             .init(role: "system", content: systemPrompt),
             .init(role: "user", content: "本场实测声学诊断数据如下：\n\(logText)"),
@@ -128,7 +153,7 @@ public enum AIVocalCoachService {
             msgs.append(.init(role: h.role, content: h.content))
         }
         msgs.append(.init(role: "user", content: question))
-        return try await sendChat(messages: msgs, config: config, maxTokens: 700)
+        return try await sendChat(messages: msgs, config: config, maxTokens: 750)
     }
 
     private static func sendChat(
@@ -172,38 +197,81 @@ public enum AIVocalCoachService {
         throw NSError(domain: "AIVocalCoach", code: -3, userInfo: [NSLocalizedDescriptionKey: "大模型未返回有效文本内容"])
     }
 
-    /// 解析私教回复中的所有 `[mm:ss ...]` 或 `mm:ss` 时间戳为可点击跳转标签
+    public static func formatClock(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+
+    /// 解析私教回复中的所有时间跳转标签：
+    /// 同时兼容 `[03:04 第33句]`、`03:04` 以及大模型偶尔输出的原始秒数 `[184.2 第33句]` / `[184.2s 第33句]`
     public static func extractTimestampLinks(from text: String) -> [AICoachTimestampLink] {
-        let pattern = #"\[?(\d{1,2}):(\d{2})(?:\s*([^\]]{0,10}))?\]?"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        struct RawHit {
+            let location: Int
+            let seconds: Double
+            let label: String
+        }
+
         let ns = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        let fullRange = NSRange(location: 0, length: ns.length)
+        var hits: [RawHit] = []
+
+        // 1. 标准 [mm:ss 第X句] 或 mm:ss
+        let clockPattern = #"\[?(\d{1,2}):(\d{2})(?:\s*(第\s*\d+\s*句))?\]?"#
+        if let regex = try? NSRegularExpression(pattern: clockPattern) {
+            for m in regex.matches(in: text, range: fullRange) {
+                guard m.numberOfRanges >= 3 else { continue }
+                guard let mm = Int(ns.substring(with: m.range(at: 1))),
+                      let ss = Int(ns.substring(with: m.range(at: 2))),
+                      ss < 60, mm < 40 else { continue }
+                let total = Double(mm * 60 + ss)
+                let extra: String
+                if m.numberOfRanges >= 4, m.range(at: 3).location != NSNotFound {
+                    extra = " " + ns.substring(with: m.range(at: 3)).replacingOccurrences(of: " ", with: "")
+                } else {
+                    extra = ""
+                }
+                let clock = String(format: "%02d:%02d", mm, ss)
+                hits.append(RawHit(location: m.range.location, seconds: total, label: "\(clock)\(extra)"))
+            }
+        }
+
+        // 2. 兼容原始秒数 [184.2 第33句] / [184.2s 第33句] / [184.2-191.5s]
+        let secPattern = #"\[(\d{1,4}(?:\.\d+)?)\s*(?:s|秒)?(?:\s*[-–]\s*\d{1,4}(?:\.\d+)?s?)?(?:\s*(第\s*\d+\s*句))?\]"#
+        if let regex = try? NSRegularExpression(pattern: secPattern) {
+            for m in regex.matches(in: text, range: fullRange) {
+                guard m.numberOfRanges >= 2 else { continue }
+                let secToken = ns.substring(with: m.range(at: 1))
+                let fullMatch = ns.substring(with: m.range)
+                // 避免误匹配纯数字如 [1]
+                let hasMarker = secToken.contains(".") || fullMatch.contains("s") || fullMatch.contains("秒") || fullMatch.contains("第")
+                guard hasMarker, let secVal = Double(secToken), secVal >= 0 && secVal <= 1800 else { continue }
+                let extra: String
+                if m.numberOfRanges >= 3, m.range(at: 2).location != NSNotFound {
+                    extra = " " + ns.substring(with: m.range(at: 2)).replacingOccurrences(of: " ", with: "")
+                } else {
+                    extra = ""
+                }
+                hits.append(RawHit(location: m.range.location, seconds: secVal, label: "\(formatClock(secVal))\(extra)"))
+            }
+        }
+
+        hits.sort { $0.location < $1.location }
 
         var result: [AICoachTimestampLink] = []
-        var seenSec = Set<Int>()
-        for m in matches {
-            guard m.numberOfRanges >= 3 else { continue }
-            let minStr = ns.substring(with: m.range(at: 1))
-            let secStr = ns.substring(with: m.range(at: 2))
-            guard let mm = Int(minStr), let ss = Int(secStr), ss < 60, mm < 30 else { continue }
-            let total = mm * 60 + ss
-            if seenSec.contains(total) { continue }
-            seenSec.insert(total)
-
-            let extra: String
-            if m.numberOfRanges >= 4 && m.range(at: 3).location != NSNotFound {
-                let rawExtra = ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
-                extra = rawExtra.isEmpty ? "" : " \(rawExtra)"
-            } else {
-                extra = ""
+        for hit in hits {
+            // 同 2 秒内去重，若后者带“第X句”而前者不带则优先升级标签
+            if let dupIdx = result.firstIndex(where: { abs($0.seconds - hit.seconds) < 2.0 }) {
+                if !result[dupIdx].label.contains("第") && hit.label.contains("第") {
+                    result[dupIdx] = AICoachTimestampLink(id: result[dupIdx].id, label: hit.label, seconds: hit.seconds)
+                }
+                continue
             }
-            let clock = String(format: "%02d:%02d", mm, ss)
             result.append(AICoachTimestampLink(
-                id: "\(total)_\(result.count)",
-                label: "\(clock)\(extra)",
-                seconds: Double(total)
+                id: "\(Int(hit.seconds.rounded()))_\(result.count)",
+                label: hit.label,
+                seconds: hit.seconds
             ))
-            if result.count >= 6 { break }
+            if result.count >= 8 { break }
         }
         return result
     }

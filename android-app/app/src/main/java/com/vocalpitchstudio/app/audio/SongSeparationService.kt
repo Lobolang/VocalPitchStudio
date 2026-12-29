@@ -297,9 +297,10 @@ object SongSeparationService {
         val stats: StreamingStats
     )
 
-    /** v2.4 扩展：外放干声 AI 提纯 / Live 视频音频分离复用入口 */
+    /** v2.4 扩展：外放干声 AI 提纯 / Live 视频音频分离复用入口（支持零拷贝 FileDescriptor 直读大视频） */
     fun separateAudioForExtension(
-        sourceFile: File,
+        sourceFile: File?,
+        sourceFd: java.io.FileDescriptor? = null,
         vocalsOutWav: File,
         accOutWav: File,
         originalOutWav: File? = null,
@@ -307,25 +308,33 @@ object SongSeparationService {
         onProgress: (SeparationProgress) -> Unit
     ): ExtensionStemResult {
         vocalsOutWav.parentFile?.mkdirs()
-        val workDir = vocalsOutWav.parentFile ?: sourceFile.parentFile!!
+        val workDir = vocalsOutWav.parentFile ?: sourceFile?.parentFile!!
         val tempDecoded = File(workDir, ".tmp_ext_dec_${System.nanoTime()}.pcm")
         val tempVoc = File(workDir, ".tmp_ext_voc_${System.nanoTime()}.pcm")
         val tempAcc = File(workDir, ".tmp_ext_acc_${System.nanoTime()}.pcm")
 
         try {
-            onProgress(SeparationProgress("正在解码媒体音轨...", 0.08f))
-            val (sampleRate, totalFrames) = decodeToStereoPcm16File(sourceFile, tempDecoded) { p ->
-                onProgress(SeparationProgress("正在解码媒体音轨...", 0.08f + p * 0.14f))
+            onProgress(SeparationProgress("正在抽取并解码媒体音轨...", 0.06f))
+            val (sampleRate, totalFrames) = if (sourceFd != null) {
+                decodeWithMediaExtractorFd(sourceFd, tempDecoded) { p ->
+                    onProgress(SeparationProgress("正在抽取视频音轨 (${(p * 100).toInt()}%)...", 0.06f + p * 0.16f))
+                }
+            } else {
+                val sf = requireNotNull(sourceFile) { "未提供媒体源文件" }
+                decodeToStereoPcm16File(sf, tempDecoded) { p ->
+                    onProgress(SeparationProgress("正在解码媒体音轨 (${(p * 100).toInt()}%)...", 0.06f + p * 0.16f))
+                }
             }
             require(totalFrames > N_FFT) { "媒体时长过短或无有效音轨" }
 
             if (originalOutWav != null) {
+                onProgress(SeparationProgress("正在保存原混音音轨...", 0.23f))
                 writeNormalizedWavFromRaw(tempDecoded, originalOutWav, sampleRate, totalFrames, 1.0f)
             }
 
             var usedAi = false
             val stats = if (aiModelFile != null && aiModelFile.exists()) {
-                onProgress(SeparationProgress("Kim_Vocal_2 ONNX 提纯分离人声中...", 0.25f))
+                onProgress(SeparationProgress("Kim_Vocal_2 ONNX 分离人声中...", 0.25f))
                 try {
                     val s = MdxNetSeparator.separateStreaming(
                         modelFile = aiModelFile,
@@ -335,19 +344,19 @@ object SongSeparationService {
                         sampleRate = sampleRate,
                         totalFrames = totalFrames
                     ) { p ->
-                        onProgress(SeparationProgress("Kim_Vocal_2 ONNX 提纯分离人声中...", 0.25f + p * 0.55f))
+                        onProgress(SeparationProgress("Kim_Vocal_2 ONNX 分离人声 (${(p * 100).toInt()}%)...", 0.25f + p * 0.56f))
                     }
                     usedAi = true
                     s
                 } catch (_: Throwable) {
                     separateStreamingSTFT(tempDecoded, tempVoc, tempAcc, sampleRate, totalFrames) { p ->
-                        onProgress(SeparationProgress("DSP 频域提纯分离中...", 0.25f + p * 0.55f))
+                        onProgress(SeparationProgress("DSP 频域分离人声 (${(p * 100).toInt()}%)...", 0.25f + p * 0.56f))
                     }
                 }
             } else {
-                onProgress(SeparationProgress("DSP 频域提纯分离中...", 0.25f))
+                onProgress(SeparationProgress("DSP 频域分离人声中...", 0.25f))
                 separateStreamingSTFT(tempDecoded, tempVoc, tempAcc, sampleRate, totalFrames) { p ->
-                    onProgress(SeparationProgress("DSP 频域提纯分离中...", 0.25f + p * 0.55f))
+                    onProgress(SeparationProgress("DSP 频域分离人声 (${(p * 100).toInt()}%)...", 0.25f + p * 0.56f))
                 }
             }
 
@@ -433,9 +442,10 @@ object SongSeparationService {
         return rawList
     }
 
-    /** v2.4 扩展：Live 视频 / 任意录音扒唱全流程（抽音 -> 分离 -> SwiftF0 拆音高 -> 唱法画像） */
+    /** v2.4 扩展：Live 视频 / 任意录音扒唱全流程（支持零拷贝 FileDescriptor 直读大视频 -> 分离 -> SwiftF0 拆音高 -> 唱法画像） */
     fun analyzeLiveMediaForExtension(
-        sourceFile: File,
+        sourceFile: File?,
+        sourceFd: java.io.FileDescriptor? = null,
         itemId: String,
         title: String,
         originalOutWav: File,
@@ -447,6 +457,7 @@ object SongSeparationService {
     ): Pair<ReferenceAnalysis, LiveVocalProfile> {
         val stem = separateAudioForExtension(
             sourceFile = sourceFile,
+            sourceFd = sourceFd,
             vocalsOutWav = vocalsOutWav,
             accOutWav = accOutWav,
             originalOutWav = originalOutWav,
@@ -460,7 +471,7 @@ object SongSeparationService {
         val f0HopSec = f0Hop.toDouble() / stem.sampleRate.toDouble()
 
         val useSwiftF0 = useNeuralF0 && SwiftF0OnnxEngine.isAvailable
-        onProgress(SeparationProgress(if (useSwiftF0) "SwiftF0 神经音高提取中..." else "高精度人声音高提取中...", 0.80f))
+        onProgress(SeparationProgress(if (useSwiftF0) "SwiftF0 神经音高提取中..." else "高精度人声音高提取中...", 0.76f))
 
         val rawNeural = if (useSwiftF0) {
             SwiftF0OnnxEngine.extractTrackFromWav(
@@ -470,7 +481,9 @@ object SongSeparationService {
                 maxFrequency = 1200.0,
                 rmsDbThreshold = stem.adaptiveRmsDb,
                 confidenceThreshold = if (stem.usedAi) 0.48 else 0.56
-            )
+            ) { frac ->
+                onProgress(SeparationProgress("SwiftF0 神经音高提取 (${(frac * 100).toInt()}%)...", 0.76f + frac * 0.16f))
+            }
         } else null
 
         val rawList = rawNeural ?: extractSimpleTrackFromWav(
@@ -697,6 +710,16 @@ object SongSeparationService {
         return finalRate to writtenFrames
     }
 
+    private fun decodeWithMediaExtractorFd(
+        fd: java.io.FileDescriptor,
+        outPcmFile: File,
+        onProgress: (Float) -> Unit
+    ): Pair<Int, Int> {
+        val extractor = MediaExtractor()
+        extractor.setDataSource(fd)
+        return runMediaExtractorLoop(extractor, outPcmFile, onProgress)
+    }
+
     private fun decodeWithMediaExtractor(
         file: File,
         outPcmFile: File,
@@ -705,11 +728,23 @@ object SongSeparationService {
     ): Pair<Int, Int> {
         val extractor = MediaExtractor()
         val fis = FileInputStream(file)
-        if (startOffset > 0L) {
-            extractor.setDataSource(fis.fd, startOffset, file.length() - startOffset)
-        } else {
-            extractor.setDataSource(fis.fd)
+        try {
+            if (startOffset > 0L) {
+                extractor.setDataSource(fis.fd, startOffset, file.length() - startOffset)
+            } else {
+                extractor.setDataSource(fis.fd)
+            }
+            return runMediaExtractorLoop(extractor, outPcmFile, onProgress)
+        } finally {
+            runCatching { fis.close() }
         }
+    }
+
+    private fun runMediaExtractorLoop(
+        extractor: MediaExtractor,
+        outPcmFile: File,
+        onProgress: (Float) -> Unit
+    ): Pair<Int, Int> {
         var trackIndex = -1
         var format: MediaFormat? = null
         for (i in 0 until extractor.trackCount) {
@@ -749,6 +784,7 @@ object SongSeparationService {
             val outChunk = ByteArray(16384)
             try {
                 while (!sawOutputEOS) {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException("已取消解析")
                     if (!sawInputEOS) {
                         val inIdx = codec.dequeueInputBuffer(10_000)
                         if (inIdx >= 0) {
@@ -793,7 +829,6 @@ object SongSeparationService {
                                 for (f in 0 until frameCount) {
                                     val l = readSampleFloat(slice, pcmEncoding)
                                     val r = if (ch >= 2) readSampleFloat(slice, pcmEncoding) else l
-                                    // 跳过多声道其余声道
                                     for (extra in 2 until ch) readSampleFloat(slice, pcmEncoding)
 
                                     decimationCounter++
@@ -838,7 +873,6 @@ object SongSeparationService {
                 runCatching { codec.stop() }
                 runCatching { codec.release() }
                 runCatching { extractor.release() }
-                runCatching { fis.close() }
             }
         }
 

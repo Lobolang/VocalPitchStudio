@@ -2,23 +2,6 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 支持从系统相册直接选择视频文件（MP4 / MOV）的轻量 Transferable
-private struct PickedVideoFile: Transferable {
-    let url: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { video in
-            SentTransferredFile(video.url)
-        } importing: { received in
-            let dst = FileManager.default.temporaryDirectory
-                .appendingPathComponent("picked_live_\(UUID().uuidString).\(received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension)")
-            try? FileManager.default.removeItem(at: dst)
-            try FileManager.default.copyItem(at: received.file, to: dst)
-            return PickedVideoFile(url: dst)
-        }
-    }
-}
-
 /// 第 4 个独立扩展 Tab：「✨ AI 扩展工坊」
 /// - 集中管理 4 大可选 AI 扩展（SwiftF0 端侧神经音高 / Live 视频与录音扒唱 / 外放干声 AI 提纯 / 大模型声乐私教 API）
 /// - 所有开关独立隔离，关闭后完全不影响原有练声仪、曲库 K 歌与唱功报告体验
@@ -58,16 +41,6 @@ struct AIExtensionsHubView: View {
             }
             .navigationTitle("✨ AI 扩展工坊")
             .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Text("原功能零侵入")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(KTVTheme.neonGreen.opacity(0.18), in: Capsule())
-                        .foregroundStyle(KTVTheme.neonGreen)
-                }
-            }
             .navigationDestination(item: $activeLiveItem) { item in
                 LiveAnalysisView(item: item)
             }
@@ -83,37 +56,22 @@ struct AIExtensionsHubView: View {
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let url = urls.first {
-                    let ext = url.pathExtension.lowercased()
-                    let isVid = ["mp4", "mov", "m4v", "3gp", "avi"].contains(ext)
-                    Task {
-                        if let item = await liveStore.analyzeMedia(
-                            from: url,
-                            isVideo: isVid,
-                            aiModelURL: library.aiModelManager.activeModelURL()
-                        ) {
-                            activeLiveItem = item
-                        }
+                    liveStore.importAndAnalyzeFileURL(
+                        url,
+                        aiModelURL: library.aiModelManager.activeModelURL()
+                    ) { item in
+                        activeLiveItem = item
                     }
                 }
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }
-                Task {
-                    defer { selectedPhotoItem = nil }
-                    if let picked = try? await newItem.loadTransferable(type: PickedVideoFile.self) {
-                        let stamp = Self.shortTimeTitle()
-                        if let item = await liveStore.analyzeMedia(
-                            from: picked.url,
-                            suggestedTitle: "相册现场视频 \(stamp)",
-                            isVideo: true,
-                            aiModelURL: library.aiModelManager.activeModelURL()
-                        ) {
-                            activeLiveItem = item
-                        }
-                        try? FileManager.default.removeItem(at: picked.url)
-                    } else {
-                        liveStore.errorMessage = "无法读取所选相册视频，请重试或从「文件」导入"
-                    }
+                selectedPhotoItem = nil
+                liveStore.importAndAnalyzePhotoVideo(
+                    item: newItem,
+                    aiModelURL: library.aiModelManager.activeModelURL()
+                ) { item in
+                    activeLiveItem = item
                 }
             }
             .sheet(isPresented: $showCoachConfigSheet) {
@@ -239,22 +197,32 @@ struct AIExtensionsHubView: View {
                     .foregroundStyle(.secondary)
 
                 if liveStore.isAnalyzing {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 8) {
                             ProgressView().tint(KTVTheme.neonCyan).scaleEffect(0.85)
-                            Text(liveStore.progress.stage)
+                            Text(liveStore.progress.stage.isEmpty ? "正在准备解析..." : liveStore.progress.stage)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(KTVTheme.neonCyan)
+                                .lineLimit(2)
                             Spacer()
                             Text("\(Int(liveStore.progress.fraction * 100))%")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.85))
+                            Button("取消") {
+                                liveStore.cancelCurrentAnalysis()
+                            }
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                            .foregroundStyle(.white.opacity(0.85))
+                            .buttonStyle(.plain)
                         }
-                        ProgressView(value: liveStore.progress.fraction)
+                        ProgressView(value: min(1.0, max(0.0, liveStore.progress.fraction)))
                             .tint(KTVTheme.neonPink)
                     }
                     .padding(10)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
                 } else {
                     HStack(spacing: 10) {
                         PhotosPicker(selection: $selectedPhotoItem, matching: .videos) {
@@ -542,11 +510,5 @@ struct AIExtensionsHubView: View {
             .foregroundStyle(active ? KTVTheme.neonCyan : .secondary)
         }
         .buttonStyle(.plain)
-    }
-
-    private static func shortTimeTitle() -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MMdd-HHmm"
-        return f.string(from: Date())
     }
 }

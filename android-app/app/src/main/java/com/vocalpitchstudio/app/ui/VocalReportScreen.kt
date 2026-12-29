@@ -102,6 +102,8 @@ fun VocalReportScreen(
     reference: ReferenceAnalysis?,
     repo: SongLibraryRepository,
     tempUserWavFile: File? = null,
+    userAudioOffsetSec: Double = 0.0,
+    isLiveSegmentReport: Boolean = false,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -121,6 +123,7 @@ fun VocalReportScreen(
     var coachQuestion by remember { mutableStateOf("") }
     var isCoachLoading by remember { mutableStateOf(false) }
     var coachError by remember { mutableStateOf<String?>(null) }
+    var copiedCoachMsgId by remember { mutableStateOf<String?>(null) }
 
     val activeReport = if (usePurifiedView) (purifiedResult?.refinedReport ?: report) else report
     val rawUserWav = remember(audioVer, report.id, tempUserWavFile) {
@@ -194,16 +197,30 @@ fun VocalReportScreen(
     var scrubBarTime by remember { mutableDoubleStateOf(playbackTime) }
     var wasPlayingBeforeScrub by remember { mutableStateOf(false) }
 
-    val totalDuration = max(
-        1.0,
+    val minPlaybackTime = if (isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5) {
+        max(0.0, (report.phrases.firstOrNull()?.startTime ?: max(0.0, userAudioOffsetSec)) - 0.8)
+    } else 0.0
+
+    val totalDuration = if (isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5) {
         max(
-            max(reference?.duration ?: 0.0, report.phrases.maxOfOrNull { it.endTime } ?: 0.0),
+            minPlaybackTime + 1.0,
             max(
-                report.userFrames.lastOrNull()?.time ?: 0.0,
-                max((origPlayer?.duration ?: 0) / 1000.0, (minePlayer?.duration ?: 0) / 1000.0)
+                reference?.duration ?: 0.0,
+                max((report.phrases.maxOfOrNull { it.endTime } ?: 0.0) + 0.5, report.userFrames.lastOrNull()?.time ?: 0.0)
             )
         )
-    )
+    } else {
+        max(
+            1.0,
+            max(
+                max(reference?.duration ?: 0.0, report.phrases.maxOfOrNull { it.endTime } ?: 0.0),
+                max(
+                    report.userFrames.lastOrNull()?.time ?: 0.0,
+                    max((origPlayer?.duration ?: 0) / 1000.0, (minePlayer?.duration ?: 0) / 1000.0)
+                )
+            )
+        )
+    }
 
     fun mediaAttrs(): AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -300,21 +317,26 @@ fun VocalReportScreen(
             val targetMs = (refTimeSec * 1000.0).toInt().coerceIn(0, max(0, op.duration - 50))
             runCatching { op.seekTo(targetMs) }
         }
+        var mineStartable = false
         if (mp != null) {
-            val alignedMineSec = refTimeSec + lagSec
-            val targetMs = (alignedMineSec * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
-            runCatching { mp.seekTo(targetMs) }
+            val alignedMineSec = refTimeSec - userAudioOffsetSec + lagSec
+            val durSec = mp.duration / 1000.0
+            if (alignedMineSec < max(0.0, durSec - 0.05)) {
+                val targetMs = (max(0.0, alignedMineSec) * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
+                runCatching { mp.seekTo(targetMs) }
+                mineStartable = true
+            }
         }
         applyMixVolumes()
-        if (startPlaying && (op != null || mp != null)) {
+        if (startPlaying && (op != null || (mp != null && mineStartable))) {
             runCatching { op?.start() }
-            runCatching { mp?.start() }
+            if (mineStartable) runCatching { mp?.start() }
             isPlaying = true
         }
     }
 
     fun seekTo(targetSec: Double, autoPlay: Boolean) {
-        val clamped = targetSec.coerceIn(0.0, max(0.0, totalDuration - 0.1))
+        val clamped = targetSec.coerceIn(minPlaybackTime, max(minPlaybackTime, totalDuration - 0.1))
         playbackTime = clamped
         scrubBarTime = clamped
         if (autoPlay && canPlayAny) {
@@ -332,7 +354,7 @@ fun VocalReportScreen(
             else -> ReviewAudioMode.ORIGINAL
         }
         audioMode = nextMode
-        val startT = max(0.0, targetSec - 0.25)
+        val startT = max(minPlaybackTime, targetSec - 0.25)
         focusTime = startT
         seekTo(startT, autoPlay = canPlayAny)
     }
@@ -364,9 +386,13 @@ fun VocalReportScreen(
                 break
             }
             val rawSec = runCatching { activeMp.currentPosition / 1000.0 }.getOrDefault(playbackTime)
-            val refSec = if (activeMp === minePlayer) rawSec - lagSec else rawSec
+            val refSec = if (activeMp === minePlayer) rawSec + userAudioOffsetSec - lagSec else rawSec
             if (!isScrubbingBar) {
-                playbackTime = refSec.coerceIn(0.0, totalDuration)
+                playbackTime = refSec.coerceIn(minPlaybackTime, totalDuration)
+            }
+            if ((isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5) && playbackTime >= totalDuration - 0.08) {
+                pausePlayback()
+                break
             }
             delay(33L)
         }
@@ -543,7 +569,7 @@ fun VocalReportScreen(
                                 val pi = context.packageManager.getPackageInfo(context.packageName, 0)
                                 val buildNo = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi)
                                 "v${pi.versionName ?: "2.4.0"} Build $buildNo"
-                            }.getOrDefault("v2.4.0 Build 26")
+                            }.getOrDefault("v2.4.1 Build 27")
                             debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(activeReport, reference, verLabel)
                             copiedDebugLog = false
                             showDebugLogDialog = true
@@ -565,7 +591,7 @@ fun VocalReportScreen(
         }
 
         // v2.4 可选扩展：外放干声 AI 提纯重算与原版对比横幅
-        if (extSettings.enableSpeakerPurifyExtension && rawUserWav != null && reference != null) {
+        if (!isLiveSegmentReport && extSettings.enableSpeakerPurifyExtension && rawUserWav != null && reference != null) {
             fun runPurify() {
                 if (isPurifying) return
                 isPurifying = true
@@ -765,7 +791,7 @@ fun VocalReportScreen(
                                     .clickable {
                                         if (isPlaying) pausePlayback()
                                         else {
-                                            val startT = if (playbackTime >= totalDuration - 0.25) 0.0 else playbackTime
+                                            val startT = if (playbackTime >= totalDuration - 0.25) minPlaybackTime else max(minPlaybackTime, playbackTime)
                                             syncPlayersTo(startT, startPlaying = true)
                                         }
                                     },
@@ -775,7 +801,7 @@ fun VocalReportScreen(
                             }
                             Text(fmtClock(shownT), fontSize = 10.sp, color = Color.White.copy(alpha = 0.85f))
                             Slider(
-                                value = shownT.toFloat().coerceIn(0f, totalDuration.toFloat()),
+                                value = shownT.toFloat().coerceIn(minPlaybackTime.toFloat(), max(minPlaybackTime.toFloat() + 0.5f, totalDuration.toFloat())),
                                 onValueChange = { v ->
                                     if (!isScrubbingBar) {
                                         wasPlayingBeforeScrub = isPlaying
@@ -789,7 +815,7 @@ fun VocalReportScreen(
                                     isScrubbingBar = false
                                     seekTo(scrubBarTime, autoPlay = wasPlayingBeforeScrub)
                                 },
-                                valueRange = 0f..totalDuration.toFloat(),
+                                valueRange = minPlaybackTime.toFloat()..max(minPlaybackTime.toFloat() + 0.5f, totalDuration.toFloat()),
                                 modifier = Modifier.weight(1f).height(24.dp),
                                 colors = SliderDefaults.colors(
                                     thumbColor = modeTint(audioMode),
@@ -879,7 +905,7 @@ fun VocalReportScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("点任意乐句跳转连续播 · 共 ${activeReport.phrases.size} 句", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
-                if (hasTempMine) {
+                if (hasTempMine && !isLiveSegmentReport) {
                     val sz = repo.reportAudioSizeLabel(report.id)?.let { " ($it)" } ?: ""
                     Text(
                         "🗑 删干声$sz",
@@ -1228,37 +1254,81 @@ fun VocalReportScreen(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (msg.role == "assistant") Color.Black.copy(alpha = 0.34f) else KTVColors.NeonCyan.copy(alpha = 0.12f))
-                                            .padding(10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (msg.role == "assistant") Color.Black.copy(alpha = 0.38f) else KTVColors.NeonCyan.copy(alpha = 0.12f))
+                                            .border(
+                                                0.8.dp,
+                                                if (msg.role == "assistant") REPORT_PURPLE.copy(alpha = 0.24f) else KTVColors.NeonCyan.copy(alpha = 0.26f),
+                                                RoundedCornerShape(12.dp)
+                                            )
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Text(
-                                            if (msg.role == "assistant") "🎓 声乐私教" else "我",
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (msg.role == "assistant") REPORT_PURPLE else KTVColors.NeonCyan
-                                        )
-                                        Text(msg.content, fontSize = 12.sp, color = Color.White.copy(alpha = 0.92f), lineHeight = 18.sp)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                if (msg.role == "assistant") "🎓 声乐私教" else "我",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (msg.role == "assistant") REPORT_PURPLE else KTVColors.NeonCyan
+                                            )
+                                            if (msg.role == "assistant") {
+                                                Text(
+                                                    if (copiedCoachMsgId == msg.id) "✓ 已复制" else "复制",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (copiedCoachMsgId == msg.id) KTVColors.NeonGreen else KTVColors.TextSecondary,
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .background(Color.White.copy(alpha = 0.08f))
+                                                        .clickable {
+                                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                            cm?.setPrimaryClip(ClipData.newPlainText("AICoachReview", msg.content))
+                                                            copiedCoachMsgId = msg.id
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+
+                                        if (msg.role == "assistant") {
+                                            AICoachMarkdownText(markdown = msg.content)
+                                        } else {
+                                            Text(msg.content, fontSize = 13.sp, color = Color.White.copy(alpha = 0.94f), lineHeight = 19.sp)
+                                        }
+
                                         if (msg.role == "assistant") {
                                             val links = AIVocalCoachService.extractTimestampLinks(msg.content)
                                             if (links.isNotEmpty()) {
-                                                Row(
-                                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    links.forEach { link ->
-                                                        Text(
-                                                            "▶ ${link.label}",
-                                                            fontSize = 10.5.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = KTVColors.NeonCyan,
-                                                            modifier = Modifier
-                                                                .clip(CircleShape)
-                                                                .background(KTVColors.NeonCyan.copy(alpha = 0.2f))
-                                                                .clickable { jumpToCompareAndPlay(link.seconds) }
-                                                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                                                        )
+                                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(1.dp)
+                                                            .background(Color.White.copy(alpha = 0.10f))
+                                                    )
+                                                    Text("🎯 点击跳回音高对比回听", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                                    Row(
+                                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                                    ) {
+                                                        links.forEach { link ->
+                                                            Text(
+                                                                "▶ ${link.label}",
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = KTVColors.NeonCyan,
+                                                                modifier = Modifier
+                                                                    .clip(CircleShape)
+                                                                    .background(KTVColors.NeonCyan.copy(alpha = 0.18f))
+                                                                    .border(0.8.dp, KTVColors.NeonCyan.copy(alpha = 0.45f), CircleShape)
+                                                                    .clickable { jumpToCompareAndPlay(link.seconds) }
+                                                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }

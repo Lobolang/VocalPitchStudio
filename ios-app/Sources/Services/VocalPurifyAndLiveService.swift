@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+import PhotosUI
+import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - 1. 外放录歌「AI 提纯干声 + 高精复盘」结果模型与服务
 
@@ -87,7 +90,7 @@ public enum VocalPurifyService {
             }
         )
 
-        onProgress?(SeparationProgress(stage: "正在提取提纯干声高精度音高曲线...", fraction: 0.78))
+        onProgress?(SeparationProgress(stage: "正在提取提纯干声高精度音高曲线...", fraction: 0.76))
         let f0Hop = max(1, Int((stemResult.sampleRate * 0.01).rounded()))
         let (adaptiveRms, _) = CoreMLSeparationService.computeVocalLoudnessStats(
             mono: stemResult.monoVocal,
@@ -106,7 +109,10 @@ public enum VocalPurifyService {
                 minFrequency: 72.0,
                 maxFrequency: 1200.0,
                 rmsDbThreshold: gateDb,
-                confidenceThreshold: 0.48
+                confidenceThreshold: 0.48,
+                onProgress: { frac in
+                    onProgress?(SeparationProgress(stage: "SwiftF0 神经音高提取 (\(Int(frac * 100))%)...", fraction: 0.76 + frac * 0.14))
+                }
            ) {
             extractedFrames = neural
             pitchEngineLabel = "SwiftF0 神经 F0"
@@ -155,6 +161,29 @@ public enum VocalPurifyService {
 
 // MARK: - 2. 任意录音 / Live 视频「AI 拆音高 + 扒唱分析」存储与引擎
 
+/// 支持从系统相册直接选择视频文件（MP4 / MOV）的零拷贝优先 Transferable
+private struct PickedLiveVideoFile: Transferable, Sendable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { video in
+            SentTransferredFile(video.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let dst = FileManager.default.temporaryDirectory
+                .appendingPathComponent("picked_live_\(UUID().uuidString).\(ext)")
+            try? FileManager.default.removeItem(at: dst)
+            do {
+                // APFS 同卷优先硬链接，几百 MB 大视频瞬间完成、零额外磁盘拷贝
+                try FileManager.default.linkItem(at: received.file, to: dst)
+            } catch {
+                try FileManager.default.copyItem(at: received.file, to: dst)
+            }
+            return PickedLiveVideoFile(url: dst)
+        }
+    }
+}
+
 public struct LiveVocalProfile: Codable, Equatable, Hashable, Sendable {
     public let lowestNote: String
     public let highestNote: String
@@ -190,6 +219,8 @@ public final class LiveAnalysisStore {
 
     private let fm = FileManager.default
     private let separationService = CoreMLSeparationService()
+    private var activeTask: Task<Void, Never>?
+    private var activeLoadProgress: Progress?
 
     private var rootDir: URL {
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -245,7 +276,143 @@ public final class LiveAnalysisStore {
         persistIndex()
     }
 
-    /// 导入任意 Live 视频或录音文件：抽音 -> Kim_Vocal_2 分离 -> SwiftF0 神经拆音高 + 唱法扒唱画像
+    /// 取消当前正在进行的视频加载/AI 扒唱解析
+    public func cancelCurrentAnalysis() {
+        activeLoadProgress?.cancel()
+        activeLoadProgress = nil
+        activeTask?.cancel()
+        activeTask = nil
+        isAnalyzing = false
+        progress = SeparationProgress(stage: "", fraction: 0)
+        errorMessage = "已取消解析"
+    }
+
+    /// 从系统相册选择视频并立即展示实时导出+解析进度条（彻底解决大视频点完后看似卡死无进度条问题）
+    public func importAndAnalyzePhotoVideo(
+        item photoItem: PhotosPickerItem,
+        aiModelURL: URL?,
+        onCompleted: @escaping @MainActor (LiveAnalysisItem) -> Void
+    ) {
+        guard !isAnalyzing else { return }
+        isAnalyzing = true
+        errorMessage = nil
+        progress = SeparationProgress(stage: "正在从相册加载视频（大视频可能需要几秒）...", fraction: 0.02)
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.activeLoadProgress = nil
+                self.activeTask = nil
+            }
+            do {
+                let pickedURL = try await self.loadPhotoVideoWithProgress(photoItem)
+                defer { try? FileManager.default.removeItem(at: pickedURL) }
+                try Task.checkCancellation()
+
+                let stamp = Self.shortTimeTitle()
+                if let created = await self.runAnalysisPipeline(
+                    sourceURL: pickedURL,
+                    suggestedTitle: "相册现场视频 \(stamp)",
+                    isVideo: true,
+                    needsSecurityScope: false,
+                    progressOffset: 0.16,
+                    aiModelURL: aiModelURL
+                ) {
+                    onCompleted(created)
+                }
+            } catch is CancellationError {
+                self.isAnalyzing = false
+            } catch {
+                self.isAnalyzing = false
+                self.errorMessage = "无法读取所选相册视频（\(error.localizedDescription)），请重试或从「文件」导入"
+            }
+        }
+    }
+
+    /// 从「文件」App 导入音视频并立即展示进度条（后台直读，绝不在主线程拷贝大视频）
+    public func importAndAnalyzeFileURL(
+        _ url: URL,
+        aiModelURL: URL?,
+        onCompleted: @escaping @MainActor (LiveAnalysisItem) -> Void
+    ) {
+        guard !isAnalyzing else { return }
+        let ext = url.pathExtension.lowercased()
+        let isVid = ["mp4", "mov", "m4v", "3gp", "avi", "mkv"].contains(ext)
+        isAnalyzing = true
+        errorMessage = nil
+        progress = SeparationProgress(stage: isVid ? "正在准备读取视频文件..." : "正在准备读取音频文件...", fraction: 0.03)
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.activeTask = nil }
+            if let created = await self.runAnalysisPipeline(
+                sourceURL: url,
+                suggestedTitle: nil,
+                isVideo: isVid,
+                needsSecurityScope: true,
+                progressOffset: 0.04,
+                aiModelURL: aiModelURL
+            ) {
+                onCompleted(created)
+            }
+        }
+    }
+
+    /// 使用 PhotosPickerItem 带 Progress 回调的重载，实时刷新大视频导出/iCloud 下载百分比
+    private func loadPhotoVideoWithProgress(_ item: PhotosPickerItem) async throws -> URL {
+        final class ResumeGuard: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            func tryClaim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if resumed { return false }
+                resumed = true
+                return true
+            }
+        }
+        let guardBox = ResumeGuard()
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let loadProg = item.loadTransferable(type: PickedLiveVideoFile.self) { result in
+                guard guardBox.tryClaim() else { return }
+                switch result {
+                case .success(let picked?):
+                    continuation.resume(returning: picked.url)
+                case .success(nil):
+                    continuation.resume(throwing: NSError(domain: "LiveImport", code: -1, userInfo: [NSLocalizedDescriptionKey: "未能导出所选视频文件"]))
+                case .failure(let err):
+                    continuation.resume(throwing: err)
+                }
+            }
+            self.activeLoadProgress = loadProg
+
+            // 每 120ms 轮询系统相册导出进度，实时驱动进度条 2% -> 16%
+            Task { @MainActor [weak self] in
+                var pulse = 0
+                while !loadProg.isFinished && !loadProg.isCancelled {
+                    guard let self, self.isAnalyzing else { break }
+                    let f = max(0.0, min(1.0, loadProg.fractionCompleted))
+                    if f > 0.005 {
+                        self.progress = SeparationProgress(
+                            stage: "正在从相册导出视频 (\(Int(f * 100))%)...",
+                            fraction: 0.02 + f * 0.14
+                        )
+                    } else {
+                        pulse += 1
+                        let softFrac = min(0.10, 0.02 + Double(pulse % 18) * 0.004)
+                        self.progress = SeparationProgress(
+                            stage: "正在从相册加载视频（大文件/iCloud 可能需要片刻）...",
+                            fraction: softFrac
+                        )
+                    }
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
+            }
+        }
+    }
+
+    /// 兼容旧调用签名
     public func analyzeMedia(
         from sourceURL: URL,
         suggestedTitle: String? = nil,
@@ -255,7 +422,25 @@ public final class LiveAnalysisStore {
         guard !isAnalyzing else { return nil }
         isAnalyzing = true
         errorMessage = nil
-        progress = SeparationProgress(stage: isVideo ? "正在从视频抽取音轨..." : "正在读取音频文件...", fraction: 0.05)
+        progress = SeparationProgress(stage: isVideo ? "正在从视频抽取音轨..." : "正在读取音频文件...", fraction: 0.04)
+        return await runAnalysisPipeline(
+            sourceURL: sourceURL,
+            suggestedTitle: suggestedTitle,
+            isVideo: isVideo,
+            needsSecurityScope: true,
+            progressOffset: 0.04,
+            aiModelURL: aiModelURL
+        )
+    }
+
+    private func runAnalysisPipeline(
+        sourceURL: URL,
+        suggestedTitle: String?,
+        isVideo: Bool,
+        needsSecurityScope: Bool,
+        progressOffset: Double,
+        aiModelURL: URL?
+    ) async -> LiveAnalysisItem? {
         defer { isAnalyzing = false }
 
         let id = UUID().uuidString
@@ -264,20 +449,6 @@ public final class LiveAnalysisStore {
 
         let rawName = suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (rawName?.isEmpty == false ? rawName! : sourceURL.deletingPathExtension().lastPathComponent)
-        let needsAccess = sourceURL.startAccessingSecurityScopedResource()
-        defer { if needsAccess { sourceURL.stopAccessingSecurityScopedResource() } }
-
-        let ext = sourceURL.pathExtension.isEmpty ? (isVideo ? "mp4" : "m4a") : sourceURL.pathExtension
-        let staging = fm.temporaryDirectory.appendingPathComponent("live_in_\(id).\(ext)")
-        try? fm.removeItem(at: staging)
-        do {
-            try fm.copyItem(at: sourceURL, to: staging)
-        } catch {
-            errorMessage = "读取媒体文件失败：\(error.localizedDescription)"
-            try? fm.removeItem(at: dir)
-            return nil
-        }
-        defer { try? fm.removeItem(at: staging) }
 
         let settings = AIExtensionSettings.currentSnapshot
         let service = separationService
@@ -285,11 +456,36 @@ public final class LiveAnalysisStore {
         let vocOut = vocalsURL(for: id)
         let accOut = accompanimentURL(for: id)
         let anaOut = analysisURL(for: id)
+        let span = max(0.2, 1.0 - progressOffset)
 
         do {
             let (analysis, profile) = try await Task.detached(priority: .userInitiated) { () throws -> (ReferenceAnalysis, LiveVocalProfile) in
+                let scoped = needsSecurityScope ? sourceURL.startAccessingSecurityScopedResource() : false
+                defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+                try Task.checkCancellation()
+
+                // 大视频直接流式抽取音轨，避免先复制几百 MB 到临时目录；仅当无法直读时才后台拷贝
+                let readableURL: URL
+                var tempCopyURL: URL? = nil
+                if FileManager.default.isReadableFile(atPath: sourceURL.path) {
+                    readableURL = sourceURL
+                } else {
+                    await MainActor.run {
+                        LiveAnalysisStore.shared.progress = SeparationProgress(stage: "正在缓存远程/云端媒体文件...", fraction: progressOffset)
+                    }
+                    let ext = sourceURL.pathExtension.isEmpty ? (isVideo ? "mp4" : "m4a") : sourceURL.pathExtension
+                    let staging = FileManager.default.temporaryDirectory.appendingPathComponent("live_in_\(id).\(ext)")
+                    try? FileManager.default.removeItem(at: staging)
+                    try FileManager.default.copyItem(at: sourceURL, to: staging)
+                    readableURL = staging
+                    tempCopyURL = staging
+                }
+                defer {
+                    if let tc = tempCopyURL { try? FileManager.default.removeItem(at: tc) }
+                }
+
                 let result = try await service.analyzeLiveMediaForExtension(
-                    sourceURL: staging,
+                    sourceURL: readableURL,
                     itemId: id,
                     title: title,
                     originalOutURL: origOut,
@@ -298,11 +494,13 @@ public final class LiveAnalysisStore {
                     aiModelURL: aiModelURL,
                     useNeuralF0: settings.enableNeuralF0,
                     onProgress: { p in
+                        let mapped = min(0.99, progressOffset + p.fraction * span)
                         Task { @MainActor in
-                            LiveAnalysisStore.shared.progress = p
+                            LiveAnalysisStore.shared.progress = SeparationProgress(stage: p.stage, fraction: mapped)
                         }
                     }
                 )
+                try Task.checkCancellation()
                 let enc = JSONEncoder()
                 try enc.encode(result.analysis).write(to: anaOut, options: .atomic)
                 return result
@@ -320,6 +518,9 @@ public final class LiveAnalysisStore {
             persistIndex()
             progress = SeparationProgress(stage: "✓ 扒唱分析完成", fraction: 1.0)
             return item
+        } catch is CancellationError {
+            try? fm.removeItem(at: dir)
+            return nil
         } catch {
             try? fm.removeItem(at: dir)
             errorMessage = "扒唱分析失败：\(error.localizedDescription)"
@@ -327,7 +528,7 @@ public final class LiveAnalysisStore {
         }
     }
 
-    /// 将已剥离的 Live / KTV 外录人声与曲库原曲对齐并生成完整六维唱功报告
+    /// 将已剥离的 Live / KTV 外录人声与曲库原曲对齐并生成完整六维唱功报告（全曲模式）
     public func scoreAgainstSong(
         item: LiveAnalysisItem,
         reference: ReferenceAnalysis
@@ -338,5 +539,11 @@ public final class LiveAnalysisStore {
             userFrames: liveRef.frames,
             config: ScoringConfig(allowOctaveShift: true, keyTransposeSemitones: 0.0)
         )
+    }
+
+    private static func shortTimeTitle() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "MMdd-HHmm"
+        return f.string(from: Date())
     }
 }

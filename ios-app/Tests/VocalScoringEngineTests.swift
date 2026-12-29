@@ -495,4 +495,145 @@ final class VocalScoringEngineTests: XCTestCase {
         let ep = try AIVocalCoachService.normalizedEndpoint(from: "https://api.deepseek.com/v1/")
         XCTAssertEqual(ep.absoluteString, "https://api.deepseek.com/v1/chat/completions")
     }
+
+    func testV241CoachMarkdownRawSecondsAndLiveSegmentMatching() {
+        // 1. 验证 AI 私教 Markdown 块级解析与原始秒数时间戳自动美化
+        let sampleMd = """
+        # 本场复盘
+        ## 1. 本场核心短板定位
+        - `[184.2 第33句]` 音高平均 **-41¢**，且 `other>150c=22.9%`
+        1. **换声区降 Key 扒唱**：先用 0.85x 慢速跟练
+        ---
+        > 注意放松喉咙
+        """
+        let blocks = AICoachMarkdownParser.parseBlocks(sampleMd)
+        XCTAssertEqual(blocks.count, 6)
+        XCTAssertEqual(blocks[0], .heading(level: 1, text: "本场复盘"))
+        XCTAssertEqual(blocks[1], .heading(level: 2, text: "1. 本场核心短板定位"))
+        if case .bullet(_, let bText) = blocks[2] {
+            let spans = AICoachMarkdownParser.parseInlineSpans(bText)
+            XCTAssertTrue(spans.contains(.timestamp("03:04 第33句")), "原始秒数应美化为 03:04 第33句：\(spans)")
+            XCTAssertTrue(spans.contains(.bold("-41¢")))
+            XCTAssertTrue(spans.contains(.code("other>150c=22.9%")))
+        } else {
+            XCTFail("Expected bullet block")
+        }
+        XCTAssertEqual(blocks[4], .divider)
+        XCTAssertEqual(blocks[5], .quote(text: "注意放松喉咙"))
+
+        let rawLinks = AIVocalCoachService.extractTimestampLinks(from: "重点在 `[184.2 第33句]` 和 `[210.3 第38句]`，以及 [03:04] 去重。")
+        XCTAssertEqual(rawLinks.count, 2)
+        XCTAssertEqual(rawLinks[0].label, "03:04 第33句")
+        XCTAssertEqual(rawLinks[0].seconds, 184.2, accuracy: 0.1)
+        XCTAssertEqual(rawLinks[1].label, "03:30 第38句")
+        XCTAssertEqual(rawLinks[1].seconds, 210.3, accuracy: 0.1)
+
+        // 2. 验证 Live 片段视频「歌词 + 旋律双重定位」与片段打分（含相同旋律不同歌词的重复段区分！）
+        let hop = 0.01
+        let songDur = 40.0
+        let totalN = Int(songDur / hop)
+        var songFrames: [PitchFrame] = []
+        // 构造 4 段各 8 秒乐句：
+        // P0 (2..9s): 主歌一 (旋律 A, 歌词: 北风吹过寂寞的夜空)
+        // P1 (11..18s): 副歌一 (旋律 B 高音爬升, 歌词: 多少不能原谅的错 却不能重来)
+        // P2 (20..27s): 主歌二 (同旋律 A, 歌词: 窗外雨声敲打着回忆)
+        // P3 (29..36s): 副歌二 (同旋律 B, 歌词: 我从哪里起飞 爱错爱错)
+        func melodyA(_ localT: Double) -> Double {
+            if localT < 2.0 { return 60.0 }
+            if localT < 4.0 { return 62.0 }
+            if localT < 5.5 { return 64.0 }
+            return 62.0
+        }
+        func melodyB(_ localT: Double) -> Double {
+            if localT < 2.0 { return 67.0 }
+            if localT < 4.0 { return 71.0 }
+            if localT < 5.5 { return 74.0 }
+            return 72.0
+        }
+        let segSpecs: [(Double, Double, String, (Double) -> Double)] = [
+            (2.0, 9.0, "北风吹过寂寞的夜空", melodyA),
+            (11.0, 18.0, "多少不能原谅的错 却不能重来", melodyB),
+            (20.0, 27.0, "窗外雨声敲打着回忆", melodyA),
+            (29.0, 36.0, "我从哪里起飞 爱错爱错", melodyB),
+        ]
+        for i in 0..<totalN {
+            let t = Double(i) * hop
+            if let seg = segSpecs.first(where: { t >= $0.0 && t <= $0.1 }) {
+                let m = seg.3(t - seg.0)
+                songFrames.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(m), midi: m, confidence: 0.96, rmsDb: -16.0, isVoiced: true, articulationClarity: 0.72))
+            } else {
+                songFrames.append(PitchFrame(time: t, frequency: 0, midi: 0, confidence: 0, rmsDb: -80.0, isVoiced: false))
+            }
+        }
+        let songPhrases = segSpecs.enumerated().map { idx, seg in
+            let sub = songFrames.filter { $0.time >= seg.0 && $0.time <= seg.1 }
+            let notes = CoreMLSeparationService.quantizeNotes(in: sub, hopSeconds: hop)
+            return VocalPhrase(index: idx, startTime: seg.0, endTime: seg.1, lyric: seg.2, notes: notes)
+        }
+        let songRef = ReferenceAnalysis(
+            songId: "seg-test-song",
+            title: "爱错",
+            duration: songDur,
+            sampleRate: 44100,
+            hopSeconds: hop,
+            estimatedBpm: 90,
+            estimatedKey: "C Major",
+            separationMode: "ai_mdx",
+            frames: songFrames,
+            phrases: songPhrases
+        )
+
+        // 构造一个 9 秒的片段视频（只唱了第 3 段 主歌二 20..27s，片段前有 1 秒静音 -> 理想 offset = +19.0s）
+        var clipFrames: [PitchFrame] = []
+        for i in 0..<900 {
+            let t = Double(i) * hop
+            if t >= 1.0 && t <= 8.0 {
+                let m = melodyA(t - 1.0) + 0.08
+                clipFrames.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(m), midi: m, confidence: 0.95, rmsDb: -16.0, isVoiced: true, articulationClarity: 0.70))
+            } else {
+                clipFrames.append(PitchFrame(time: t, frequency: 0, midi: 0, confidence: 0, rmsDb: -80.0, isVoiced: false))
+            }
+        }
+        let clipAna = ReferenceAnalysis(
+            songId: "clip-1",
+            title: "主歌二片段",
+            duration: 9.0,
+            sampleRate: 44100,
+            hopSeconds: hop,
+            estimatedBpm: 90,
+            estimatedKey: "C Major",
+            separationMode: "ai_mdx",
+            frames: clipFrames,
+            phrases: CoreMLSeparationService.segmentPhrases(frames: clipFrames, hopSeconds: hop)
+        )
+
+        // 带 ASR 识别到的主歌二模糊歌词（故意错 1 个字）-> 必须精准锁定第 3 句（主歌二）而不是旋律完全相同的第 1 句！
+        let match = LiveSegmentMatcher.matchClipSync(
+            clipAnalysis: clipAna,
+            songReference: songRef,
+            recognizedLyrics: "窗外雨声敲打这回忆"
+        )
+        XCTAssertTrue(match.isPartialClip)
+        let top = match.candidates.first
+        XCTAssertNotNil(top)
+        XCTAssertEqual(top?.startPhraseIdx, 2, "应通过歌词+旋律双重定位锁定主歌二(idx=2)，实测 \(String(describing: top))")
+        XCTAssertEqual(top?.offsetSec ?? 0, 19.0, accuracy: 0.15)
+        XCTAssertGreaterThan(top?.lyricScore ?? 0, 60.0)
+
+        // 片段打分模式：不应因只唱了 1/4 首歌而被完整度拉低，总分应 >= 850 分！
+        let evalOut = LiveSegmentMatcher.evaluateSegment(
+            clipAnalysis: clipAna,
+            songReference: songRef,
+            candidate: top,
+            segmentOnlyMode: true
+        )
+        XCTAssertGreaterThanOrEqual(evalOut.report.totalScore1000, 850, "片段模式应公正打高分，实测 \(evalOut.report.totalScore1000)")
+        XCTAssertEqual(evalOut.report.phrases.count, 1)
+        XCTAssertEqual(evalOut.report.phrases.first?.lyric, "窗外雨声敲打着回忆")
+        XCTAssertEqual(evalOut.userAudioOffsetSec, 19.0, accuracy: 0.15)
+
+        // 歌词关键字搜索测试
+        let hits = LiveSegmentMatcher.searchPhrasesByKeyword(query: "原谅的错", phrases: songPhrases)
+        XCTAssertEqual(hits.first?.phraseIdx, 1)
+    }
 }

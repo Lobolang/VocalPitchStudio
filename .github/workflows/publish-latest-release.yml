@@ -97,14 +97,15 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：全新上线「✨ AI 扩展工坊」（零侵入原有功能，全部独立开关）：1）内置端侧轻量 SwiftF0 神经音高引擎（116KB 离线可用）；2）外放录歌 AI 提纯干声与高精复盘（保留原分随时切换对比 + 可选轻声友好门限）；3）任意 Live 视频/录音 AI 剥离伴奏拆音高与扒唱分析（支持关联原曲打分与导出纯人声/伴奏）；4）兼容 OpenAI 协议的大模型 AI 声乐私教 1 对 1 点评与多轮追问。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：1）AI 声乐私教全新升级原生 Markdown 排版渲染（精美标题/列表/加粗/一键复制）+ 自动修复原始秒数时间戳跳转；2）Live 大视频导入新增实时导出/抽音/分离/推理全流程进度条（支持零拷贝直读与一键取消，不再假死）；3）Live 片段视频关联曲库原曲新增「歌词识词 + 旋律轮廓双重段落定位」与歌词快搜微调，支持片段模式公正打分与原唱毫秒同步回放；4）精简 AI 扩展顶栏界面。",
                               "minOSVersion": min_os
                           }
                       ],
                       "appPermissions": {
                           "entitlements": [],
                           "privacy": {
-                              "NSMicrophoneUsageDescription": mic_desc
+                              "NSMicrophoneUsageDescription": mic_desc,
+                              "NSSpeechRecognitionUsageDescription": "用于端侧识别导入的现场演唱视频歌词片段，自动定位曲库原曲对应段落进行精准唱功打分。"
                           }
                       }
                   }

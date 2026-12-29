@@ -8,7 +8,10 @@ import com.google.gson.reflect.TypeToken
 import com.vocalpitchstudio.app.model.ReferenceAnalysis
 import com.vocalpitchstudio.app.model.SeparationProgress
 import com.vocalpitchstudio.app.model.VocalReport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,6 +19,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 
 // MARK: - 1. 外放录歌「AI 提纯干声 + 高精复盘」结果模型与服务
 
@@ -76,7 +80,7 @@ object VocalPurifyService {
                 onProgress(SeparationProgress(p.stage, p.fraction * 0.74f))
             }
 
-            onProgress(SeparationProgress("正在提取提纯干声高精度音高曲线...", 0.80f))
+            onProgress(SeparationProgress("正在提取提纯干声高精度音高曲线...", 0.76f))
             val hop = kotlin.math.max(1, (stem.sampleRate * 0.01).toInt())
             val gateDb = kotlin.math.max(-58.0, stem.adaptiveRmsDb - 4.0)
 
@@ -88,7 +92,9 @@ object VocalPurifyService {
                     maxFrequency = 1200.0,
                     rmsDbThreshold = gateDb,
                     confidenceThreshold = 0.48
-                )
+                ) { frac ->
+                    onProgress(SeparationProgress("SwiftF0 神经音高提取 (${(frac * 100).toInt()}%)...", 0.76f + frac * 0.14f))
+                }
             } else null
 
             val frames = neuralFrames ?: SongSeparationService.extractSimpleTrackFromWav(
@@ -161,6 +167,9 @@ class LiveAnalysisRepository(private val context: Context) {
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    @Volatile
+    private var currentJob: Job? = null
+
     init {
         reload()
     }
@@ -196,17 +205,28 @@ class LiveAnalysisRepository(private val context: Context) {
         persistIndex()
     }
 
+    fun cancelCurrentAnalysis() {
+        currentJob?.cancel()
+        currentJob = null
+        _isAnalyzing.value = false
+        _progress.value = SeparationProgress("", 0f)
+        _errorMessage.value = "已取消解析"
+    }
+
     suspend fun analyzeMediaUri(uri: Uri, aiModelFile: File?): LiveAnalysisItem? = withContext(Dispatchers.IO) {
         if (_isAnalyzing.value) return@withContext null
+        currentJob = coroutineContext[Job]
         _isAnalyzing.value = true
         _errorMessage.value = null
+        _progress.value = SeparationProgress("正在准备读取所选媒体文件...", 0.02f)
+
         val mime = context.contentResolver.getType(uri).orEmpty()
-        val displayName = resolveDisplayName(uri)
+        val (displayName, fileSizeBytes) = resolveDisplayNameAndSize(uri)
         val isVideo = mime.startsWith("video/") || displayName.lowercase().let {
             it.endsWith(".mp4") || it.endsWith(".mov") || it.endsWith(".mkv") || it.endsWith(".3gp")
         }
         val title = displayName.substringBeforeLast('.').ifBlank { if (isVideo) "Live现场视频" else "音频扒唱" }
-        _progress.value = SeparationProgress(if (isVideo) "正在从视频抽取音轨..." else "正在读取音频文件...", 0.05f)
+        _progress.value = SeparationProgress(if (isVideo) "正在打开视频音轨..." else "正在读取音频文件...", 0.04f)
 
         val id = UUID.randomUUID().toString()
         val dir = itemDir(id)
@@ -214,24 +234,65 @@ class LiveAnalysisRepository(private val context: Context) {
         val staging = File(context.cacheDir, "live_in_$id.$ext")
 
         try {
-            context.contentResolver.openInputStream(uri)?.use { ins ->
-                FileOutputStream(staging).use { out -> ins.copyTo(out) }
-            } ?: error("无法读取所选媒体文件")
-
             val settings = AIExtensionSettings.current
-            val (analysis, profile) = SongSeparationService.analyzeLiveMediaForExtension(
-                sourceFile = staging,
-                itemId = id,
-                title = title,
-                originalOutWav = originalFile(id),
-                vocalsOutWav = vocalsFile(id),
-                accOutWav = accompanimentFile(id),
-                aiModelFile = aiModelFile,
-                useNeuralF0 = settings.enableNeuralF0
-            ) { p ->
-                _progress.value = p
+            var pairResult: Pair<ReferenceAnalysis, LiveVocalProfile>? = null
+
+            // 大视频优先零拷贝 ParcelFileDescriptor 直接抽音，避免把几百 MB 视频先完整复制到 cacheDir
+            if (isVideo) {
+                val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                if (pfd != null) {
+                    pairResult = runCatching {
+                        pfd.use { descriptor ->
+                            SongSeparationService.analyzeLiveMediaForExtension(
+                                sourceFile = null,
+                                sourceFd = descriptor.fileDescriptor,
+                                itemId = id,
+                                title = title,
+                                originalOutWav = originalFile(id),
+                                vocalsOutWav = vocalsFile(id),
+                                accOutWav = accompanimentFile(id),
+                                aiModelFile = aiModelFile,
+                                useNeuralF0 = settings.enableNeuralF0
+                            ) { p ->
+                                _progress.value = SeparationProgress(p.stage, 0.04f + p.fraction * 0.94f)
+                            }
+                        }
+                    }.getOrNull()
+                }
             }
 
+            // 音频或无法直读的云端视频：带实时字节进度的分块流拷贝（大文件也能清晰看到 MB/百分比进度）
+            if (pairResult == null) {
+                coroutineContext.ensureActive()
+                copyUriWithProgress(uri, staging, fileSizeBytes) { copiedBytes, totalBytes ->
+                    val frac = if (totalBytes > 0L) (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0.5f
+                    val mbDone = copiedBytes / (1024.0 * 1024.0)
+                    val label = if (totalBytes > 0L) {
+                        val mbTotal = totalBytes / (1024.0 * 1024.0)
+                        String.format("正在读取媒体文件 (%.1f / %.1f MB)...", mbDone, mbTotal)
+                    } else {
+                        String.format("正在读取媒体文件 (%.1f MB)...", mbDone)
+                    }
+                    _progress.value = SeparationProgress(label, 0.04f + frac * 0.14f)
+                }
+                coroutineContext.ensureActive()
+                pairResult = SongSeparationService.analyzeLiveMediaForExtension(
+                    sourceFile = staging,
+                    sourceFd = null,
+                    itemId = id,
+                    title = title,
+                    originalOutWav = originalFile(id),
+                    vocalsOutWav = vocalsFile(id),
+                    accOutWav = accompanimentFile(id),
+                    aiModelFile = aiModelFile,
+                    useNeuralF0 = settings.enableNeuralF0
+                ) { p ->
+                    _progress.value = SeparationProgress(p.stage, 0.18f + p.fraction * 0.80f)
+                }
+            }
+
+            coroutineContext.ensureActive()
+            val (analysis, profile) = pairResult
             analysisFile(id).writeText(gson.toJson(analysis))
             val item = LiveAnalysisItem(
                 id = id,
@@ -245,13 +306,44 @@ class LiveAnalysisRepository(private val context: Context) {
             persistIndex()
             _progress.value = SeparationProgress("✓ 扒唱分析完成", 1.0f)
             item
+        } catch (ce: CancellationException) {
+            runCatching { dir.deleteRecursively() }
+            throw ce
         } catch (t: Throwable) {
             runCatching { dir.deleteRecursively() }
             _errorMessage.value = "扒唱分析失败：${t.message ?: t.javaClass.simpleName}"
             null
         } finally {
             runCatching { staging.delete() }
+            currentJob = null
             _isAnalyzing.value = false
+        }
+    }
+
+    private suspend fun copyUriWithProgress(
+        uri: Uri,
+        dst: File,
+        totalBytes: Long,
+        onProgress: (Long, Long) -> Unit
+    ) {
+        val ins = context.contentResolver.openInputStream(uri) ?: error("无法读取所选媒体文件")
+        ins.use { input ->
+            FileOutputStream(dst).use { out ->
+                val buf = ByteArray(128 * 1024)
+                var copied = 0L
+                var lastEmit = 0L
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val r = input.read(buf)
+                    if (r <= 0) break
+                    out.write(buf, 0, r)
+                    copied += r
+                    if (copied - lastEmit >= 256 * 1024L || (totalBytes > 0 && copied >= totalBytes)) {
+                        lastEmit = copied
+                        onProgress(copied, totalBytes)
+                    }
+                }
+            }
         }
     }
 
@@ -264,11 +356,20 @@ class LiveAnalysisRepository(private val context: Context) {
         )
     }
 
-    private fun resolveDisplayName(uri: Uri): String {
-        return runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
+    private fun resolveDisplayNameAndSize(uri: Uri): Pair<String, Long> {
+        var name: String? = null
+        var size = -1L
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) name = c.getString(nameIdx)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+                }
             }
-        }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/') ?: "live_media"
+        }
+        val finalName = name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "live_media"
+        return finalName to size
     }
 }

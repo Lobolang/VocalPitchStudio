@@ -9,6 +9,12 @@ private enum LiveAudioTrackMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct MatchedReportNavigationPayload {
+    let report: VocalReport
+    let ref: ReferenceAnalysis
+    let userAudioOffsetSec: Double
+}
+
 /// 任意录音 / Live 视频「AI 拆音高 + 扒唱分析」详情页
 struct LiveAnalysisView: View {
     let item: LiveAnalysisItem
@@ -25,8 +31,19 @@ struct LiveAnalysisView: View {
     @State private var wasPlayingBeforeScrub: Bool = false
     @State private var timer: Timer?
 
+    // 关联曲库原曲 + 歌词/旋律智能段落匹配状态
     @State private var showMatchSongSheet: Bool = false
-    @State private var matchedReportPayload: (report: VocalReport, ref: ReferenceAnalysis)?
+    @State private var selectedSongForMatch: SongPackage?
+    @State private var selectedSongRef: ReferenceAnalysis?
+    @State private var isMatchingSegment: Bool = false
+    @State private var matchResult: LiveSegmentMatchResult?
+    @State private var activeCandidate: LiveSegmentCandidate?
+    @State private var segmentOnlyMode: Bool = true
+    @State private var applyDetectedKeyShift: Bool = false
+    @State private var lyricSearchQuery: String = ""
+    @State private var isEvaluatingMatch: Bool = false
+
+    @State private var matchedReportPayload: MatchedReportNavigationPayload?
     @State private var navigateToMatchedReport: Bool = false
 
     private var totalDur: Double {
@@ -172,21 +189,27 @@ struct LiveAnalysisView: View {
                         profileBox(title: "动态表现张力", value: String(format: "%.1f dB", item.profile.dynamicRangeDb), sub: "强弱声压跨度 (p95-p10)", tint: KTVTheme.neonGreen)
                     }
 
-                    // 4. 联动扩展：关联曲库原曲打 1000 分 + 导出纯人声/纯伴奏
+                    // 4. 联动扩展：关联曲库原曲打 1000 分（支持片段自动歌词/旋律匹配）+ 导出纯人声/纯伴奏
                     GlassCard {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("一键联动扩展")
                                 .font(.subheadline.bold())
 
                             Button {
+                                resetMatchSheetState()
                                 showMatchSongSheet = true
                             } label: {
-                                Label("关联曲库原曲生成六维唱功报告", systemImage: "target")
-                                    .font(.subheadline.bold())
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                                    .background(KTVTheme.accentGradient, in: RoundedRectangle(cornerRadius: 12))
-                                    .foregroundStyle(.white)
+                                VStack(spacing: 2) {
+                                    Label("关联曲库原曲生成六维唱功报告", systemImage: "target")
+                                        .font(.subheadline.bold())
+                                    Text("支持片段视频自动识词 + 旋律定位对应歌词段落打分")
+                                        .font(.caption2)
+                                        .foregroundStyle(.white.opacity(0.85))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(KTVTheme.accentGradient, in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.white)
                             }
                             .buttonStyle(.plain)
 
@@ -241,61 +264,448 @@ struct LiveAnalysisView: View {
                 VocalReportView(
                     report: payload.report,
                     reference: payload.ref,
-                    tempUserAudioURL: liveStore.vocalsURL(for: item.id)
+                    tempUserAudioURL: liveStore.vocalsURL(for: item.id),
+                    userAudioOffsetSec: payload.userAudioOffsetSec,
+                    isLiveSegmentReport: true
                 )
             }
         }
     }
 
+    // MARK: - 2 步智能关联曲库原曲 & 歌词段落匹配弹窗
+
     private var matchSongSheet: some View {
         NavigationStack {
             ZStack {
                 KTVTheme.backgroundGradient.ignoresSafeArea()
-                if library.songs.isEmpty {
-                    VStack(spacing: 12) {
-                        Text("离线曲库暂无原曲")
-                            .font(.headline)
-                        Text("请先在「曲库K歌」中导入原版歌曲，即可把这段现场/外录人声与原曲自动对齐打 1000 分。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 32)
-                    }
+                if let song = selectedSongForMatch, let songRef = selectedSongRef {
+                    segmentConfirmView(song: song, songRef: songRef)
                 } else {
-                    List(library.songs) { song in
-                        Button {
-                            if let ref = library.loadAnalysis(for: song.id),
-                               let rep = liveStore.scoreAgainstSong(item: item, reference: ref) {
-                                matchedReportPayload = (rep, ref)
-                                showMatchSongSheet = false
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                    navigateToMatchedReport = true
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(song.title).font(.subheadline.bold()).foregroundStyle(.white)
-                                    Text("\(song.artist) · \(formatClock(song.duration))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Text("对比打分 ›")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(KTVTheme.neonCyan)
-                            }
-                        }
-                        .listRowBackground(KTVTheme.cardBg)
-                    }
-                    .scrollContentBackground(.hidden)
+                    songPickerListView
                 }
             }
-            .navigationTitle("选择曲库原曲对比打分")
+            .navigationTitle(selectedSongForMatch == nil ? "选择曲库原曲" : "确认对应歌词段落")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if selectedSongForMatch != nil {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("‹ 换歌") {
+                            resetMatchSheetState()
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { showMatchSongSheet = false }
+                }
+            }
+        }
+    }
+
+    private var songPickerListView: some View {
+        Group {
+            if library.songs.isEmpty {
+                VStack(spacing: 12) {
+                    Text("离线曲库暂无原曲")
+                        .font(.headline)
+                    Text("请先在「曲库K歌」中导入原版歌曲，即可自动把这段现场/片段视频关联到对应歌词段落打 1000 分。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                }
+            } else {
+                List(library.songs) { song in
+                    Button {
+                        beginMatchingSong(song)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(song.title).font(.subheadline.bold()).foregroundStyle(.white)
+                                Text("\(song.artist) · \(formatClock(song.duration))\(song.hasLyrics ? " · 含歌词" : "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("智能匹配段落 ›")
+                                .font(.caption.bold())
+                                .foregroundStyle(KTVTheme.neonCyan)
+                        }
+                    }
+                    .listRowBackground(KTVTheme.cardBg)
+                }
+                .scrollContentBackground(.hidden)
+            }
+        }
+    }
+
+    private func segmentConfirmView(song: SongPackage, songRef: ReferenceAnalysis) -> some View {
+        VStack(spacing: 0) {
+            if isMatchingSegment {
+                VStack(spacing: 14) {
+                    Spacer()
+                    ProgressView()
+                        .scaleEffect(1.2)
+                        .tint(KTVTheme.neonCyan)
+                    Text("正在识别演唱歌词并匹配《\(song.title)》对应段落...")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                    Text("端侧自动结合语音识词 + 旋律轮廓精对齐（约 1~3 秒）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding()
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 11) {
+                        // 1. AI 匹配结果卡片
+                        if let cand = activeCandidate {
+                            GlassCard {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text("✨ \(cand.matchReason)")
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(KTVTheme.neonCyan.opacity(0.22), in: Capsule())
+                                            .foregroundStyle(KTVTheme.neonCyan)
+                                        Spacer()
+                                        if cand.combinedScore > 0 {
+                                            Text("匹配度 \(Int(cand.combinedScore.rounded()))%")
+                                                .font(.caption.bold().monospacedDigit())
+                                                .foregroundStyle(cand.combinedScore >= 65 ? KTVTheme.neonGreen : KTVTheme.neonAmber)
+                                        }
+                                    }
+
+                                    Text("《\(song.title)》第 \(cand.startPhraseIdx + 1)–\(cand.endPhraseIdx + 1) 句 · \(formatClock(cand.startTime))–\(formatClock(cand.endTime))")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.white)
+
+                                    if !cand.previewLyric.isEmpty {
+                                        Text("「\(cand.previewLyric)」")
+                                            .font(.caption)
+                                            .foregroundStyle(.white.opacity(0.85))
+                                            .lineLimit(2)
+                                    }
+
+                                    if let rec = matchResult?.recognizedLyrics, !rec.isEmpty {
+                                        Text("🎤 识别到片段歌词：\(String(rec.prefix(48)))")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color(red: 0.78, green: 0.65, blue: 1.0))
+                                            .lineLimit(2)
+                                    }
+
+                                    // 多候选段落快切（例如主歌一 vs 主歌二、副歌一 vs 副歌二）
+                                    if let cands = matchResult?.candidates, cands.count > 1 {
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            Text("相似重复段落候选（点击切换）")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                            ScrollView(.horizontal, showsIndicators: false) {
+                                                HStack(spacing: 7) {
+                                                    ForEach(Array(cands.enumerated()), id: \.element.id) { idx, c in
+                                                        let selected = (c.id == cand.id)
+                                                        Button {
+                                                            activeCandidate = c
+                                                        } label: {
+                                                            VStack(alignment: .leading, spacing: 1) {
+                                                                Text("候选\(idx + 1) · \(formatClock(c.startTime)) (\(Int(c.combinedScore.rounded()))%)")
+                                                                    .font(.caption2.bold().monospacedDigit())
+                                                                Text(c.previewLyric.prefix(10))
+                                                                    .font(.system(size: 10))
+                                                                    .lineLimit(1)
+                                                            }
+                                                            .padding(.horizontal, 9)
+                                                            .padding(.vertical, 5)
+                                                            .background(selected ? KTVTheme.neonCyan.opacity(0.26) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+                                                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(selected ? KTVTheme.neonCyan : Color.clear, lineWidth: 1))
+                                                            .foregroundStyle(selected ? KTVTheme.neonCyan : .white.opacity(0.85))
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. 片段模式 & 移调适配开关
+                        GlassCard {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Toggle(isOn: $segmentOnlyMode) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("片段打分模式（推荐）")
+                                            .font(.caption.bold())
+                                        Text("仅按所选歌词段落计算六维分，不因未唱全曲而扣完整度分")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .tint(KTVTheme.neonGreen)
+
+                                if let ks = activeCandidate?.keyShiftSemitones, abs(ks) >= 2 && abs(ks) <= 6 {
+                                    Divider().overlay(Color.white.opacity(0.1))
+                                    Toggle(isOn: $applyDetectedKeyShift) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("检测到相对原曲移调 \(ks > 0 ? "+\(ks)" : "\(ks)") Key")
+                                                .font(.caption.bold())
+                                                .foregroundStyle(KTVTheme.neonAmber)
+                                            Text("开启后按移调后的调性评估音准")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .tint(KTVTheme.neonAmber)
+                                }
+                            }
+                        }
+
+                        // 3. 歌词关键字快搜 + 逐句微调起止段落
+                        if !songRef.phrases.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("按歌词搜索或手动微调段落（点任意句设为起点）")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.secondary)
+
+                                HStack(spacing: 6) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    TextField("输入唱到的歌词（如“爱错”“重来”）快速定位", text: $lyricSearchQuery)
+                                        .font(.caption)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    if !lyricSearchQuery.isEmpty {
+                                        Button {
+                                            lyricSearchQuery = ""
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.16), lineWidth: 0.9))
+
+                                let searchHits = lyricSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? []
+                                    : LiveSegmentMatcher.searchPhrasesByKeyword(query: lyricSearchQuery, phrases: songRef.phrases)
+
+                                let displayIndices: [Int] = searchHits.isEmpty
+                                    ? Array(songRef.phrases.indices)
+                                    : searchHits.map(\.phraseIdx)
+
+                                if !lyricSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && searchHits.isEmpty {
+                                    Text("未搜到包含该歌词的段落，以下展示全部乐句")
+                                        .font(.caption2)
+                                        .foregroundStyle(KTVTheme.neonAmber)
+                                }
+
+                                LazyVStack(spacing: 6) {
+                                    ForEach(displayIndices, id: \.self) { idx in
+                                        let ph = songRef.phrases[idx]
+                                        let sIdx = activeCandidate?.startPhraseIdx ?? 0
+                                        let eIdx = activeCandidate?.endPhraseIdx ?? 0
+                                        let inRange = (idx >= sIdx && idx <= eIdx)
+                                        let isStart = (idx == sIdx)
+                                        let isEnd = (idx == eIdx)
+
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                selectManualStartPhrase(idx, songRef: songRef)
+                                            } label: {
+                                                HStack(spacing: 7) {
+                                                    Text(formatClock(ph.startTime))
+                                                        .font(.caption2.monospacedDigit())
+                                                        .foregroundStyle(inRange ? KTVTheme.neonCyan : .secondary)
+                                                        .frame(width: 36, alignment: .leading)
+                                                    Text(ph.lyric.isEmpty ? "第 \(ph.index + 1) 乐句" : "\(ph.index + 1). \(ph.lyric)")
+                                                        .font(.caption.weight(inRange ? .semibold : .regular))
+                                                        .foregroundStyle(inRange ? .white : .white.opacity(0.75))
+                                                        .lineLimit(1)
+                                                    Spacer()
+                                                    if isStart {
+                                                        Text("起")
+                                                            .font(.system(size: 10, weight: .bold))
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(KTVTheme.neonCyan.opacity(0.28), in: Capsule())
+                                                            .foregroundStyle(KTVTheme.neonCyan)
+                                                    }
+                                                    if isEnd {
+                                                        Text("止")
+                                                            .font(.system(size: 10, weight: .bold))
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(KTVTheme.neonPink.opacity(0.28), in: Capsule())
+                                                            .foregroundStyle(KTVTheme.neonPink)
+                                                    }
+                                                }
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            if idx >= sIdx && !isEnd {
+                                                Button("设为止") {
+                                                    selectManualEndPhrase(idx, songRef: songRef)
+                                                }
+                                                .font(.system(size: 10, weight: .bold))
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 3)
+                                                .background(Color.white.opacity(0.10), in: Capsule())
+                                                .foregroundStyle(.white.opacity(0.8))
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            inRange ? KTVTheme.neonCyan.opacity(0.14) : Color.white.opacity(0.04),
+                                            in: RoundedRectangle(cornerRadius: 10)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .stroke(inRange ? KTVTheme.neonCyan.opacity(0.55) : Color.white.opacity(0.07), lineWidth: 0.9)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding()
+                }
+
+                // 底部固定确认打分按钮
+                VStack(spacing: 0) {
+                    Divider().overlay(Color.white.opacity(0.12))
+                    Button {
+                        confirmAndScoreSegment(songRef: songRef)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isEvaluatingMatch {
+                                ProgressView().scaleEffect(0.8).tint(.white)
+                            }
+                            let countStr = activeCandidate.map { "第 \($0.startPhraseIdx + 1)–\($0.endPhraseIdx + 1) 句" } ?? ""
+                            Text(segmentOnlyMode
+                                 ? "🎯 按此段落 (\(countStr)) 生成六维唱功报告"
+                                 : "🎯 按全曲生成六维唱功报告")
+                                .font(.subheadline.bold())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(KTVTheme.accentGradient, in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isEvaluatingMatch)
+                    .padding(.horizontal)
+                    .padding(.vertical, 10)
+                    .background(Color(red: 0.06, green: 0.08, blue: 0.16))
+                }
+            }
+        }
+    }
+
+    private func resetMatchSheetState() {
+        selectedSongForMatch = nil
+        selectedSongRef = nil
+        isMatchingSegment = false
+        matchResult = nil
+        activeCandidate = nil
+        segmentOnlyMode = true
+        applyDetectedKeyShift = false
+        lyricSearchQuery = ""
+        isEvaluatingMatch = false
+    }
+
+    private func beginMatchingSong(_ song: SongPackage) {
+        guard let songRef = library.loadAnalysis(for: song.id),
+              let clipAna = analysis ?? liveStore.loadAnalysis(for: item.id) else { return }
+        selectedSongForMatch = song
+        selectedSongRef = songRef
+        isMatchingSegment = true
+        matchResult = nil
+        activeCandidate = nil
+        lyricSearchQuery = ""
+
+        let vocURL = liveStore.vocalsURL(for: item.id)
+        Task {
+            let res = await LiveSegmentMatcher.matchClipToSong(
+                clipAnalysis: clipAna,
+                clipVocalsURL: vocURL,
+                songReference: songRef,
+                enableSpeechRecognition: true
+            )
+            await MainActor.run {
+                matchResult = res
+                activeCandidate = res.candidates.first
+                segmentOnlyMode = res.isPartialClip
+                applyDetectedKeyShift = false
+                isMatchingSegment = false
+            }
+        }
+    }
+
+    private func selectManualStartPhrase(_ startIdx: Int, songRef: ReferenceAnalysis) {
+        guard let clipAna = analysis ?? liveStore.loadAnalysis(for: item.id) else { return }
+        let dur = matchResult?.clipActiveDuration ?? clipAna.duration
+        let estEnd = LiveSegmentMatcher.estimateEndPhraseIdx(
+            phrases: songRef.phrases,
+            startPhraseIdx: startIdx,
+            clipActiveDuration: dur
+        )
+        let aligned = LiveSegmentMatcher.alignClipToPhraseRange(
+            clipAnalysis: clipAna,
+            songReference: songRef,
+            startPhraseIdx: startIdx,
+            endPhraseIdx: estEnd
+        )
+        activeCandidate = aligned
+    }
+
+    private func selectManualEndPhrase(_ endIdx: Int, songRef: ReferenceAnalysis) {
+        guard let clipAna = analysis ?? liveStore.loadAnalysis(for: item.id),
+              let cur = activeCandidate else { return }
+        let aligned = LiveSegmentMatcher.alignClipToPhraseRange(
+            clipAnalysis: clipAna,
+            songReference: songRef,
+            startPhraseIdx: cur.startPhraseIdx,
+            endPhraseIdx: max(cur.startPhraseIdx, endIdx)
+        )
+        activeCandidate = aligned
+    }
+
+    private func confirmAndScoreSegment(songRef: ReferenceAnalysis) {
+        guard !isEvaluatingMatch,
+              let clipAna = analysis ?? liveStore.loadAnalysis(for: item.id) else { return }
+        isEvaluatingMatch = true
+        let cand = activeCandidate
+        let segOnly = segmentOnlyMode
+        let applyShift = applyDetectedKeyShift
+        Task.detached(priority: .userInitiated) {
+            let out = LiveSegmentMatcher.evaluateSegment(
+                clipAnalysis: clipAna,
+                songReference: songRef,
+                candidate: cand,
+                segmentOnlyMode: segOnly,
+                applyDetectedKeyShift: applyShift
+            )
+            await MainActor.run {
+                isEvaluatingMatch = false
+                matchedReportPayload = MatchedReportNavigationPayload(
+                    report: out.report,
+                    ref: out.reference,
+                    userAudioOffsetSec: out.userAudioOffsetSec
+                )
+                showMatchSongSheet = false
+                stopAudio()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    navigateToMatchedReport = true
                 }
             }
         }

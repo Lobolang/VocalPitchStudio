@@ -267,12 +267,21 @@ public final class CoreMLSeparationService: Sendable {
         aiModelURL: URL? = nil,
         onProgress: (@Sendable (SeparationProgress) -> Void)? = nil
     ) async throws -> ExtensionStemResult {
-        onProgress?(SeparationProgress(stage: "正在解码媒体音轨...", fraction: 0.10))
-        let (left, right, sampleRate) = try decodeAudioToStereoFloat(url: sourceURL)
+        try Task.checkCancellation()
+        onProgress?(SeparationProgress(stage: "正在解码媒体音轨...", fraction: 0.04))
+        let (left, right, sampleRate) = try decodeAudioToStereoFloat(url: sourceURL) { frac in
+            onProgress?(SeparationProgress(
+                stage: "正在从媒体抽取音轨 (\(Int(frac * 100))%)...",
+                fraction: 0.04 + frac * 0.16
+            ))
+        }
+        try Task.checkCancellation()
 
         if let origURL = originalOutURL {
+            onProgress?(SeparationProgress(stage: "正在保存原混音音轨...", fraction: 0.22))
             try writeStereoM4A(left: left, right: right, sampleRate: sampleRate, to: origURL)
         }
+        try Task.checkCancellation()
 
         let mdxModel = loadMdxCoreMLModel(explicitURL: aiModelURL)
         var separationMode = "dsp_fallback"
@@ -288,25 +297,38 @@ public final class CoreMLSeparationService: Sendable {
                 right: right,
                 model: model,
                 onProgress: { frac in
-                    onProgress?(SeparationProgress(stage: "Kim_Vocal_2 ANE 提纯分离人声中...", fraction: 0.25 + frac * 0.55))
+                    onProgress?(SeparationProgress(
+                        stage: "Kim_Vocal_2 ANE 分离人声 (\(Int(frac * 100))%)...",
+                        fraction: 0.25 + frac * 0.57
+                    ))
                 }
             ) {
+                try Task.checkCancellation()
                 (vocalL, vocalR, accL, accR) = aiResult
                 separationMode = "ai_mdx"
             } else {
+                try Task.checkCancellation()
                 (vocalL, vocalR, accL, accR) = try separateStereoSTFT(left: left, right: right, sampleRate: sampleRate, coreMLModel: nil) { frac in
-                    onProgress?(SeparationProgress(stage: "DSP 频域提纯分离中...", fraction: 0.25 + frac * 0.55))
+                    onProgress?(SeparationProgress(
+                        stage: "DSP 频域分离人声 (\(Int(frac * 100))%)...",
+                        fraction: 0.25 + frac * 0.57
+                    ))
                 }
             }
         } else {
             onProgress?(SeparationProgress(stage: "DSP 频域提纯分离中...", fraction: 0.25))
             (vocalL, vocalR, accL, accR) = try separateStereoSTFT(left: left, right: right, sampleRate: sampleRate, coreMLModel: nil) { frac in
-                onProgress?(SeparationProgress(stage: "DSP 频域提纯分离中...", fraction: 0.25 + frac * 0.55))
+                onProgress?(SeparationProgress(
+                    stage: "DSP 频域分离人声 (\(Int(frac * 100))%)...",
+                    fraction: 0.25 + frac * 0.57
+                ))
             }
         }
+        try Task.checkCancellation()
 
-        onProgress?(SeparationProgress(stage: "正在写入提纯人声与伴奏音轨...", fraction: 0.88))
+        onProgress?(SeparationProgress(stage: "正在写入提纯人声与伴奏音轨...", fraction: 0.86))
         try writeStereoM4A(left: vocalL, right: vocalR, sampleRate: sampleRate, to: vocalsOutURL)
+        onProgress?(SeparationProgress(stage: "正在写入纯伴奏音轨...", fraction: 0.93))
         try writeStereoM4A(left: accL, right: accR, sampleRate: sampleRate, to: accompanimentOutURL)
 
         let n = min(vocalL.count, accL.count)
@@ -357,7 +379,7 @@ public final class CoreMLSeparationService: Sendable {
             }
         )
 
-        onProgress?(SeparationProgress(stage: useNeuralF0 && SwiftF0Engine.shared.isAvailable ? "SwiftF0 神经音高提取中..." : "高精度人声音高提取中...", fraction: 0.80))
+        onProgress?(SeparationProgress(stage: useNeuralF0 && SwiftF0Engine.shared.isAvailable ? "SwiftF0 神经音高提取中..." : "高精度人声音高提取中...", fraction: 0.76))
         let f0Hop = max(1, Int((stem.sampleRate * 0.01).rounded()))
         let f0HopSec = Double(f0Hop) / stem.sampleRate
         let isAi = (stem.separationMode == "ai_mdx")
@@ -373,8 +395,15 @@ public final class CoreMLSeparationService: Sendable {
                 minFrequency: 72.0,
                 maxFrequency: 1200.0,
                 rmsDbThreshold: adaptiveRms,
-                confidenceThreshold: isAi ? 0.48 : 0.56
+                confidenceThreshold: isAi ? 0.48 : 0.56,
+                onProgress: { frac in
+                    onProgress?(SeparationProgress(
+                        stage: "SwiftF0 神经音高提取 (\(Int(frac * 100))%)...",
+                        fraction: 0.76 + frac * 0.16
+                    ))
+                }
            ) {
+            try Task.checkCancellation()
             frames = neural
             pitchEngineName = "SwiftF0 神经 F0"
         } else {
@@ -534,6 +563,7 @@ public final class CoreMLSeparationService: Sendable {
         var chunkStart = 0
         var stepIdx = 0
         while chunkStart < totalSamples {
+            if Task.isCancelled { return nil }
             // 1. 填充 center=True 窗口
             for i in 0..<chunkAudioLen {
                 let src = chunkStart - halfPad + i
@@ -703,24 +733,29 @@ public final class CoreMLSeparationService: Sendable {
         return nil
     }
 
-    /// 音频解码（自动剥离国内 FLAC 头部附加 ID3v2 标签，再优先 AVAudioFile 并回退 AVAssetReader）
-    private func decodeAudioToStereoFloat(url: URL) throws -> ([Float], [Float], Double) {
+    /// 音频解码（自动剥离国内 FLAC 头部附加 ID3v2 标签，再优先 AVAudioFile 并回退 AVAssetReader，支持进度回调与取消）
+    private func decodeAudioToStereoFloat(
+        url: URL,
+        onProgress: ((Double) -> Void)? = nil
+    ) throws -> ([Float], [Float], Double) {
         let (cleanURL, shouldDeleteClean) = prepareCleanFlacIfNeeded(url: url)
         defer {
             if shouldDeleteClean { try? FileManager.default.removeItem(at: cleanURL) }
         }
-        let videoExts: Set<String> = ["mp4", "mov", "m4v", "3gp", "avi"]
+        let videoExts: Set<String> = ["mp4", "mov", "m4v", "3gp", "avi", "mkv"]
         if !videoExts.contains(cleanURL.pathExtension.lowercased()),
            let fast = try? decodeWithAVAudioFile(url: cleanURL) {
+            onProgress?(1.0)
             return fast
         }
-        if let readerRes = try? decodeWithAVAssetReader(url: cleanURL) {
+        if let readerRes = try? decodeWithAVAssetReader(url: cleanURL, onProgress: onProgress) {
             return readerRes
         }
+        try Task.checkCancellation()
         throw NSError(
             domain: "VocalPitchStudio",
             code: -8,
-            userInfo: [NSLocalizedDescriptionKey: "无法解码该音频文件（如为 QQ/网易云加密格式请先转为标准 FLAC 或 MP3）"]
+            userInfo: [NSLocalizedDescriptionKey: "无法解码该媒体文件（如为加密音频或无音轨视频，请转为标准 MP4/MOV/MP3/FLAC）"]
         )
     }
 
@@ -795,11 +830,17 @@ public final class CoreMLSeparationService: Sendable {
         return (left, right, targetSampleRate)
     }
 
-    private func decodeWithAVAssetReader(url: URL) throws -> ([Float], [Float], Double) {
+    private func decodeWithAVAssetReader(
+        url: URL,
+        onProgress: ((Double) -> Void)? = nil
+    ) throws -> ([Float], [Float], Double) {
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .audio).first else {
             throw NSError(domain: "VocalPitchStudio", code: -5, userInfo: [NSLocalizedDescriptionKey: "未找到有效音频轨"])
         }
+        let durSec = CMTimeGetSeconds(asset.duration)
+        let knownDur = (durSec.isFinite && durSec > 0.1) ? durSec : 0.0
+
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -819,10 +860,17 @@ public final class CoreMLSeparationService: Sendable {
 
         var left: [Float] = []
         var right: [Float] = []
-        left.reserveCapacity(Int(targetSampleRate * 180))
-        right.reserveCapacity(Int(targetSampleRate * 180))
+        let estSec = knownDur > 0 ? min(600.0, knownDur + 2.0) : 180.0
+        left.reserveCapacity(Int(targetSampleRate * estSec))
+        right.reserveCapacity(Int(targetSampleRate * estSec))
 
+        var bufCounter = 0
+        var lastReportedFrac = -1.0
         while reader.status == .reading, let sampleBuffer = output.copyNextSampleBuffer() {
+            if Task.isCancelled {
+                reader.cancelReading()
+                throw CancellationError()
+            }
             guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
             var length = 0
             var dataPtr: UnsafeMutablePointer<Int8>?
@@ -836,10 +884,25 @@ public final class CoreMLSeparationService: Sendable {
                     right.append(fPtr[i * 2 + 1])
                 }
             }
+            bufCounter += 1
+            if let onProgress, bufCounter % 12 == 0 {
+                let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+                let frac: Double
+                if knownDur > 0, pts.isFinite {
+                    frac = max(0.0, min(0.99, pts / knownDur))
+                } else {
+                    frac = min(0.95, Double(left.count) / (targetSampleRate * 180.0))
+                }
+                if frac - lastReportedFrac >= 0.02 {
+                    lastReportedFrac = frac
+                    onProgress(frac)
+                }
+            }
         }
         guard !left.isEmpty else {
             throw NSError(domain: "VocalPitchStudio", code: -7, userInfo: [NSLocalizedDescriptionKey: "音频解码结果为空"])
         }
+        onProgress?(1.0)
         return (left, right, targetSampleRate)
     }
 
@@ -921,6 +984,7 @@ public final class CoreMLSeparationService: Sendable {
         // 按 CoreML 块大小 (256 帧 ≈ 2.97s) 分批处理，严格控制内存峰值
         var frameOffset = 0
         while frameOffset < numFrames {
+            try Task.checkCancellation()
             let chunkCount = min(coreMLChunkFrames, numFrames - frameOffset)
 
             // 暂存本块左右声道复数谱 (chunkCount * numBins)

@@ -27,6 +27,8 @@ struct VocalReportView: View {
     let report: VocalReport
     let reference: ReferenceAnalysis?
     let tempUserAudioURL: URL?
+    let userAudioOffsetSec: Double
+    let isLiveSegmentReport: Bool
 
     @Environment(SongLibraryStore.self) private var library
     @State private var selectedTab: ReportTab = .phraseCompare
@@ -64,6 +66,7 @@ struct VocalReportView: View {
     @State private var coachQuestionInput: String = ""
     @State private var isCoachLoading: Bool = false
     @State private var coachError: String?
+    @State private var copiedCoachMsgId: UUID?
 
     // v2.0 低调试验区：我的音色满分示范版（含 BGM 回放，默认折叠在报告底部）
     @State private var showTimbreLab: Bool = false
@@ -78,10 +81,18 @@ struct VocalReportView: View {
     private let warmOrange = Color(red: 0.99, green: 0.57, blue: 0.24)
     private let mixPurple = Color(red: 0.72, green: 0.45, blue: 0.98)
 
-    init(report: VocalReport, reference: ReferenceAnalysis?, tempUserAudioURL: URL? = nil) {
+    init(
+        report: VocalReport,
+        reference: ReferenceAnalysis?,
+        tempUserAudioURL: URL? = nil,
+        userAudioOffsetSec: Double = 0.0,
+        isLiveSegmentReport: Bool = false
+    ) {
         self.report = report
         self.reference = reference
         self.tempUserAudioURL = tempUserAudioURL
+        self.userAudioOffsetSec = userAudioOffsetSec
+        self.isLiveSegmentReport = isLiveSegmentReport
     }
 
     private var activeReport: VocalReport {
@@ -121,10 +132,19 @@ struct VocalReportView: View {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    private var minPlaybackTime: Double {
+        guard isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5 else { return 0.0 }
+        let firstPhrase = report.phrases.first?.startTime ?? max(0.0, userAudioOffsetSec)
+        return max(0.0, firstPhrase - 0.8)
+    }
+
     private var totalDuration: Double {
         let refDur = reference?.duration ?? 0
         let phraseDur = report.phrases.map(\.endTime).max() ?? 0
         let userDur = report.userFrames.last?.time ?? 0
+        if isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5 {
+            return max(minPlaybackTime + 1.0, max(refDur, max(phraseDur + 0.5, userDur)))
+        }
         let playerDur = max(origPlayer?.duration ?? 0, minePlayer?.duration ?? 0)
         return max(1.0, max(max(refDur, phraseDur), max(userDur, playerDur)))
     }
@@ -142,7 +162,7 @@ struct VocalReportView: View {
                     .padding(.horizontal)
                     .padding(.top, 6)
 
-                if extSettings.enableSpeakerPurifyExtension && rawUserAudioURL != nil && reference != nil {
+                if !isLiveSegmentReport && extSettings.enableSpeakerPurifyExtension && rawUserAudioURL != nil && reference != nil {
                     purifyExtensionBanner
                         .padding(.horizontal)
                 }
@@ -327,10 +347,10 @@ struct VocalReportView: View {
 
                         Slider(
                             value: Binding(
-                                get: { min(totalDuration, max(0, shownT)) },
+                                get: { min(totalDuration, max(minPlaybackTime, shownT)) },
                                 set: { val in scrubBarTime = val }
                             ),
-                            in: 0...totalDuration,
+                            in: minPlaybackTime...max(minPlaybackTime + 0.5, totalDuration),
                             onEditingChanged: { editing in
                                 if editing {
                                     wasPlayingBeforeScrub = isPlaying
@@ -426,7 +446,7 @@ struct VocalReportView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
-                if hasTempUserAudio {
+                if hasTempUserAudio && !isLiveSegmentReport {
                     let sz = library.reportAudioSizeLabel(for: report.id).map { " (\($0))" } ?? ""
                     Button {
                         showDeleteAudioAlert = true
@@ -780,6 +800,8 @@ struct VocalReportView: View {
 
                 // 5. 低调折叠的实验室入口（仅本次有临时干声时可生成，不喧宾夺主）
                 discreetTimbreLabSection
+
+                Spacer(minLength: 28)
             }
             .padding()
         }
@@ -969,43 +991,87 @@ struct VocalReportView: View {
                         .buttonStyle(.plain)
                     } else {
                         ForEach(coachMessages) { msg in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(msg.role == "assistant" ? "🎓 声乐私教" : "我")
-                                    .font(.caption2.bold())
-                                    .foregroundStyle(msg.role == "assistant" ? mixPurple : KTVTheme.neonCyan)
-                                Text(msg.content)
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.92))
-                                    .textSelection(.enabled)
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(msg.role == "assistant" ? "🎓 声乐私教" : "我")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(msg.role == "assistant" ? mixPurple : KTVTheme.neonCyan)
+                                    Spacer()
+                                    if msg.role == "assistant" {
+                                        Button {
+                                            #if canImport(UIKit)
+                                            UIPasteboard.general.string = msg.content
+                                            #endif
+                                            copiedCoachMsgId = msg.id
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: copiedCoachMsgId == msg.id ? "checkmark" : "doc.on.doc")
+                                                Text(copiedCoachMsgId == msg.id ? "已复制" : "复制")
+                                            }
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.white.opacity(0.08), in: Capsule())
+                                            .foregroundStyle(copiedCoachMsgId == msg.id ? KTVTheme.neonGreen : .secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+
+                                if msg.role == "assistant" {
+                                    AICoachMarkdownView(markdown: msg.content)
+                                } else {
+                                    Text(msg.content)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.white.opacity(0.94))
+                                        .lineSpacing(3)
+                                        .textSelection(.enabled)
+                                }
 
                                 if msg.role == "assistant" {
                                     let links = AIVocalCoachService.extractTimestampLinks(from: msg.content)
                                     if !links.isEmpty {
-                                        ScrollView(.horizontal, showsIndicators: false) {
-                                            HStack(spacing: 6) {
-                                                ForEach(links) { link in
-                                                    Button {
-                                                        jumpToCompareAndPlay(at: link.seconds)
-                                                    } label: {
-                                                        Label("▶ \(link.label)", systemImage: "play.circle.fill")
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Divider().overlay(Color.white.opacity(0.10))
+                                            Text("🎯 点击跳回音高对比回听")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                            ScrollView(.horizontal, showsIndicators: false) {
+                                                HStack(spacing: 7) {
+                                                    ForEach(links) { link in
+                                                        Button {
+                                                            jumpToCompareAndPlay(at: link.seconds)
+                                                        } label: {
+                                                            HStack(spacing: 4) {
+                                                                Image(systemName: "play.fill")
+                                                                    .font(.system(size: 9))
+                                                                Text(link.label)
+                                                            }
                                                             .font(.caption2.bold().monospacedDigit())
-                                                            .padding(.horizontal, 8)
-                                                            .padding(.vertical, 4)
-                                                            .background(KTVTheme.neonCyan.opacity(0.20), in: Capsule())
+                                                            .padding(.horizontal, 9)
+                                                            .padding(.vertical, 5)
+                                                            .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
+                                                            .overlay(Capsule().stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.8))
                                                             .foregroundStyle(KTVTheme.neonCyan)
+                                                        }
+                                                        .buttonStyle(.plain)
                                                     }
-                                                    .buttonStyle(.plain)
                                                 }
                                             }
                                         }
+                                        .padding(.top, 2)
                                     }
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
+                            .padding(12)
                             .background(
-                                (msg.role == "assistant" ? Color.black.opacity(0.32) : KTVTheme.neonCyan.opacity(0.10)),
-                                in: RoundedRectangle(cornerRadius: 11)
+                                (msg.role == "assistant" ? Color.black.opacity(0.36) : KTVTheme.neonCyan.opacity(0.12)),
+                                in: RoundedRectangle(cornerRadius: 12)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(msg.role == "assistant" ? mixPurple.opacity(0.22) : KTVTheme.neonCyan.opacity(0.25), lineWidth: 0.8)
                             )
                         }
 
@@ -1695,7 +1761,7 @@ struct VocalReportView: View {
         if isPlaying {
             pausePlayback()
         } else {
-            let startT = (playbackTime >= totalDuration - 0.25) ? 0.0 : playbackTime
+            let startT = (playbackTime >= totalDuration - 0.25) ? minPlaybackTime : max(minPlaybackTime, playbackTime)
             startPlayback(from: startT)
         }
     }
@@ -1710,13 +1776,13 @@ struct VocalReportView: View {
             audioMode = .original
         }
         applyMixVolumes()
-        let startT = max(0, targetTime - 0.25)
+        let startT = max(minPlaybackTime, targetTime - 0.25)
         focusedPhraseTime = startT
         seekTo(startT, autoPlay: canPlayAnyAudio)
     }
 
     private func seekTo(_ targetTime: Double, autoPlay: Bool) {
-        let clamped = max(0.0, min(max(0.0, totalDuration - 0.1), targetTime))
+        let clamped = max(minPlaybackTime, min(max(minPlaybackTime, totalDuration - 0.1), targetTime))
         playbackTime = clamped
         scrubBarTime = clamped
         if autoPlay && canPlayAnyAudio {
@@ -1763,9 +1829,12 @@ struct VocalReportView: View {
                     return
                 }
                 let rawT = p.currentTime
-                let refT = (p === minePlayer) ? (rawT - lagSec) : rawT
+                let refT = (p === minePlayer) ? (rawT + userAudioOffsetSec - lagSec) : rawT
                 if !isScrubbingBar {
-                    playbackTime = max(0.0, min(totalDuration, refT))
+                    playbackTime = max(minPlaybackTime, min(totalDuration, refT))
+                }
+                if (isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5) && playbackTime >= totalDuration - 0.08 {
+                    pausePlayback()
                 }
             }
         }
@@ -1786,20 +1855,34 @@ struct VocalReportView: View {
         if let op = origPlayer {
             op.currentTime = max(0, min(max(0, op.duration - 0.05), refTime))
         }
+        var mineExtraDelay = 0.0
+        var minePlayable = false
         if let mp = minePlayer {
-            let alignedMineT = max(0, min(max(0, mp.duration - 0.05), refTime + lagSec))
-            mp.currentTime = alignedMineT
+            let rawMineT = refTime - userAudioOffsetSec + lagSec
+            if rawMineT < 0 {
+                mp.currentTime = 0
+                mineExtraDelay = -rawMineT
+                minePlayable = true
+            } else if rawMineT < max(0, mp.duration - 0.05) {
+                mp.currentTime = rawMineT
+                minePlayable = true
+            } else {
+                mp.currentTime = max(0, mp.duration - 0.05)
+                minePlayable = false
+            }
         }
 
         if keepPlaying {
             let lead = 0.035
-            if let op = origPlayer, let mp = minePlayer {
+            if let op = origPlayer, let mp = minePlayer, minePlayable {
                 let startAt = op.deviceCurrentTime + lead
                 op.play(atTime: startAt)
-                mp.play(atTime: startAt)
+                mp.play(atTime: startAt + mineExtraDelay)
             } else {
                 origPlayer?.play()
-                minePlayer?.play()
+                if minePlayable {
+                    minePlayer?.play()
+                }
             }
         }
     }

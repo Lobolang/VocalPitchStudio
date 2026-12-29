@@ -76,7 +76,8 @@ object SwiftF0OnnxEngine {
         minFrequency: Double = 72.0,
         maxFrequency: Double = 1200.0,
         rmsDbThreshold: Double = -50.0,
-        confidenceThreshold: Double = 0.50
+        confidenceThreshold: Double = 0.50,
+        onProgress: ((Float) -> Unit)? = null
     ): List<PitchFrame>? {
         if (!isAvailable || !wavFile.exists() || wavFile.length() <= 44L) return null
         val (mono, sr) = readWavToMonoFloat(wavFile) ?: return null
@@ -87,7 +88,8 @@ object SwiftF0OnnxEngine {
             minFrequency = minFrequency,
             maxFrequency = maxFrequency,
             rmsDbThreshold = rmsDbThreshold,
-            confidenceThreshold = confidenceThreshold
+            confidenceThreshold = confidenceThreshold,
+            onProgress = onProgress
         )
     }
 
@@ -98,7 +100,8 @@ object SwiftF0OnnxEngine {
         minFrequency: Double = 72.0,
         maxFrequency: Double = 1200.0,
         rmsDbThreshold: Double = -50.0,
-        confidenceThreshold: Double = 0.50
+        confidenceThreshold: Double = 0.50,
+        onProgress: ((Float) -> Unit)? = null
     ): List<PitchFrame>? {
         val session = getOrCreateSession() ?: return null
         if (monoSamples.isEmpty() || sampleRate <= 1000 || hopSamples <= 0) return null
@@ -106,7 +109,12 @@ object SwiftF0OnnxEngine {
         val sig16k = resampleTo16k(monoSamples, sampleRate)
         if (sig16k.isEmpty()) return null
 
-        val (rawPitch, rawConf) = runFullSignal(session, sig16k, minFrequency.toFloat(), maxFrequency.toFloat()) ?: return null
+        val (rawPitch, rawConf) = runFullSignal(
+            session,
+            sig16k,
+            minFrequency.toFloat(),
+            maxFrequency.toFloat()
+        ) { frac -> onProgress?.invoke(frac * 0.88f) } ?: return null
         if (rawPitch.isEmpty()) return null
 
         val totalOutFrames = max(1, (monoSamples.size + hopSamples - 1) / hopSamples)
@@ -157,6 +165,7 @@ object SwiftF0OnnxEngine {
                 )
             }
         }
+        onProgress?.invoke(1.0f)
         return result
     }
 
@@ -164,7 +173,8 @@ object SwiftF0OnnxEngine {
         session: OrtSession,
         sig: FloatArray,
         fmin: Float,
-        fmax: Float
+        fmax: Float,
+        onProgress: ((Float) -> Unit)? = null
     ): Pair<DoubleArray, FloatArray>? {
         val env = OrtEnvironment.getEnvironment()
         val totalFrames = max(1, sig.size / HOP_SAMPLES)
@@ -238,6 +248,7 @@ object SwiftF0OnnxEngine {
                             }
                         }
                         start = end
+                        onProgress?.invoke((start.toFloat() / max(1, totalFrames).toFloat()).coerceIn(0f, 1f))
                     }
                 }
             }

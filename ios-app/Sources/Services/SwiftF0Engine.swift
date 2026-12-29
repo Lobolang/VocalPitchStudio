@@ -164,14 +164,21 @@ public final class SwiftF0Engine: @unchecked Sendable {
         minFrequency: Double = 72.0,
         maxFrequency: Double = 1200.0,
         rmsDbThreshold: Double = -50.0,
-        confidenceThreshold: Double = 0.50
+        confidenceThreshold: Double = 0.50,
+        onProgress: ((Double) -> Void)? = nil
     ) -> [PitchFrame]? {
         guard let weights, !monoSamples.isEmpty, sampleRate > 1000, hopSize > 0 else { return nil }
 
         let sig16k = resampleTo16k(monoSamples, sourceSampleRate: sampleRate)
         guard !sig16k.isEmpty else { return nil }
 
-        let (rawPitch, rawConf) = runFullSignal(sig16k, weights: weights, fmin: Float(minFrequency), fmax: Float(maxFrequency))
+        let (rawPitch, rawConf) = runFullSignal(
+            sig16k,
+            weights: weights,
+            fmin: Float(minFrequency),
+            fmax: Float(maxFrequency),
+            onProgress: { frac in onProgress?(frac * 0.85) }
+        )
         guard !rawPitch.isEmpty else { return nil }
 
         // 映射到标准 hopSize (10ms) PitchFrame，并计算每帧真实 RMS dB 与 2–6kHz 咬字清晰度
@@ -223,12 +230,19 @@ public final class SwiftF0Engine: @unchecked Sendable {
                 ))
             }
         }
+        onProgress?(1.0)
         return frames
     }
 
     // MARK: - Core Neural Inference
 
-    private func runFullSignal(_ sig: [Float], weights: ModelWeights, fmin: Float, fmax: Float) -> ([Float], [Float]) {
+    private func runFullSignal(
+        _ sig: [Float],
+        weights: ModelWeights,
+        fmin: Float,
+        fmax: Float,
+        onProgress: ((Double) -> Void)? = nil
+    ) -> ([Float], [Float]) {
         let totalFrames = max(1, sig.count / Self.hopSamples)
         var allPitch = [Float](repeating: 0, count: totalFrames)
         var allConf = [Float](repeating: 0, count: totalFrames)
@@ -279,6 +293,8 @@ public final class SwiftF0Engine: @unchecked Sendable {
                 }
             }
             start = end
+            onProgress?(min(1.0, Double(start) / Double(max(1, totalFrames))))
+            if Task.isCancelled { break }
         }
 
         return (allPitch, allConf)

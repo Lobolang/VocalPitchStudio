@@ -77,7 +77,9 @@ class MainActivity : ComponentActivity() {
 private data class ActiveReportState(
     val report: VocalReport,
     val reference: ReferenceAnalysis?,
-    val tempWavFile: File?
+    val tempWavFile: File?,
+    val userAudioOffsetSec: Double = 0.0,
+    val isLiveSegmentReport: Boolean = false
 )
 
 @Composable
@@ -125,6 +127,8 @@ private fun VocalAssistantApp(
             reference = state.reference,
             repo = repo,
             tempUserWavFile = state.tempWavFile,
+            userAudioOffsetSec = state.userAudioOffsetSec,
+            isLiveSegmentReport = state.isLiveSegmentReport,
             onBack = { activeReport = null }
         )
         return
@@ -137,9 +141,15 @@ private fun VocalAssistantApp(
             liveRepo = liveRepo,
             songRepo = repo,
             onBack = { activeLiveItem = null },
-            onOpenMatchedReport = { rep, ref, vocalsFile ->
+            onOpenMatchedReport = { rep, ref, vocalsFile, audioOffsetSec ->
                 activeLiveItem = null
-                activeReport = ActiveReportState(rep, ref, vocalsFile)
+                activeReport = ActiveReportState(
+                    report = rep,
+                    reference = ref,
+                    tempWavFile = vocalsFile,
+                    userAudioOffsetSec = audioOffsetSec,
+                    isLiveSegmentReport = true
+                )
             }
         )
         return

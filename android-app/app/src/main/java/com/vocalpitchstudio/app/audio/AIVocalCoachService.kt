@@ -14,6 +14,9 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 data class AICoachMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -32,15 +35,21 @@ data class AICoachTimestampLink(
  */
 object AIVocalCoachService {
     private val gson = Gson()
-    private val tsRegex = Regex("""\[?(\d{1,2}):(\d{2})(?:\s*([^\]]{0,10}))?\]?""")
+    private val clockRegex = Regex("""\[?(\d{1,2}):(\d{2})(?:\s*(第\s*\d+\s*句))?\]?""")
+    private val secBracketRegex = Regex("""\[(\d{1,4}(?:\.\d+)?)\s*(?:s|秒)?(?:\s*[-–]\s*\d{1,4}(?:\.\d+)?s?)?(?:\s*(第\s*\d+\s*句))?\]""")
 
     private val systemPrompt = """
-        你是一位拥有 15 年流行声乐教学经验的 1 对 1 声乐私教。用户刚唱完一首歌，系统附带了完整的实测声学诊断数据（1000分制六维得分、分音区音分偏差、节奏抢拖拍、气息掉高、吐字明亮度、颤音滑音次数以及得分最低的逐句时间区间与歌词）。
+        你是一位拥有 15 年流行声乐教学经验的 1 对 1 声乐私教。用户刚唱完一首歌，系统附带了实测声学诊断数据（1000分制六维得分、分音区音分偏差、节奏抢拖拍、气息掉高、吐字明亮度、颤音滑音次数以及得分最低的逐句时刻与歌词）。
         请严格基于实测数据给出专业、具体、说人话、可直接照做的复盘指导，不要空泛客套。
-        首次点评请按以下 3 段简洁输出（总字数控制在 320~480 字）：
-        1. **本场核心短板定位**：点出具体哪几个音区或哪 2~3 句问题最大，凡是提到具体乐句请务必使用 `[mm:ss 第X句]` 格式（例如 `[02:46 第19句]`），方便用户一键点击跳回音高图回听。
-        2. **发声原因拆解**：结合音区偏差/尾音掉高/抢拍/动态数据，用通俗声乐原理分析为什么会这样（如换声点硬拉、气口不足、起音慢等）。
-        3. **3 分钟针对性练法**：给出 2~3 条立即可执行的练习步骤（可结合本软件的扒唱 A-B 循环、降 Key、0.85x 慢放或母音练习）。
+
+        排版与表达硬性要求：
+        1. 直接使用以下 3 个二级标题组织内容（不要再写一级 `#` 标题，也不要写 `---` 分割线）：
+           ## 1. 本场核心短板定位
+           ## 2. 发声原因拆解
+           ## 3. 3 分钟针对性练法
+        2. 说人话：严禁直接照搬英文/日志缩写（如 `other>150c`、`rawMed`、`sc35`、`userDyn`、`P85 R91`、`B0`），请全部转成自然中文声乐表达（如“音高偏低 41 音分”、“强弱跨度 9.8 dB”、“气息偏弱”）。
+        3. 凡提到具体乐句，必须严格写成 `[mm:ss 第X句]` 格式（例如 `[03:04 第33句]`），禁止写原始秒数（如 `184.2`），也禁止用反引号包裹时间标签，方便用户一键点击跳回音高图回听。
+        4. 每段用 2~3 条简洁列表（`- **关键词**：具体说明` 或 `1. **步骤名**：操作方法`），总字数控制在 300~450 字。
     """.trimIndent()
 
     fun normalizedEndpoint(baseUrl: String): String {
@@ -62,17 +71,49 @@ object AIVocalCoachService {
         "✓ 连接成功（${ms}ms · ${reply.take(16)}）"
     }
 
+    fun formatClock(seconds: Double): String {
+        val s = max(0, seconds.roundToInt())
+        return String.format("%02d:%02d", s / 60, s % 60)
+    }
+
+    fun buildCoachInputLog(report: VocalReport, reference: ReferenceAnalysis?): String {
+        var base = VocalScoringEngine.buildDebugDiagnosticLog(report, reference)
+        val worst = report.phrases.sortedBy { it.score }.take(8)
+        if (worst.isNotEmpty()) {
+            val table = buildString {
+                append("\n\n--- 待改进乐句 mm:ss 时刻表（引用时请直接使用方括号内格式）---")
+                for (p in worst) {
+                    val clock = formatClock(p.startTime)
+                    val lyr = if (p.lyric.isBlank()) "(无歌词)" else p.lyric
+                    val rhythmDir = when {
+                        p.onsetOffsetMs > 80 -> "拖拍"
+                        p.onsetOffsetMs < -80 -> "抢拍"
+                        else -> "节拍稳"
+                    }
+                    append(
+                        String.format(
+                            "\n[%s 第%d句] 得分 %.0f | 音准偏差 %+.0f¢ | %s %+.0fms | 歌词：%s",
+                            clock, p.phraseIndex + 1, p.score, p.signedCentBias, rhythmDir, p.onsetOffsetMs, lyr
+                        )
+                    )
+                }
+            }
+            base += table
+        }
+        return base
+    }
+
     suspend fun generateInitialReview(
         report: VocalReport,
         reference: ReferenceAnalysis?,
         config: AIExtensionSnapshot
     ): String = withContext(Dispatchers.IO) {
-        val logText = VocalScoringEngine.buildDebugDiagnosticLog(report, reference)
-        val userContent = "这是我刚唱完的实测声学诊断数据，请给我 1 对 1 声乐私教复盘点评（提到具体句子请务必标出 `[mm:ss 第X句]`）：\n\n$logText"
+        val logText = buildCoachInputLog(report, reference)
+        val userContent = "这是我刚唱完的实测声学诊断数据，请给我 1 对 1 声乐私教复盘点评（提到具体句子请务必标出 `[mm:ss 第X句]`，不要使用原始秒数和英文日志缩写）：\n\n$logText"
         sendChat(
             messages = listOf("system" to systemPrompt, "user" to userContent),
             config = config,
-            maxTokens = 900
+            maxTokens = 950
         )
     }
 
@@ -83,14 +124,14 @@ object AIVocalCoachService {
         question: String,
         config: AIExtensionSnapshot
     ): String = withContext(Dispatchers.IO) {
-        val logText = VocalScoringEngine.buildDebugDiagnosticLog(report, reference)
+        val logText = buildCoachInputLog(report, reference)
         val msgs = mutableListOf(
             "system" to systemPrompt,
             "user" to "本场实测声学诊断数据如下：\n$logText"
         )
         history.takeLast(8).forEach { msgs.add(it.role to it.content) }
         msgs.add("user" to question)
-        sendChat(messages = msgs, config = config, maxTokens = 700)
+        sendChat(messages = msgs, config = config, maxTokens = 750)
     }
 
     private fun sendChat(
@@ -151,19 +192,46 @@ object AIVocalCoachService {
     }
 
     fun extractTimestampLinks(text: String): List<AICoachTimestampLink> {
-        val result = mutableListOf<AICoachTimestampLink>()
-        val seen = HashSet<Int>()
-        for (m in tsRegex.findAll(text)) {
+        data class RawHit(val location: Int, val seconds: Double, val label: String)
+
+        val hits = ArrayList<RawHit>()
+        for (m in clockRegex.findAll(text)) {
             val mm = m.groupValues[1].toIntOrNull() ?: continue
             val ss = m.groupValues[2].toIntOrNull() ?: continue
-            if (ss >= 60 || mm >= 30) continue
-            val total = mm * 60 + ss
-            if (!seen.add(total)) continue
-            val extraRaw = m.groupValues.getOrNull(3)?.trim().orEmpty()
+            if (ss >= 60 || mm >= 40) continue
+            val total = (mm * 60 + ss).toDouble()
+            val extraRaw = m.groupValues.getOrNull(3).orEmpty().replace(" ", "")
             val clock = String.format("%02d:%02d", mm, ss)
             val label = if (extraRaw.isNotEmpty()) "$clock $extraRaw" else clock
-            result.add(AICoachTimestampLink("${total}_${result.size}", label, total.toDouble()))
-            if (result.size >= 6) break
+            hits.add(RawHit(m.range.first, total, label))
+        }
+
+        for (m in secBracketRegex.findAll(text)) {
+            val secToken = m.groupValues[1]
+            val fullMatch = m.value
+            val hasMarker = secToken.contains(".") || fullMatch.contains("s") || fullMatch.contains("秒") || fullMatch.contains("第")
+            if (!hasMarker) continue
+            val secVal = secToken.toDoubleOrNull() ?: continue
+            if (secVal < 0.0 || secVal > 1800.0) continue
+            val extraRaw = m.groupValues.getOrNull(2).orEmpty().replace(" ", "")
+            val clock = formatClock(secVal)
+            val label = if (extraRaw.isNotEmpty()) "$clock $extraRaw" else clock
+            hits.add(RawHit(m.range.first, secVal, label))
+        }
+
+        hits.sortBy { it.location }
+
+        val result = ArrayList<AICoachTimestampLink>()
+        for (hit in hits) {
+            val dupIdx = result.indexOfFirst { abs(it.seconds - hit.seconds) < 2.0 }
+            if (dupIdx >= 0) {
+                if (!result[dupIdx].label.contains("第") && hit.label.contains("第")) {
+                    result[dupIdx] = AICoachTimestampLink(result[dupIdx].id, hit.label, hit.seconds)
+                }
+                continue
+            }
+            result.add(AICoachTimestampLink("${hit.seconds.roundToInt()}_${result.size}", hit.label, hit.seconds))
+            if (result.size >= 8) break
         }
         return result
     }
