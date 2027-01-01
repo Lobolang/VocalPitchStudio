@@ -506,4 +506,73 @@ class VocalScoringEngineTest {
         val hits = com.vocalpitchstudio.app.audio.LiveSegmentMatcher.searchPhrasesByKeyword("原谅的错", songPhrases)
         assertEquals(1, hits.firstOrNull()?.first)
     }
+
+    @Test
+    fun testV242ABSegmentSlicingAndSungRangeDetection() {
+        val hop = 0.01
+        val songDur = 40.0
+        val totalN = (songDur / hop).toInt()
+        data class Sp(val s: Double, val e: Double, val m: Double, val lyr: String)
+        val spans = listOf(
+            Sp(2.0, 9.0, 62.0, "第一段主歌"),
+            Sp(11.0, 18.0, 65.0, "第二段主歌"),
+            Sp(20.0, 27.0, 69.0, "高潮副歌A-B精练"),
+            Sp(29.0, 36.0, 67.0, "尾声收尾")
+        )
+        val songFrames = ArrayList<PitchFrame>(totalN)
+        for (i in 0 until totalN) {
+            val t = i * hop
+            val sp = spans.firstOrNull { t in it.s..it.e }
+            if (sp != null) {
+                songFrames.add(PitchFrame(t, PitchMath.midiToFreq(sp.m), sp.m, 0.96, -16.0, true, 0.72))
+            } else {
+                songFrames.add(PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false))
+            }
+        }
+        val songPhrases = spans.mapIndexed { idx, sp ->
+            val sub = songFrames.filter { it.time in sp.s..sp.e }
+            com.vocalpitchstudio.app.model.VocalPhrase(idx, sp.s, sp.e, sp.lyr, SongSeparationService.quantizeNotes(sub, hop))
+        }
+        val songRef = ReferenceAnalysis("ab-test-song", "测试精练曲", songDur, 44100, hop, 92.0, "C Major", "ai_mdx", songFrames, songPhrases)
+
+        val abUserFrames = (2000..2700).map { i ->
+            val t = i * hop
+            val m = 69.0 + 0.06
+            PitchFrame(t, PitchMath.midiToFreq(m), m, 0.95, -16.0, true, 0.72)
+        }
+
+        val fullRep = VocalScoringEngine.evaluatePerformance(songRef, abUserFrames)
+        assertTrue("Expected full score < 500 for 1/4 song, got ${fullRep.totalScore1000}", fullRep.totalScore1000 < 500)
+
+        val (abRep, slicedRef) = VocalScoringEngine.evaluateSegmentPerformance(
+            reference = songRef,
+            userFrames = abUserFrames,
+            startTime = 19.8,
+            endTime = 27.2,
+            label = "A-B",
+            userAudioOffsetSec = 19.8,
+            recordedPlaybackRate = 0.75
+        )
+        assertTrue(abRep.isSegmentReport)
+        assertTrue("Expected A-B score >= 850, got ${abRep.totalScore1000}", abRep.totalScore1000 >= 850)
+        assertTrue(abRep.dimensions.completeness >= 90.0)
+        assertEquals(1, abRep.phrases.size)
+        assertEquals("高潮副歌A-B精练", abRep.phrases.first().lyric)
+        assertEquals(19.8, abRep.userAudioOffsetSec ?: 0.0, 0.01)
+        assertEquals(0.75, abRep.recordedPlaybackRate ?: 0.0, 0.01)
+        assertEquals(1, slicedRef.phrases.size)
+        assertTrue(abRep.title.contains("A-B"))
+
+        val halfSlice = VocalScoringEngine.sliceReference(songRef, 22.0, 25.0, "A-B")
+        assertEquals(1, halfSlice.phrases.size)
+        assertEquals(22.0, halfSlice.phrases[0].startTime, 0.05)
+        assertEquals(25.0, halfSlice.phrases[0].endTime, 0.05)
+
+        val sung = VocalScoringEngine.detectSungRange(songRef, abUserFrames)
+        assertTrue(sung != null)
+        assertEquals(1, sung!!.sungPhraseCount)
+        assertEquals(4, sung.totalPhraseCount)
+        assertEquals(3, sung.firstPhraseNumber)
+        assertEquals(3, sung.lastPhraseNumber)
+    }
 }

@@ -636,4 +636,93 @@ final class VocalScoringEngineTests: XCTestCase {
         let hits = LiveSegmentMatcher.searchPhrasesByKeyword(query: "原谅的错", phrases: songPhrases)
         XCTAssertEqual(hits.first?.phraseIdx, 1)
     }
+
+    func testV242ABSegmentSlicingAndSungRangeDetection() throws {
+        let hop = 0.01
+        let songDur = 40.0
+        let totalN = Int(songDur / hop)
+        var songFrames: [PitchFrame] = []
+        let spans: [(Double, Double, Double, String)] = [
+            (2.0, 9.0, 62.0, "第一段主歌"),
+            (11.0, 18.0, 65.0, "第二段主歌"),
+            (20.0, 27.0, 69.0, "高潮副歌A-B精练"),
+            (29.0, 36.0, 67.0, "尾声收尾")
+        ]
+        for i in 0..<totalN {
+            let t = Double(i) * hop
+            if let sp = spans.first(where: { t >= $0.0 && t <= $0.1 }) {
+                songFrames.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(sp.2), midi: sp.2, confidence: 0.96, rmsDb: -16.0, isVoiced: true, articulationClarity: 0.72))
+            } else {
+                songFrames.append(PitchFrame(time: t, frequency: 0, midi: 0, confidence: 0, rmsDb: -80.0, isVoiced: false))
+            }
+        }
+        let songPhrases = spans.enumerated().map { idx, sp in
+            let sub = songFrames.filter { $0.time >= sp.0 && $0.time <= sp.1 }
+            return VocalPhrase(index: idx, startTime: sp.0, endTime: sp.1, lyric: sp.3, notes: CoreMLSeparationService.quantizeNotes(in: sub, hopSeconds: hop))
+        }
+        let songRef = ReferenceAnalysis(
+            songId: "ab-test-song",
+            title: "测试精练曲",
+            duration: songDur,
+            sampleRate: 44100,
+            hopSeconds: hop,
+            estimatedBpm: 92,
+            estimatedKey: "C Major",
+            separationMode: "ai_mdx",
+            frames: songFrames,
+            phrases: songPhrases
+        )
+
+        // 用户仅在扒唱模式唱了第 3 句 A–B 段 (20..27s)
+        var abUserFrames: [PitchFrame] = []
+        for i in 2000...2700 {
+            let t = Double(i) * hop
+            let m = 69.0 + 0.06
+            abUserFrames.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(m), midi: m, confidence: 0.95, rmsDb: -16.0, isVoiced: true, articulationClarity: 0.72))
+        }
+
+        // 1. 整首打分会被完整度惩罚拖低，而 A–B 段独立分析必须公正给高分且不扣未唱完分
+        let fullRep = VocalScoringEngine.evaluatePerformance(reference: songRef, userFrames: abUserFrames)
+        XCTAssertLessThan(fullRep.totalScore1000, 500, "整曲打分应因只唱 1/4 而偏低")
+
+        let (abRep, slicedRef) = VocalScoringEngine.evaluateSegmentPerformance(
+            reference: songRef,
+            userFrames: abUserFrames,
+            startTime: 19.8,
+            endTime: 27.2,
+            label: "A-B",
+            userAudioOffsetSec: 19.8,
+            recordedPlaybackRate: 0.75
+        )
+        XCTAssertTrue(abRep.isSegmentReport)
+        XCTAssertGreaterThanOrEqual(abRep.totalScore1000, 850, "A–B 独立分析不应受未唱段落惩罚，实测 \(abRep.totalScore1000)")
+        XCTAssertGreaterThanOrEqual(abRep.dimensions.completeness, 90.0)
+        XCTAssertEqual(abRep.phrases.count, 1)
+        XCTAssertEqual(abRep.phrases.first?.lyric, "高潮副歌A-B精练")
+        XCTAssertEqual(abRep.userAudioOffsetSec ?? 0, 19.8, accuracy: 0.01)
+        XCTAssertEqual(abRep.recordedPlaybackRate ?? 0, 0.75, accuracy: 0.01)
+        XCTAssertEqual(slicedRef.phrases.count, 1)
+        XCTAssertTrue(abRep.title.contains("A-B"))
+
+        // 2. 验证 A–B 框选切入单个长句内部时自动裁切乐句起止边界
+        let halfSlice = VocalScoringEngine.sliceReference(reference: songRef, startTime: 22.0, endTime: 25.0, label: "A-B")
+        XCTAssertEqual(halfSlice.phrases.count, 1)
+        XCTAssertEqual(halfSlice.phrases[0].startTime, 22.0, accuracy: 0.05)
+        XCTAssertEqual(halfSlice.phrases[0].endTime, 25.0, accuracy: 0.05)
+
+        // 3. 验证正常模式提前结束时的已唱段落自动检测
+        let sung = try XCTUnwrap(VocalScoringEngine.detectSungRange(reference: songRef, userFrames: abUserFrames))
+        XCTAssertEqual(sung.sungPhraseCount, 1)
+        XCTAssertEqual(sung.totalPhraseCount, 4)
+        XCTAssertEqual(sung.firstPhraseNumber, 3)
+        XCTAssertEqual(sung.lastPhraseNumber, 3)
+
+        // 4. 验证新增片段元数据序列化与反序列化完整保留
+        let enc = JSONEncoder()
+        let data = try enc.encode(abRep)
+        let decoded = try JSONDecoder().decode(VocalReport.self, from: data)
+        XCTAssertTrue(decoded.isSegmentReport)
+        XCTAssertEqual(decoded.userAudioOffsetSec ?? 0, 19.8, accuracy: 0.01)
+        XCTAssertEqual(decoded.recordedPlaybackRate ?? 0, 0.75, accuracy: 0.01)
+    }
 }

@@ -40,6 +40,21 @@ public enum AudioRoutingMode: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+/// 单次跟唱或 A–B 扒唱的采集快照（包含音高帧、对应干声文件、歌曲起点偏移与录制倍速）
+public struct RecordedTakeSnapshot: Sendable {
+    public let frames: [PitchFrame]
+    public let audioURL: URL?
+    public let startTimeSec: Double
+    public let playbackRate: Double
+
+    public init(frames: [PitchFrame], audioURL: URL?, startTimeSec: Double, playbackRate: Double) {
+        self.frames = frames
+        self.audioURL = audioURL
+        self.startTimeSec = startTimeSec
+        self.playbackRate = playbackRate
+    }
+}
+
 /// 统一低延迟音频引擎（v1.3 加固版）：
 /// 1. 自由练声仪模式：10ms 实时 MPM 音高识别 + 写入系统临时缓存供“当次即时回放”（不永久保存，清空/新录/退出即物理删除）；
 /// 2. KTV 跟唱模式：修复外放路由到听筒导致声音太小的问题、修复调度时钟过期偶发卡住进度条的问题；
@@ -135,6 +150,25 @@ public final class AudioEngineManager {
     private var pausedAccumulatedSec: Double = 0.0
     private var pauseBeganDate: Date?
     private var onPitchFrameCallback: ((PitchFrame) -> Void)?
+
+    // v2.4.2 扒唱 A–B 分遍双缓冲录音与最新完整遍快照（循环回跳 A 点不丢上一遍完整成绩与干声）
+    @ObservationIgnored private var primaryReviewAudioURL: URL?
+    @ObservationIgnored private var altReviewAudioURL: URL?
+    @ObservationIgnored private var activeAudioSlot: Int = 0
+    @ObservationIgnored private var currentTakeStartTime: Double = 0.0
+    @ObservationIgnored private var currentTakePlaybackRate: Double = 1.0
+    @ObservationIgnored private var lastCompletedABFrames: [PitchFrame] = []
+    @ObservationIgnored private var lastCompletedABAudioURL: URL?
+    @ObservationIgnored private var lastCompletedABStartTime: Double = 0.0
+    @ObservationIgnored private var lastCompletedABRate: Double = 1.0
+
+    private var activeTakeAudioURL: URL? {
+        activeAudioSlot == 0 ? primaryReviewAudioURL : altReviewAudioURL
+    }
+
+    public func currentRecordedFramesSnapshot() -> [PitchFrame] {
+        recordedFrames
+    }
 
     public init() {
         refreshAutoRoutingMode()
@@ -240,18 +274,25 @@ public final class AudioEngineManager {
     }
 
     public func setABLoop(a: Double, b: Double, enabled: Bool) {
-        let dur = max(1.0, songDuration)
+        let dur = max(1.0, songDuration > 0 ? songDuration : max(b, 8.0))
         let clampedA = max(0.0, min(dur - 0.8, a))
         let clampedB = max(clampedA + 0.8, min(dur, b))
+        let changed = abs(loopPointA - clampedA) > 0.15 || abs(loopPointB - clampedB) > 0.15 || isABLoopEnabled != enabled
         loopPointA = clampedA
         loopPointB = clampedB
         isABLoopEnabled = enabled
-        loopIterationCount = 1
+        if changed {
+            loopIterationCount = 1
+            lastCompletedABFrames.removeAll(keepingCapacity: true)
+            lastCompletedABAudioURL = nil
+        }
     }
 
     public func clearABLoop() {
         isABLoopEnabled = false
         loopIterationCount = 1
+        lastCompletedABFrames.removeAll(keepingCapacity: true)
+        lastCompletedABAudioURL = nil
     }
 
     /// 自动检测当前是否连接了有线/蓝牙耳机（无耳机外放时自动建议启用硬件 AEC 防串音，避免录到手机伴奏误算分）
@@ -487,11 +528,12 @@ public final class AudioEngineManager {
         try engine.start()
     }
 
-    // MARK: - 2. KTV 跟唱模式（v2.0.6 蓝牙耳机 -10868 根治 + 3级路由容错）
+    // MARK: - 2. KTV 跟唱模式（v2.0.6 蓝牙耳机 -10868 根治 + 3级路由容错 + v2.4.2 任意起点/A-B起点开唱）
     public func startSingAlong(
         accompanimentURL: URL,
         vocalGuideURL: URL?,
         tempRecordingURL: URL?,
+        initialStartTime: Double = 0.0,
         onFrame: ((PitchFrame) -> Void)? = nil
     ) async {
         stopLiveRecordingPlayback()
@@ -512,14 +554,26 @@ public final class AudioEngineManager {
                 self.vocalGuideFile = nil
             }
 
-            lastFrameTimestamp = -1.0
+            let clampedStart = max(0.0, min(max(0.0, songDuration - 0.25), initialStartTime))
+            lastFrameTimestamp = clampedStart - 0.01
             ringBuffer.removeAll(keepingCapacity: true)
             ringHead = 0
             livePitchHistory.removeAll(keepingCapacity: true)
             recordedFrames.removeAll(keepingCapacity: true)
+            lastCompletedABFrames.removeAll(keepingCapacity: true)
+            lastCompletedABAudioURL = nil
+            primaryReviewAudioURL = tempRecordingURL
+            altReviewAudioURL = tempRecordingURL.map { u in
+                u.deletingPathExtension().appendingPathExtension("alt.m4a")
+            }
+            if let alt = altReviewAudioURL { try? FileManager.default.removeItem(at: alt) }
+            activeAudioSlot = 0
+            currentTakeStartTime = clampedStart
+            currentTakePlaybackRate = Double(playbackRate)
+
             totalCapturedSamples = 0
-            currentTime = 0
-            seekOffsetSec = 0
+            currentTime = clampedStart
+            seekOffsetSec = clampedStart
             pausedAccumulatedSec = 0
             pauseBeganDate = nil
             isPaused = false
@@ -555,9 +609,24 @@ public final class AudioEngineManager {
 
             accompanimentPlayer.stop()
             vocalGuidePlayer.stop()
-            accompanimentPlayer.scheduleFile(accFile, at: nil, completionHandler: nil)
-            if let vFile = vocalGuideFile {
-                vocalGuidePlayer.scheduleFile(vFile, at: nil, completionHandler: nil)
+            if clampedStart > 0.05 {
+                let accRate = accFile.processingFormat.sampleRate
+                let accStartFrame = AVAudioFramePosition(clampedStart * accRate)
+                let accRem = max(1, accFile.length - accStartFrame)
+                accompanimentPlayer.scheduleSegment(accFile, startingFrame: accStartFrame, frameCount: AVAudioFrameCount(accRem), at: nil, completionHandler: nil)
+                if let vFile = vocalGuideFile {
+                    let vRate = vFile.processingFormat.sampleRate
+                    let vStartFrame = AVAudioFramePosition(clampedStart * vRate)
+                    let vRem = max(1, vFile.length - vStartFrame)
+                    if vStartFrame < vFile.length {
+                        vocalGuidePlayer.scheduleSegment(vFile, startingFrame: vStartFrame, frameCount: AVAudioFrameCount(vRem), at: nil, completionHandler: nil)
+                    }
+                }
+            } else {
+                accompanimentPlayer.scheduleFile(accFile, at: nil, completionHandler: nil)
+                if let vFile = vocalGuideFile {
+                    vocalGuidePlayer.scheduleFile(vFile, at: nil, completionHandler: nil)
+                }
             }
 
             // 直接安全起播，不再使用易在 Apple Silicon 过期的裸 mach_absolute_time 偏移
@@ -600,10 +669,10 @@ public final class AudioEngineManager {
         }
     }
 
-    /// KTV 跟唱实时拖动进度条 / 音高卷帘横滑跳转（双轨严格同步，回退时自动清理后续音高轨避免折返杂线）
-    public func seekSingAlong(to targetSeconds: Double) {
+    /// KTV 跟唱实时拖动进度条 / 音高卷帘横滑跳转（双轨严格同步，回退时自动清理后续音高轨避免折返杂线；支持重开当前遍录音）
+    public func seekSingAlong(to targetSeconds: Double, resetAudioTake: Bool = false) {
         guard isPlayingSong, let accFile = accompanimentFile else {
-            currentTime = max(0, min(songDuration, targetSeconds))
+            currentTime = max(0, min(songDuration > 0 ? songDuration : max(targetSeconds, 1.0), targetSeconds))
             return
         }
         let prevTime = currentTime
@@ -613,6 +682,12 @@ public final class AudioEngineManager {
         pauseFlag.set(true)
         accompanimentPlayer.stop()
         vocalGuidePlayer.stop()
+
+        if resetAudioTake, let writer = tempReviewWriter, let curURL = activeTakeAudioURL {
+            writer.rotate(to: curURL)
+            currentTakeStartTime = clamped
+            currentTakePlaybackRate = Double(playbackRate)
+        }
 
         let accRate = accFile.processingFormat.sampleRate
         let accStartFrame = AVAudioFramePosition(max(0.0, clamped * accRate))
@@ -721,6 +796,61 @@ public final class AudioEngineManager {
         return recordedFrames
     }
 
+    /// 停止采集并智能选择最佳单遍（在 A–B 扒唱刚循环回 A 点时自动保留上一遍完整唱段与纯净干声！）
+    public func stopAndCollectTake(preferABRange: (Double, Double)? = nil) -> RecordedTakeSnapshot {
+        let curAudioURL = activeTakeAudioURL
+        let curStart = currentTakeStartTime
+        let curRate = currentTakePlaybackRate
+        let prevFrames = lastCompletedABFrames
+        let prevAudioURL = lastCompletedABAudioURL
+        let prevStart = lastCompletedABStartTime
+        let prevRate = lastCompletedABRate
+
+        let curFrames = stop()
+
+        if let (a, b) = preferABRange {
+            let span = max(0.8, b - a)
+            let curInRange = curFrames.filter { $0.time >= a - 0.35 && $0.time <= b + 0.35 }
+            let curVoiced = curInRange.filter { $0.isVoiced && $0.midi > 0 }
+            let curCovered = (curInRange.last?.time ?? a) - (curInRange.first?.time ?? a)
+
+            let prevInRange = prevFrames.filter { $0.time >= a - 0.35 && $0.time <= b + 0.35 }
+            let prevVoiced = prevInRange.filter { $0.isVoiced && $0.midi > 0 }
+
+            let shouldUsePrev = !prevVoiced.isEmpty && (curCovered < span * 0.42 || curVoiced.count < 12) && prevVoiced.count > curVoiced.count
+            if shouldUsePrev {
+                if let unused = curAudioURL, unused != prevAudioURL {
+                    try? FileManager.default.removeItem(at: unused)
+                }
+                return RecordedTakeSnapshot(
+                    frames: prevInRange,
+                    audioURL: prevAudioURL,
+                    startTimeSec: prevStart,
+                    playbackRate: prevRate
+                )
+            }
+            if let unused = prevAudioURL, unused != curAudioURL {
+                try? FileManager.default.removeItem(at: unused)
+            }
+            return RecordedTakeSnapshot(
+                frames: curInRange.isEmpty ? curFrames : curInRange,
+                audioURL: curAudioURL,
+                startTimeSec: curStart,
+                playbackRate: curRate
+            )
+        }
+
+        if let unused = prevAudioURL, unused != curAudioURL {
+            try? FileManager.default.removeItem(at: unused)
+        }
+        return RecordedTakeSnapshot(
+            frames: curFrames,
+            audioURL: curAudioURL,
+            startTimeSec: curStart,
+            playbackRate: curRate
+        )
+    }
+
     public func clearPitchHistory() {
         deleteLiveTempRecording()
         livePitchHistory.removeAll(keepingCapacity: false)
@@ -771,7 +901,8 @@ public final class AudioEngineManager {
         // 计算本次回调需要切出的帧数，批量处理后一次性更新 @Observable，避免单次回调触发多次 SwiftUI 重绘造成卡顿！
         let numFrames = (available - frameSize) / hopSize + 1
         let hopDuration = Double(hopSize) / sampleRate
-        let anchorTime = isPlayingSong ? max(0.0, currentTime - ioLatency) : 0.0
+        let songHopDuration = hopDuration * Double(max(0.5, playbackRate))
+        let anchorTime = isPlayingSong ? max(0.0, currentTime - ioLatency * Double(max(0.5, playbackRate))) : 0.0
 
         var batch: [PitchFrame] = []
         batch.reserveCapacity(numFrames)
@@ -783,7 +914,7 @@ public final class AudioEngineManager {
 
             let rawTime: Double
             if isPlayingSong {
-                let candidate = max(0.0, anchorTime - Double(numFrames - 1 - idx) * hopDuration)
+                let candidate = max(0.0, anchorTime - Double(numFrames - 1 - idx) * songHopDuration)
                 rawTime = max(lastFrameTimestamp + 0.004, candidate)
             } else {
                 rawTime = Double(totalCapturedSamples) / sampleRate
@@ -867,15 +998,39 @@ public final class AudioEngineManager {
                     self.currentTime = max(0, min(self.songDuration, elapsed))
                 }
 
-                // v2.0 扒唱 A–B 区间自动无缝循环回跳
+                // v2.0 扒唱 A–B 区间自动无缝循环回跳（v2.4.2 同步保存本遍完整帧与双缓冲干声）
                 if self.isABLoopEnabled && self.loopPointB > self.loopPointA + 0.6 {
                     if self.currentTime >= self.loopPointB - 0.04 {
+                        self.captureCompletedABPassAndRotateAudio()
                         self.loopIterationCount += 1
-                        self.seekSingAlong(to: self.loopPointA)
+                        self.seekSingAlong(to: self.loopPointA, resetAudioTake: false)
                     }
                 }
             }
         }
+    }
+
+    private func captureCompletedABPassAndRotateAudio() {
+        let a = loopPointA
+        let b = loopPointB
+        let passFrames = recordedFrames.filter { $0.time >= a - 0.40 && $0.time <= b + 0.40 }
+        let voicedCount = passFrames.filter { $0.isVoiced && $0.midi > 0 }.count
+        if voicedCount >= 6 {
+            lastCompletedABFrames = passFrames
+            lastCompletedABAudioURL = activeTakeAudioURL
+            lastCompletedABStartTime = currentTakeStartTime
+            lastCompletedABRate = currentTakePlaybackRate
+            // 切换到另一块音频缓冲文件，确保上一遍完整干声安全封存不被覆写
+            if primaryReviewAudioURL != nil && altReviewAudioURL != nil {
+                activeAudioSlot = 1 - activeAudioSlot
+            }
+        }
+        if let writer = tempReviewWriter, let nextURL = activeTakeAudioURL {
+            pauseFlag.set(true)
+            writer.rotate(to: nextURL)
+        }
+        currentTakeStartTime = a
+        currentTakePlaybackRate = Double(playbackRate)
     }
 }
 
@@ -926,16 +1081,25 @@ private final class AtomicPauseFlag: @unchecked Sendable {
     }
 }
 
-/// 按首帧真实硬件 PCM 格式懒创建临时 AAC 干声文件（完美适配蓝牙 16kHz / 44.1kHz / 本机 48kHz）
+/// 按首帧真实硬件 PCM 格式懒创建临时 AAC 干声文件（完美适配蓝牙 16kHz / 44.1kHz / 本机 48kHz，支持 A–B 遍间无锁感切换）
 private final class AtomicAudioFileWriter: @unchecked Sendable {
     private let lock = NSLock()
-    private let url: URL
+    private var url: URL
     private var file: AVAudioFile?
     private var failed = false
 
     init(url: URL) {
         self.url = url
         try? FileManager.default.removeItem(at: url)
+    }
+
+    func rotate(to newURL: URL) {
+        lock.lock()
+        file = nil
+        url = newURL
+        failed = false
+        try? FileManager.default.removeItem(at: newURL)
+        lock.unlock()
     }
 
     func write(_ buffer: AVAudioPCMBuffer) {

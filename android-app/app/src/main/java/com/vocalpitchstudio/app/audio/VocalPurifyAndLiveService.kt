@@ -106,10 +106,20 @@ object VocalPurifyService {
             val pitchEngineLabel = if (neuralFrames != null) "SwiftF0 神经 F0" else "SWIPE+MPM"
 
             onProgress(SeparationProgress("正在重算高精六维唱功报告...", 0.92f))
+            val audioOffset = originalReport.userAudioOffsetSec ?: 0.0
+            val alignedFrames = if (kotlin.math.abs(audioOffset) > 0.01) {
+                frames.map { it.copy(time = it.time + audioOffset) }
+            } else frames
+
             val refined = VocalScoringEngine.evaluatePerformance(
                 reference = reference,
-                userFrames = frames,
+                userFrames = alignedFrames,
                 config = ScoringConfig(allowOctaveShift = true, keyTransposeSemitones = 0.0)
+            ).copy(
+                segmentStartTime = originalReport.segmentStartTime,
+                segmentEndTime = originalReport.segmentEndTime,
+                userAudioOffsetSec = originalReport.userAudioOffsetSec,
+                recordedPlaybackRate = originalReport.recordedPlaybackRate
             )
             val result = PurifiedReviewResult(
                 reportId = originalReport.id,

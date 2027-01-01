@@ -294,6 +294,10 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
     public var userFrames: [PitchFrame]
     public var userRecordingFilename: String?
     public var diagnostics: PerformanceDiagnostics?
+    public var segmentStartTime: Double?
+    public var segmentEndTime: Double?
+    public var userAudioOffsetSec: Double?
+    public var recordedPlaybackRate: Double?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -318,6 +322,10 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
         case userFrames = "user_frames"
         case userRecordingFilename = "user_recording_filename"
         case diagnostics
+        case segmentStartTime = "segment_start_time"
+        case segmentEndTime = "segment_end_time"
+        case userAudioOffsetSec = "user_audio_offset_sec"
+        case recordedPlaybackRate = "recorded_playback_rate"
     }
 
     public init(
@@ -342,7 +350,11 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
         weakSpots: [PhraseEvaluation],
         userFrames: [PitchFrame] = [],
         userRecordingFilename: String? = nil,
-        diagnostics: PerformanceDiagnostics? = nil
+        diagnostics: PerformanceDiagnostics? = nil,
+        segmentStartTime: Double? = nil,
+        segmentEndTime: Double? = nil,
+        userAudioOffsetSec: Double? = nil,
+        recordedPlaybackRate: Double? = nil
     ) {
         self.id = id
         self.songId = songId
@@ -366,6 +378,15 @@ public struct VocalReport: Codable, Identifiable, Sendable, Hashable {
         self.userFrames = userFrames
         self.userRecordingFilename = userRecordingFilename
         self.diagnostics = diagnostics
+        self.segmentStartTime = segmentStartTime
+        self.segmentEndTime = segmentEndTime
+        self.userAudioOffsetSec = userAudioOffsetSec
+        self.recordedPlaybackRate = recordedPlaybackRate
+    }
+
+    /// 是否为片段 / 扒唱 A–B 局部评分报告
+    public var isSegmentReport: Bool {
+        segmentStartTime != nil && segmentEndTime != nil
     }
 
     /// 1000 分制综合总分（0–1000，与六维加权实得分完全对齐）

@@ -36,6 +36,9 @@ struct SingStudioView: View {
     @State private var comboCount: Int = 0
     @State private var tempReviewAudioURL: URL?
     @State private var finishedReport: VocalReport?
+    @State private var finishedReference: ReferenceAnalysis?
+    @State private var showPartialChoiceAlert: Bool = false
+    @State private var pendingSungRange: (startTime: Double, endTime: Double, firstPhraseNumber: Int, lastPhraseNumber: Int, sungPhraseCount: Int, totalPhraseCount: Int)?
     @State private var isDraggingSlider: Bool = false
     @State private var sliderTime: Double = 0.0
     @State private var wasPlayingBeforeScrub: Bool = false
@@ -187,7 +190,26 @@ struct SingStudioView: View {
                     checkPhraseCompletion(at: newTime)
                 }
                 if !audio.isABLoopEnabled && audio.isPlayingSong && audio.songDuration > 1.0 && newTime >= audio.songDuration - 0.15 {
-                    finishAndGenerateReport()
+                    finishAndGenerateFullReport()
+                }
+            }
+            .alert("未唱完全曲，选择分析范围", isPresented: $showPartialChoiceAlert) {
+                if let range = pendingSungRange {
+                    Button("🎯 仅分析已唱段落（推荐）") {
+                        finishAndGenerateSegmentReport(startTime: range.startTime, endTime: range.endTime, label: "片段", preferABRange: nil)
+                    }
+                }
+                Button("📊 按整首歌结算") {
+                    finishAndGenerateFullReport()
+                }
+                Button("继续唱", role: .cancel) {
+                    if audio.isPlayingSong && audio.isPaused {
+                        audio.resumeSingAlong()
+                    }
+                }
+            } message: {
+                if let range = pendingSungRange {
+                    Text("检测到你已唱第 \(range.firstPhraseNumber)–\(range.lastPhraseNumber) 句（\(formatTime(range.startTime))–\(formatTime(range.endTime))，共 \(range.sungPhraseCount)/\(range.totalPhraseCount) 句）。选择「仅分析已唱段落」将不扣未唱完的完整度分。")
                 }
             }
             .fullScreenCover(isPresented: $showFullscreenRoll) {
@@ -217,7 +239,7 @@ struct SingStudioView: View {
             .navigationDestination(item: $finishedReport) { report in
                 VocalReportView(
                     report: report,
-                    reference: analysis,
+                    reference: finishedReference ?? analysis,
                     tempUserAudioURL: tempReviewAudioURL
                 )
             }
@@ -677,7 +699,7 @@ struct SingStudioView: View {
                         lockCurrentPhraseForAB()
                     }
                     studyPill("↺ 重听A", active: false, tint: KTVTheme.neonAmber) {
-                        performSeek(to: pointA)
+                        performSeek(to: pointA, resetAudioTake: true)
                     }
                 }
 
@@ -757,6 +779,12 @@ struct SingStudioView: View {
             audio.playbackRate = 0.75
         }
         syncABLoopToEngine()
+        if !audio.isPlayingSong {
+            sliderTime = pointA
+            audio.currentTime = pointA
+        } else {
+            performSeek(to: pointA, resetAudioTake: true)
+        }
     }
 
     private func applyStudyAudioPreset(_ preset: String) {
@@ -793,8 +821,13 @@ struct SingStudioView: View {
             pointB = min(totalDur, pointA + 6.0)
         }
         syncABLoopToEngine()
-        if autoSeek && audio.isPlayingSong {
-            performSeek(to: pointA)
+        if autoSeek {
+            if audio.isPlayingSong {
+                performSeek(to: pointA, resetAudioTake: true)
+            } else {
+                sliderTime = pointA
+                audio.currentTime = pointA
+            }
         }
     }
 
@@ -946,7 +979,7 @@ struct SingStudioView: View {
                 Button {
                     startSinging()
                 } label: {
-                    Label("开始跟唱打分", systemImage: "mic.fill")
+                    Label(isStudyMode ? "开始扒唱 A-B 段" : "开始跟唱打分", systemImage: isStudyMode ? "repeat.circle.fill" : "mic.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
@@ -979,11 +1012,11 @@ struct SingStudioView: View {
                 }
                 .frame(maxWidth: 130)
 
-                // 完成并生成 6 维唱功报告
+                // 完成并生成 6 维唱功报告（扒唱模式直接单独分析 A-B 段；正常模式未唱完可自选仅分析已唱段落）
                 Button {
-                    finishAndGenerateReport()
+                    handleFinishButtonTap()
                 } label: {
-                    Label("完成打分", systemImage: "sparkles")
+                    Label(isStudyMode ? "分析 A-B 段" : "完成打分", systemImage: "sparkles")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
@@ -1000,19 +1033,30 @@ struct SingStudioView: View {
         livePhraseRating = nil
         comboCount = 0
 
-        // 清理旧临时缓存并准备本次临时复盘干声路径（退出报告即销毁，不永久保存）
+        // 清理旧临时缓存并准备本次临时复盘干声路径
         library.deleteTemporaryReviewFile(at: tempReviewAudioURL)
         let tmpURL = library.temporaryReviewURL(takeId: UUID().uuidString)
         tempReviewAudioURL = tmpURL
 
         let accURL = library.accompanimentURL(for: song.id)
         let vocURL = library.vocalsURL(for: song.id)
+        let totalDur = max(1.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+        let startAt: Double
+        if isStudyMode {
+            startAt = pointA
+            syncABLoopToEngine()
+        } else if audio.currentTime > 0.5 && audio.currentTime < totalDur - 2.0 {
+            startAt = audio.currentTime
+        } else {
+            startAt = 0.0
+        }
 
         Task {
             await audio.startSingAlong(
                 accompanimentURL: accURL,
                 vocalGuideURL: vocURL,
-                tempRecordingURL: tmpURL
+                tempRecordingURL: tmpURL,
+                initialStartTime: startAt
             )
         }
     }
@@ -1025,19 +1069,19 @@ struct SingStudioView: View {
     }
 
     private func finishKtvScrub(to targetSeconds: Double) {
-        performSeek(to: targetSeconds)
+        performSeek(to: targetSeconds, resetAudioTake: isStudyMode)
         if wasPlayingBeforeScrub && audio.isPlayingSong && audio.isPaused {
             audio.resumeSingAlong()
         }
         wasPlayingBeforeScrub = false
     }
 
-    private func performSeek(to targetSeconds: Double) {
+    private func performSeek(to targetSeconds: Double, resetAudioTake: Bool = false) {
         let dur = max(1.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
         let clamped = max(0.0, min(dur - 0.15, targetSeconds))
         sliderTime = clamped
         if audio.isPlayingSong {
-            audio.seekSingAlong(to: clamped)
+            audio.seekSingAlong(to: clamped, resetAudioTake: resetAudioTake)
         } else {
             audio.currentTime = clamped
         }
@@ -1120,7 +1164,7 @@ struct SingStudioView: View {
                             audio.playbackRate = next
                         }
                         studyPill("🎯 锁当前句", active: false, tint: KTVTheme.neonCyan) { lockCurrentPhraseForAB() }
-                        studyPill("↺ 重听A", active: false, tint: KTVTheme.neonAmber) { performSeek(to: pointA) }
+                        studyPill("↺ 重听A", active: false, tint: KTVTheme.neonAmber) { performSeek(to: pointA, resetAudioTake: true) }
                     }
                     .padding(.horizontal, 14)
                 }
@@ -1141,7 +1185,18 @@ struct SingStudioView: View {
                     ForEach(Array(lrc.lines.enumerated()), id: \.offset) { _, line in
                         if !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Button {
-                                performSeek(to: max(0.0, line.time - 0.3))
+                                let target = max(0.0, line.time - 0.3)
+                                if isStudyMode {
+                                    let totalDur = max(2.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+                                    pointA = target
+                                    if let ph = analysis?.phrases.first(where: { $0.endTime > line.time + 0.3 }) {
+                                        pointB = min(totalDur, max(pointA + 2.0, ph.endTime + 0.3))
+                                    } else {
+                                        pointB = min(totalDur, pointA + 8.0)
+                                    }
+                                    syncABLoopToEngine()
+                                }
+                                performSeek(to: target, resetAudioTake: isStudyMode)
                                 showLyricJumpSheet = false
                             } label: {
                                 HStack {
@@ -1158,7 +1213,14 @@ struct SingStudioView: View {
                 } else if let phrases = analysis?.phrases {
                     ForEach(phrases) { ph in
                         Button {
-                            performSeek(to: max(0.0, ph.startTime - 0.3))
+                            let target = max(0.0, ph.startTime - 0.3)
+                            if isStudyMode {
+                                let totalDur = max(2.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
+                                pointA = target
+                                pointB = min(totalDur, max(pointA + 1.5, ph.endTime + 0.3))
+                                syncABLoopToEngine()
+                            }
+                            performSeek(to: target, resetAudioTake: isStudyMode)
                             showLyricJumpSheet = false
                         } label: {
                             HStack {
@@ -1206,8 +1268,65 @@ struct SingStudioView: View {
         }
     }
 
-    private func finishAndGenerateReport() {
-        let recordedFrames = audio.stop()
+    private func handleFinishButtonTap() {
+        showFullscreenRoll = false
+        guard let ref = analysis else { return }
+        if isStudyMode {
+            // 扒唱精练模式：直接独立分析当前 A–B 区间（不扣曲外完整度分）
+            finishAndGenerateSegmentReport(startTime: pointA, endTime: pointB, label: "A-B", preferABRange: (pointA, pointB))
+            return
+        }
+        // 正常跟唱模式：若提前点结束且仅唱了部分乐句（<82%），弹出自选「仅分析已唱段落」或「按整首结算」
+        let curFrames = audio.currentRecordedFramesSnapshot()
+        if let sung = VocalScoringEngine.detectSungRange(reference: ref, userFrames: curFrames),
+           sung.totalPhraseCount >= 3,
+           Double(sung.sungPhraseCount) / Double(sung.totalPhraseCount) < 0.82 {
+            audio.pauseSingAlong()
+            pendingSungRange = sung
+            showPartialChoiceAlert = true
+            return
+        }
+        finishAndGenerateFullReport()
+    }
+
+    private func finishAndGenerateSegmentReport(
+        startTime: Double,
+        endTime: Double,
+        label: String,
+        preferABRange: (Double, Double)?
+    ) {
+        let take = audio.stopAndCollectTake(preferABRange: preferABRange)
+        guard let ref = analysis else { return }
+
+        let config = ScoringConfig(
+            allowOctaveShift: allowOctaveShift,
+            keyTransposeSemitones: Double(audio.pitchShiftSemitones)
+        )
+        let segOut = VocalScoringEngine.evaluateSegmentPerformance(
+            reference: ref,
+            userFrames: take.frames,
+            startTime: startTime,
+            endTime: endTime,
+            label: label,
+            config: config,
+            userAudioOffsetSec: take.startTimeSec,
+            recordedPlaybackRate: take.playbackRate,
+            recordingFilename: nil
+        )
+        var report = segOut.report
+        let slicedRef = segOut.slicedReference
+        if let audioFile = take.audioURL,
+           let savedURL = library.saveReportAudio(from: audioFile, for: report.id) {
+            report.userRecordingFilename = savedURL.lastPathComponent
+            tempReviewAudioURL = savedURL
+        }
+        library.saveReport(report)
+        finishedReference = slicedRef
+        finishedReport = report
+    }
+
+    private func finishAndGenerateFullReport() {
+        let take = audio.stopAndCollectTake(preferABRange: nil)
         guard let ref = analysis else { return }
 
         let config = ScoringConfig(
@@ -1216,16 +1335,24 @@ struct SingStudioView: View {
         )
         var report = VocalScoringEngine.evaluatePerformance(
             reference: ref,
-            userFrames: recordedFrames,
+            userFrames: take.frames,
             config: config,
             recordingFilename: nil
         )
+        if abs(take.startTimeSec) > 0.1 {
+            report.userAudioOffsetSec = take.startTimeSec
+        }
+        if abs(take.playbackRate - 1.0) > 0.02 {
+            report.recordedPlaybackRate = take.playbackRate
+        }
         // 持久化保存本场干声至 Reports/<report.id>.m4a，历史报告也能随时回放与 AI 生成（可随时删除）
-        if let savedURL = library.saveReportAudio(from: tempReviewAudioURL, for: report.id) {
+        if let audioFile = take.audioURL,
+           let savedURL = library.saveReportAudio(from: audioFile, for: report.id) {
             report.userRecordingFilename = savedURL.lastPathComponent
             tempReviewAudioURL = savedURL
         }
         library.saveReport(report)
+        finishedReference = ref
         finishedReport = report
     }
 

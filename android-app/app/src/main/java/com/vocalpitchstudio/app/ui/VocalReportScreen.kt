@@ -177,10 +177,23 @@ fun VocalReportScreen(
         }
     }
 
+    val effectiveReference = remember(report.id, reference) {
+        val ref = reference ?: return@remember null
+        val segS = report.segmentStartTime
+        val segE = report.segmentEndTime
+        if (segS != null && segE != null && (ref.phrases.size > report.phrases.size + 2 || ref.duration > segE + 1.5)) {
+            VocalScoringEngine.sliceReference(ref, segS, segE, label = "")
+        } else ref
+    }
+    val effectiveAudioOffsetSec = if (abs(userAudioOffsetSec) > 0.01) userAudioOffsetSec else (report.userAudioOffsetSec ?: 0.0)
+    val effectiveAudioRate = (report.recordedPlaybackRate ?: 1.0).let { if (it in 0.4..1.6) it else 1.0 }
+    val isSlowRecordedTake = abs(effectiveAudioRate - 1.0) > 0.02
+    val isSegmentMode = isLiveSegmentReport || report.isSegmentReport || abs(effectiveAudioOffsetSec) > 0.5
+
     var audioMode by remember {
         mutableStateOf(
             when {
-                hasTempMine && origVocalsFile != null -> ReviewAudioMode.BOTH
+                hasTempMine && origVocalsFile != null && !isSlowRecordedTake -> ReviewAudioMode.BOTH
                 hasTempMine -> ReviewAudioMode.MINE
                 else -> ReviewAudioMode.ORIGINAL
             }
@@ -191,29 +204,29 @@ fun VocalReportScreen(
     var origPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
     KeepScreenOnEffect(enabled = isPlaying || isPlayingDemo, reason = "report_playback")
-    var playbackTime by remember { mutableDoubleStateOf(max(0.0, (report.phrases.firstOrNull()?.startTime ?: 0.0) - 0.2)) }
+    val minPlaybackTime = if (isSegmentMode) {
+        max(0.0, (report.segmentStartTime ?: report.phrases.firstOrNull()?.startTime ?: max(0.0, effectiveAudioOffsetSec)) - 0.6)
+    } else 0.0
+    var playbackTime by remember { mutableDoubleStateOf(max(minPlaybackTime, (report.segmentStartTime ?: report.phrases.firstOrNull()?.startTime ?: 0.0) - 0.2)) }
     var focusTime by remember { mutableStateOf<Double?>(playbackTime) }
     var isScrubbingBar by remember { mutableStateOf(false) }
     var scrubBarTime by remember { mutableDoubleStateOf(playbackTime) }
     var wasPlayingBeforeScrub by remember { mutableStateOf(false) }
 
-    val minPlaybackTime = if (isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5) {
-        max(0.0, (report.phrases.firstOrNull()?.startTime ?: max(0.0, userAudioOffsetSec)) - 0.8)
-    } else 0.0
-
-    val totalDuration = if (isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5) {
+    val totalDuration = if (isSegmentMode) {
+        val segEnd = report.segmentEndTime ?: max(report.phrases.maxOfOrNull { it.endTime } ?: 0.0, report.userFrames.lastOrNull()?.time ?: 0.0)
         max(
             minPlaybackTime + 1.0,
             max(
-                reference?.duration ?: 0.0,
-                max((report.phrases.maxOfOrNull { it.endTime } ?: 0.0) + 0.5, report.userFrames.lastOrNull()?.time ?: 0.0)
+                effectiveReference?.duration ?: 0.0,
+                max(segEnd + 0.4, (report.phrases.maxOfOrNull { it.endTime } ?: 0.0) + 0.4)
             )
         )
     } else {
         max(
             1.0,
             max(
-                max(reference?.duration ?: 0.0, report.phrases.maxOfOrNull { it.endTime } ?: 0.0),
+                max(effectiveReference?.duration ?: 0.0, report.phrases.maxOfOrNull { it.endTime } ?: 0.0),
                 max(
                     report.userFrames.lastOrNull()?.time ?: 0.0,
                     max((origPlayer?.duration ?: 0) / 1000.0, (minePlayer?.duration ?: 0) / 1000.0)
@@ -319,7 +332,7 @@ fun VocalReportScreen(
         }
         var mineStartable = false
         if (mp != null) {
-            val alignedMineSec = refTimeSec - userAudioOffsetSec + lagSec
+            val alignedMineSec = (refTimeSec - effectiveAudioOffsetSec) / effectiveAudioRate + lagSec
             val durSec = mp.duration / 1000.0
             if (alignedMineSec < max(0.0, durSec - 0.05)) {
                 val targetMs = (max(0.0, alignedMineSec) * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
@@ -328,10 +341,22 @@ fun VocalReportScreen(
             }
         }
         applyMixVolumes()
-        if (startPlaying && (op != null || (mp != null && mineStartable))) {
-            runCatching { op?.start() }
-            if (mineStartable) runCatching { mp?.start() }
-            isPlaying = true
+        if (startPlaying) {
+            when (audioMode) {
+                ReviewAudioMode.MINE -> if (mineStartable) {
+                    runCatching { mp?.start() }
+                    isPlaying = true
+                }
+                ReviewAudioMode.ORIGINAL -> if (op != null) {
+                    runCatching { op.start() }
+                    isPlaying = true
+                }
+                else -> if (op != null || (mp != null && mineStartable)) {
+                    runCatching { op?.start() }
+                    if (mineStartable) runCatching { mp?.start() }
+                    isPlaying = true
+                }
+            }
         }
     }
 
@@ -349,7 +374,7 @@ fun VocalReportScreen(
     fun jumpToCompareAndPlay(targetSec: Double) {
         selectedTab = 0
         val nextMode = when {
-            hasTempMine && origVocalsFile != null -> ReviewAudioMode.BOTH
+            hasTempMine && origVocalsFile != null && !isSlowRecordedTake -> ReviewAudioMode.BOTH
             hasTempMine -> ReviewAudioMode.MINE
             else -> ReviewAudioMode.ORIGINAL
         }
@@ -386,11 +411,11 @@ fun VocalReportScreen(
                 break
             }
             val rawSec = runCatching { activeMp.currentPosition / 1000.0 }.getOrDefault(playbackTime)
-            val refSec = if (activeMp === minePlayer) rawSec + userAudioOffsetSec - lagSec else rawSec
+            val refSec = if (activeMp === minePlayer) rawSec * effectiveAudioRate + effectiveAudioOffsetSec - lagSec else rawSec
             if (!isScrubbingBar) {
                 playbackTime = refSec.coerceIn(minPlaybackTime, totalDuration)
             }
-            if ((isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5) && playbackTime >= totalDuration - 0.08) {
+            if (isSegmentMode && playbackTime >= totalDuration - 0.08) {
                 pausePlayback()
                 break
             }
@@ -569,8 +594,8 @@ fun VocalReportScreen(
                                 val pi = context.packageManager.getPackageInfo(context.packageName, 0)
                                 val buildNo = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi)
                                 "v${pi.versionName ?: "2.4.0"} Build $buildNo"
-                            }.getOrDefault("v2.4.1 Build 27")
-                            debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(activeReport, reference, verLabel)
+                            }.getOrDefault("v2.4.2 Build 28")
+                            debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(activeReport, effectiveReference, verLabel)
                             copiedDebugLog = false
                             showDebugLogDialog = true
                         }
@@ -591,7 +616,7 @@ fun VocalReportScreen(
         }
 
         // v2.4 可选扩展：外放干声 AI 提纯重算与原版对比横幅
-        if (!isLiveSegmentReport && extSettings.enableSpeakerPurifyExtension && rawUserWav != null && reference != null) {
+        if (!isLiveSegmentReport && !isSlowRecordedTake && extSettings.enableSpeakerPurifyExtension && rawUserWav != null && effectiveReference != null) {
             fun runPurify() {
                 if (isPurifying) return
                 isPurifying = true
@@ -602,7 +627,7 @@ fun VocalReportScreen(
                         VocalPurifyService.purifyAndReevaluate(
                             context = context,
                             originalReport = report,
-                            reference = reference,
+                            reference = effectiveReference,
                             rawUserWav = rawUserWav,
                             aiModelFile = repo.aiModelManager.activeModelFileOrNull(),
                             settings = AIExtensionSettings.current
@@ -755,7 +780,7 @@ fun VocalReportScreen(
                             AudioModeChip(
                                 mode = ReviewAudioMode.BOTH,
                                 selected = audioMode == ReviewAudioMode.BOTH,
-                                enabled = hasTempMine && origVocalsFile != null,
+                                enabled = hasTempMine && origVocalsFile != null && !isSlowRecordedTake,
                                 tint = REPORT_PURPLE,
                                 modifier = Modifier.weight(1f)
                             ) {
@@ -775,6 +800,13 @@ fun VocalReportScreen(
                                     syncPlayersTo(playbackTime, startPlaying = true)
                                 }
                             }
+                        }
+                        if (isSlowRecordedTake && hasTempMine) {
+                            Text(
+                                "慢速 (${String.format("%.2gx", effectiveAudioRate)}) 扒唱录音：支持分别回放「听我的」与「听原唱」",
+                                fontSize = 10.sp,
+                                color = KTVColors.TextSecondary
+                            )
                         }
 
                         // 2. 全曲连续播放控制条
@@ -827,7 +859,7 @@ fun VocalReportScreen(
                     }
 
                     // 3. 曲线显隐 + 紧凑实时音高偏差条
-                    val rf = findNearestVoiced(reference?.frames.orEmpty(), shownT)
+                    val rf = findNearestVoiced(effectiveReference?.frames.orEmpty(), shownT)
                     val uf = findNearestVoiced(activeReport.userFrames, shownT)
                     val rName = rf?.let { PitchMath.midiToNoteName(it.midi) } ?: "--"
                     val uName = uf?.let { PitchMath.midiToNoteName(it.midi) } ?: "--"
@@ -869,8 +901,8 @@ fun VocalReportScreen(
                     // 4. 可点击/可拖动连续定位的双轨时间轴
                     InteractivePitchTimeline(
                         frames = activeReport.userFrames,
-                        referenceFrames = reference?.frames.orEmpty(),
-                        referenceNotes = reference?.phrases?.flatMap { it.notes }.orEmpty(),
+                        referenceFrames = effectiveReference?.frames.orEmpty(),
+                        referenceNotes = effectiveReference?.phrases?.flatMap { it.notes }.orEmpty(),
                         isLive = false,
                         octaveShiftSemitones = activeReport.octaveShiftSemitones,
                         focusTime = focusTime,
@@ -1227,7 +1259,7 @@ fun VocalReportScreen(
                                 coachMessages = emptyList()
                                 scope.launch {
                                     runCatching {
-                                        AIVocalCoachService.generateInitialReview(activeReport, reference, AIExtensionSettings.current)
+                                        AIVocalCoachService.generateInitialReview(activeReport, effectiveReference, AIExtensionSettings.current)
                                     }.onSuccess { text ->
                                         coachMessages = listOf(AICoachMessage(role = "assistant", content = text))
                                     }.onFailure { err ->
@@ -1374,7 +1406,7 @@ fun VocalReportScreen(
                                                 coachError = null
                                                 scope.launch {
                                                     runCatching {
-                                                        AIVocalCoachService.sendFollowUp(activeReport, reference, prior, q, AIExtensionSettings.current)
+                                                        AIVocalCoachService.sendFollowUp(activeReport, effectiveReference, prior, q, AIExtensionSettings.current)
                                                     }.onSuccess { reply ->
                                                         coachMessages = coachMessages + AICoachMessage(role = "assistant", content = reply)
                                                     }.onFailure { err ->

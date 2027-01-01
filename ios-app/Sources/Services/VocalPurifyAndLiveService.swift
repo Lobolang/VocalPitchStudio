@@ -133,15 +133,34 @@ public enum VocalPurifyService {
         }
 
         onProgress?(SeparationProgress(stage: "正在重算高精六维唱功报告...", fraction: 0.92))
+        let audioOffset = originalReport.userAudioOffsetSec ?? 0.0
+        let alignedFrames: [PitchFrame] = abs(audioOffset) > 0.01
+            ? extractedFrames.map { fr in
+                PitchFrame(
+                    time: fr.time + audioOffset,
+                    frequency: fr.frequency,
+                    midi: fr.midi,
+                    confidence: fr.confidence,
+                    rmsDb: fr.rmsDb,
+                    isVoiced: fr.isVoiced,
+                    articulationClarity: fr.articulationClarity
+                )
+            }
+            : extractedFrames
+
         let config = ScoringConfig(
             allowOctaveShift: true,
             keyTransposeSemitones: 0.0
         )
-        let refined = VocalScoringEngine.evaluatePerformance(
+        var refined = VocalScoringEngine.evaluatePerformance(
             reference: reference,
-            userFrames: extractedFrames,
+            userFrames: alignedFrames,
             config: config
         )
+        refined.segmentStartTime = originalReport.segmentStartTime
+        refined.segmentEndTime = originalReport.segmentEndTime
+        refined.userAudioOffsetSec = originalReport.userAudioOffsetSec
+        refined.recordedPlaybackRate = originalReport.recordedPlaybackRate
 
         let result = PurifiedReviewResult(
             reportId: originalReport.id,

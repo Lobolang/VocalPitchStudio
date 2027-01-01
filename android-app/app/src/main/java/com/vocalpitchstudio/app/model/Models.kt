@@ -269,8 +269,15 @@ data class VocalReport(
     val techniques: List<TechniqueEvent>,
     val phrases: List<PhraseEvaluation>,
     val userFrames: List<PitchFrame> = emptyList(),
-    val diagnostics: PerformanceDiagnostics? = null
+    val diagnostics: PerformanceDiagnostics? = null,
+    val segmentStartTime: Double? = null,
+    val segmentEndTime: Double? = null,
+    val userAudioOffsetSec: Double? = null,
+    val recordedPlaybackRate: Double? = null
 ) {
+    val isSegmentReport: Boolean
+        get() = segmentStartTime != null && segmentEndTime != null
+
     /** 1000 分制综合总分（0–1000，与六维实得分相加完全一致） */
     val totalScore1000: Int
         get() = (totalScore * 10.0).roundToInt()

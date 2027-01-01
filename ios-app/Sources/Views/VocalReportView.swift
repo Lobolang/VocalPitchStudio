@@ -132,18 +132,47 @@ struct VocalReportView: View {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    private var effectiveReference: ReferenceAnalysis? {
+        guard let ref = reference else { return nil }
+        if let segS = report.segmentStartTime, let segE = report.segmentEndTime {
+            // 从历史记录重开片段报告时，自动把整曲参考谱切片到该 A–B / 片段区间，保证双轨曲线与 AI 提纯对齐
+            if ref.phrases.count > report.phrases.count + 2 || ref.duration > segE + 1.5 {
+                return VocalScoringEngine.sliceReference(reference: ref, startTime: segS, endTime: segE, label: "")
+            }
+        }
+        return ref
+    }
+
+    private var effectiveAudioOffsetSec: Double {
+        abs(userAudioOffsetSec) > 0.01 ? userAudioOffsetSec : (report.userAudioOffsetSec ?? 0.0)
+    }
+
+    private var effectiveAudioRate: Double {
+        let r = report.recordedPlaybackRate ?? 1.0
+        return (r >= 0.4 && r <= 1.6) ? r : 1.0
+    }
+
+    private var isSlowRecordedTake: Bool {
+        abs(effectiveAudioRate - 1.0) > 0.02
+    }
+
+    private var isSegmentMode: Bool {
+        isLiveSegmentReport || report.isSegmentReport || abs(effectiveAudioOffsetSec) > 0.5
+    }
+
     private var minPlaybackTime: Double {
-        guard isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5 else { return 0.0 }
-        let firstPhrase = report.phrases.first?.startTime ?? max(0.0, userAudioOffsetSec)
-        return max(0.0, firstPhrase - 0.8)
+        guard isSegmentMode else { return 0.0 }
+        let firstPhrase = report.segmentStartTime ?? report.phrases.first?.startTime ?? max(0.0, effectiveAudioOffsetSec)
+        return max(0.0, firstPhrase - 0.6)
     }
 
     private var totalDuration: Double {
-        let refDur = reference?.duration ?? 0
+        let refDur = effectiveReference?.duration ?? 0
         let phraseDur = report.phrases.map(\.endTime).max() ?? 0
         let userDur = report.userFrames.last?.time ?? 0
-        if isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5 {
-            return max(minPlaybackTime + 1.0, max(refDur, max(phraseDur + 0.5, userDur)))
+        if isSegmentMode {
+            let segEnd = report.segmentEndTime ?? max(phraseDur, userDur)
+            return max(minPlaybackTime + 1.0, max(refDur, max(segEnd + 0.4, phraseDur + 0.4)))
         }
         let playerDur = max(origPlayer?.duration ?? 0, minePlayer?.duration ?? 0)
         return max(1.0, max(max(refDur, phraseDur), max(userDur, playerDur)))
@@ -162,7 +191,7 @@ struct VocalReportView: View {
                     .padding(.horizontal)
                     .padding(.top, 6)
 
-                if !isLiveSegmentReport && extSettings.enableSpeakerPurifyExtension && rawUserAudioURL != nil && reference != nil {
+                if !isLiveSegmentReport && !isSlowRecordedTake && extSettings.enableSpeakerPurifyExtension && rawUserAudioURL != nil && effectiveReference != nil {
                     purifyExtensionBanner
                         .padding(.horizontal)
                 }
@@ -190,15 +219,15 @@ struct VocalReportView: View {
                 if let cached = VocalPurifyService.loadCachedResult(for: report.id) {
                     purifiedResult = cached
                 }
-                if hasTempUserAudio && originalVocalsURL != nil {
+                if hasTempUserAudio && originalVocalsURL != nil && !isSlowRecordedTake {
                     audioMode = .both
                 } else if hasTempUserAudio {
                     audioMode = .mine
                 } else {
                     audioMode = .original
                 }
-                if let firstStart = report.phrases.first?.startTime {
-                    playbackTime = max(0, firstStart - 0.2)
+                if let firstStart = report.segmentStartTime ?? report.phrases.first?.startTime {
+                    playbackTime = max(minPlaybackTime, firstStart - 0.2)
                     focusedPhraseTime = playbackTime
                 }
             }
@@ -276,7 +305,7 @@ struct VocalReportView: View {
             Spacer()
             HStack(spacing: 6) {
                 Button {
-                    debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report: cur, reference: reference)
+                    debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report: cur, reference: effectiveReference)
                     copiedDebugLog = false
                     showDebugLogSheet = true
                 } label: {
@@ -321,10 +350,15 @@ struct VocalReportView: View {
                     HStack(spacing: 6) {
                         modeChip(.mine, icon: "person.fill", tint: warmOrange, enabled: hasTempUserAudio)
                         modeChip(.original, icon: "music.mic", tint: KTVTheme.neonCyan, enabled: originalVocalsURL != nil)
-                        modeChip(.both, icon: "person.2.wave.2.fill", tint: mixPurple, enabled: hasTempUserAudio && originalVocalsURL != nil)
+                        modeChip(.both, icon: "person.2.wave.2.fill", tint: mixPurple, enabled: hasTempUserAudio && originalVocalsURL != nil && !isSlowRecordedTake)
                         if generatedDemo != nil {
                             modeChip(.generated, icon: "sparkles", tint: KTVTheme.neonGreen, enabled: true)
                         }
+                    }
+                    if isSlowRecordedTake && hasTempUserAudio {
+                        Text("慢速 (\(String(format: "%.2gx", effectiveAudioRate))) 扒唱录音：支持分别回放「听我的」与「听原唱」")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
 
                     // 2. 全曲连续播放控制条
@@ -406,8 +440,8 @@ struct VocalReportView: View {
                 // 4. 可点击/可拖动连续定位的双轨曲线时间轴
                 InteractivePitchTimelineView(
                     frames: cur.userFrames,
-                    referenceFrames: reference?.frames ?? [],
-                    referenceNotes: reference?.phrases.flatMap(\.notes) ?? [],
+                    referenceFrames: effectiveReference?.frames ?? [],
+                    referenceNotes: effectiveReference?.phrases.flatMap(\.notes) ?? [],
                     isLive: false,
                     octaveShiftSemitones: cur.octaveShiftSemitones,
                     focusTime: focusedPhraseTime,
@@ -514,7 +548,7 @@ struct VocalReportView: View {
     @ViewBuilder
     private func livePitchReadoutCompact(at curT: Double) -> some View {
         let cur = activeReport
-        let refFrame = nearestVoiced(in: reference?.frames ?? [], at: curT)
+        let refFrame = nearestVoiced(in: effectiveReference?.frames ?? [], at: curT)
         let usrFrame = nearestVoiced(in: cur.userFrames, at: curT)
         let refName = refFrame.map { PitchMath.midiToNoteName($0.midi) } ?? "--"
         let usrName = usrFrame.map { PitchMath.midiToNoteName($0.midi) } ?? "--"
@@ -911,7 +945,7 @@ struct VocalReportView: View {
     }
 
     private func runPurifyAndReevaluate() {
-        guard !isPurifying, let rawURL = rawUserAudioURL, let ref = reference else { return }
+        guard !isPurifying, let rawURL = rawUserAudioURL, let ref = effectiveReference else { return }
         isPurifying = true
         purifyError = nil
         purifyProgress = SeparationProgress(stage: "正在准备 AI 干声提纯...", fraction: 0.05)
@@ -1143,7 +1177,7 @@ struct VocalReportView: View {
         coachError = nil
         coachMessages = []
         let cur = activeReport
-        let ref = reference
+        let ref = effectiveReference
         let snap = AIExtensionSettings.currentSnapshot
         Task {
             do {
@@ -1170,7 +1204,7 @@ struct VocalReportView: View {
         isCoachLoading = true
         coachError = nil
         let cur = activeReport
-        let ref = reference
+        let ref = effectiveReference
         let snap = AIExtensionSettings.currentSnapshot
         Task {
             do {
@@ -1768,7 +1802,7 @@ struct VocalReportView: View {
 
     private func jumpToCompareAndPlay(at targetTime: Double) {
         selectedTab = .phraseCompare
-        if hasTempUserAudio && originalVocalsURL != nil {
+        if hasTempUserAudio && originalVocalsURL != nil && !isSlowRecordedTake {
             audioMode = .both
         } else if hasTempUserAudio {
             audioMode = .mine
@@ -1829,11 +1863,11 @@ struct VocalReportView: View {
                     return
                 }
                 let rawT = p.currentTime
-                let refT = (p === minePlayer) ? (rawT + userAudioOffsetSec - lagSec) : rawT
+                let refT = (p === minePlayer) ? (rawT * effectiveAudioRate + effectiveAudioOffsetSec - lagSec) : rawT
                 if !isScrubbingBar {
                     playbackTime = max(minPlaybackTime, min(totalDuration, refT))
                 }
-                if (isLiveSegmentReport || abs(userAudioOffsetSec) > 0.5) && playbackTime >= totalDuration - 0.08 {
+                if isSegmentMode && playbackTime >= totalDuration - 0.08 {
                     pausePlayback()
                 }
             }
@@ -1858,7 +1892,7 @@ struct VocalReportView: View {
         var mineExtraDelay = 0.0
         var minePlayable = false
         if let mp = minePlayer {
-            let rawMineT = refTime - userAudioOffsetSec + lagSec
+            let rawMineT = (refTime - effectiveAudioOffsetSec) / effectiveAudioRate + lagSec
             if rawMineT < 0 {
                 mp.currentTime = 0
                 mineExtraDelay = -rawMineT
@@ -1874,15 +1908,14 @@ struct VocalReportView: View {
 
         if keepPlaying {
             let lead = 0.035
-            if let op = origPlayer, let mp = minePlayer, minePlayable {
+            if audioMode == .both, let op = origPlayer, let mp = minePlayer, minePlayable {
                 let startAt = op.deviceCurrentTime + lead
                 op.play(atTime: startAt)
                 mp.play(atTime: startAt + mineExtraDelay)
+            } else if audioMode == .mine {
+                if minePlayable { minePlayer?.play() }
             } else {
                 origPlayer?.play()
-                if minePlayable {
-                    minePlayer?.play()
-                }
             }
         }
     }

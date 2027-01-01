@@ -102,6 +102,14 @@ struct HistoryView: View {
                         Text(report.recordedAt.formatted(date: .abbreviated, time: .shortened))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                        if report.isSegmentReport {
+                            Text("🔁 片段")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
+                                .foregroundStyle(KTVTheme.neonCyan)
+                        }
                         if let sz = sizeLabel {
                             Text("🎙 含干声 \(sz)")
                                 .font(.caption2.bold())

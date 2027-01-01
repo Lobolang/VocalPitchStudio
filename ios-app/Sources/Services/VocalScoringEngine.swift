@@ -1674,4 +1674,147 @@ public enum VocalScoringEngine {
         }
         return lines.joined(separator: "\n")
     }
+
+    // MARK: - v2.4.2 局部片段 / 扒唱 A–B 段切片与独立打分（绝不因未唱完其余部分而扣完整度分）
+
+    /// 将完整歌曲参考谱精确切片到 [startTime, endTime]（支持切进单句内部，保留真实时间戳与歌词）
+    public static func sliceReference(
+        reference: ReferenceAnalysis,
+        startTime: Double,
+        endTime: Double,
+        label: String = "A-B"
+    ) -> ReferenceAnalysis {
+        let s = max(0.0, min(reference.duration, min(startTime, endTime)))
+        let e = max(s + 0.5, min(reference.duration, max(startTime, endTime)))
+
+        var slicedPhrases: [VocalPhrase] = []
+        for ph in reference.phrases {
+            let overlap = min(e, ph.endTime) - max(s, ph.startTime)
+            let dur = max(0.2, ph.endTime - ph.startTime)
+            guard overlap >= min(0.45, dur * 0.32) else { continue }
+
+            // 若 A–B 仅框选了长乐句的一部分，则同步裁切该句边界与音符块，防止句外未选部分拉低完整度
+            let needTrimStart = s > ph.startTime + 0.45
+            let needTrimEnd = e < ph.endTime - 0.45
+            if needTrimStart || needTrimEnd {
+                let ns = max(ph.startTime, s)
+                let ne = min(ph.endTime, e)
+                let trimmedNotes = ph.notes.compactMap { n -> NoteBlock? in
+                    let ov = min(ne + 0.08, n.endTime) - max(ns - 0.08, n.startTime)
+                    guard ov >= 0.05 else { return nil }
+                    return NoteBlock(
+                        startTime: max(ns, n.startTime),
+                        endTime: min(ne, n.endTime),
+                        midiPitch: n.midiPitch,
+                        confidence: n.confidence
+                    )
+                }
+                if ne - ns >= 0.35 {
+                    slicedPhrases.append(VocalPhrase(
+                        index: ph.index,
+                        startTime: ns,
+                        endTime: ne,
+                        lyric: ph.lyric,
+                        notes: trimmedNotes
+                    ))
+                }
+            } else {
+                slicedPhrases.append(ph)
+            }
+        }
+
+        if slicedPhrases.isEmpty {
+            let insideNotes = reference.phrases.flatMap(\.notes).filter {
+                min(e, $0.endTime) - max(s, $0.startTime) >= 0.05
+            }
+            slicedPhrases = [VocalPhrase(index: 0, startTime: s, endTime: e, lyric: "", notes: insideNotes)]
+        }
+
+        let segStart = min(s, slicedPhrases.first?.startTime ?? s)
+        let segEnd = max(e, slicedPhrases.last?.endTime ?? e)
+        let padStart = max(0.0, segStart - 0.35)
+        let padEnd = min(reference.duration, segEnd + 0.35)
+        let slicedFrames = reference.frames.filter { $0.time >= padStart && $0.time <= padEnd }
+
+        func fmt(_ sec: Double) -> String {
+            let v = max(0, Int(sec.rounded()))
+            return String(format: "%02d:%02d", v / 60, v % 60)
+        }
+        let baseTitle = reference.title
+        let titleOut = label.isEmpty ? baseTitle : "\(baseTitle) (\(label) \(fmt(s))–\(fmt(e)))"
+
+        return ReferenceAnalysis(
+            songId: reference.songId,
+            title: titleOut,
+            duration: min(reference.duration, segEnd + 0.4),
+            sampleRate: reference.sampleRate,
+            hopSeconds: reference.hopSeconds,
+            estimatedBpm: reference.estimatedBpm,
+            estimatedKey: reference.estimatedKey,
+            separationMode: reference.separationMode,
+            frames: slicedFrames,
+            phrases: slicedPhrases,
+            analysisVersion: reference.analysisVersion
+        )
+    }
+
+    /// 独立评估 [startTime, endTime] 区间（扒唱 A–B 段 / 提前结束已唱段落）的六维唱功报告
+    public static func evaluateSegmentPerformance(
+        reference: ReferenceAnalysis,
+        userFrames: [PitchFrame],
+        startTime: Double,
+        endTime: Double,
+        label: String = "A-B",
+        config: ScoringConfig = ScoringConfig(),
+        userAudioOffsetSec: Double = 0.0,
+        recordedPlaybackRate: Double = 1.0,
+        recordingFilename: String? = nil
+    ) -> (report: VocalReport, slicedReference: ReferenceAnalysis) {
+        let slicedRef = sliceReference(reference: reference, startTime: startTime, endTime: endTime, label: label)
+        let segStart = slicedRef.phrases.first?.startTime ?? startTime
+        let segEnd = slicedRef.phrases.last?.endTime ?? endTime
+        let filteredUser = userFrames.filter { $0.time >= segStart - 0.50 && $0.time <= segEnd + 0.50 }
+
+        var rep = evaluatePerformance(
+            reference: slicedRef,
+            userFrames: filteredUser,
+            config: config,
+            recordingFilename: recordingFilename
+        )
+        rep.segmentStartTime = segStart
+        rep.segmentEndTime = segEnd
+        rep.userAudioOffsetSec = userAudioOffsetSec
+        rep.recordedPlaybackRate = recordedPlaybackRate
+        return (rep, slicedRef)
+    }
+
+    /// 检测正常跟唱提前结束时的实际已唱段落范围（判断用户是否只唱了部分乐句）
+    public static func detectSungRange(
+        reference: ReferenceAnalysis,
+        userFrames: [PitchFrame]
+    ) -> (startTime: Double, endTime: Double, firstPhraseNumber: Int, lastPhraseNumber: Int, sungPhraseCount: Int, totalPhraseCount: Int)? {
+        let phrases = reference.phrases
+        guard !phrases.isEmpty else { return nil }
+        let voicedTimes = userFrames.compactMap { ($0.isVoiced && $0.midi > 0) ? $0.time : nil }
+        guard voicedTimes.count >= 12 else { return nil }
+
+        var activeIndices: [Int] = []
+        for (idx, ph) in phrases.enumerated() {
+            let phDur = max(0.3, ph.endTime - ph.startTime)
+            let hitCount = voicedTimes.filter { $0 >= ph.startTime - 0.25 && $0 <= ph.endTime + 0.25 }.count
+            // 至少覆盖该句 ~18% 或 >= 8 帧（80ms）视为已开口唱到该句
+            if hitCount >= max(6, Int((phDur / 0.01) * 0.16)) {
+                activeIndices.append(idx)
+            }
+        }
+        guard let firstIdx = activeIndices.first, let lastIdx = activeIndices.last else { return nil }
+        return (
+            startTime: phrases[firstIdx].startTime,
+            endTime: phrases[lastIdx].endTime,
+            firstPhraseNumber: phrases[firstIdx].index + 1,
+            lastPhraseNumber: phrases[lastIdx].index + 1,
+            sungPhraseCount: activeIndices.count,
+            totalPhraseCount: phrases.count
+        )
+    }
 }

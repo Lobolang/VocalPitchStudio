@@ -129,6 +129,18 @@ fun HistoryScreen(
                                 val sizeLbl = remember(audioVer, rep.id) { repo.reportAudioSizeLabel(rep.id) }
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Text(dateFmt.format(Date(rep.recordedAtMs)), fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                    if (rep.isSegmentReport) {
+                                        Text(
+                                            "🔁 片段",
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = KTVColors.NeonCyan,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(KTVColors.NeonCyan.copy(alpha = 0.18f))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
                                     if (sizeLbl != null) {
                                         Text(
                                             "🎙 含干声 $sizeLbl",

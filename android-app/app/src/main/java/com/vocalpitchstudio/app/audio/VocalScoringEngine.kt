@@ -1426,4 +1426,135 @@ object VocalScoringEngine {
         }
         return lines.joinToString("\n")
     }
+
+    // MARK: - v2.4.2 局部片段 / 扒唱 A–B 段切片与独立打分（绝不因未唱完其余部分而扣完整度分）
+
+    data class SungRangeInfo(
+        val startTime: Double,
+        val endTime: Double,
+        val firstPhraseNumber: Int,
+        val lastPhraseNumber: Int,
+        val sungPhraseCount: Int,
+        val totalPhraseCount: Int
+    )
+
+    fun sliceReference(
+        reference: ReferenceAnalysis,
+        startTime: Double,
+        endTime: Double,
+        label: String = "A-B"
+    ): ReferenceAnalysis {
+        val s = min(startTime, endTime).coerceIn(0.0, reference.duration)
+        val e = max(startTime, endTime).coerceIn(min(reference.duration, s + 0.5), reference.duration)
+
+        val slicedPhrases = ArrayList<VocalPhrase>()
+        for (ph in reference.phrases) {
+            val overlap = min(e, ph.endTime) - max(s, ph.startTime)
+            val dur = max(0.2, ph.endTime - ph.startTime)
+            if (overlap < min(0.45, dur * 0.32)) continue
+
+            val needTrimStart = s > ph.startTime + 0.45
+            val needTrimEnd = e < ph.endTime - 0.45
+            if (needTrimStart || needTrimEnd) {
+                val ns = max(ph.startTime, s)
+                val ne = min(ph.endTime, e)
+                val trimmedNotes = ph.notes.mapNotNull { n ->
+                    val ov = min(ne + 0.08, n.endTime) - max(ns - 0.08, n.startTime)
+                    if (ov < 0.05) null
+                    else com.vocalpitchstudio.app.model.NoteBlock(
+                        startTime = max(ns, n.startTime),
+                        endTime = min(ne, n.endTime),
+                        midiPitch = n.midiPitch,
+                        confidence = n.confidence
+                    )
+                }
+                if (ne - ns >= 0.35) {
+                    slicedPhrases.add(VocalPhrase(ph.index, ns, ne, ph.lyric, trimmedNotes))
+                }
+            } else {
+                slicedPhrases.add(ph)
+            }
+        }
+
+        if (slicedPhrases.isEmpty()) {
+            val insideNotes = reference.phrases.flatMap { it.notes }.filter {
+                min(e, it.endTime) - max(s, it.startTime) >= 0.05
+            }
+            slicedPhrases.add(VocalPhrase(0, s, e, "", insideNotes))
+        }
+
+        val segStart = min(s, slicedPhrases.first().startTime)
+        val segEnd = max(e, slicedPhrases.last().endTime)
+        val padStart = max(0.0, segStart - 0.35)
+        val padEnd = min(reference.duration, segEnd + 0.35)
+        val slicedFrames = reference.frames.filter { it.time in padStart..padEnd }
+
+        fun fmt(sec: Double): String {
+            val v = max(0, sec.roundToInt())
+            return String.format("%02d:%02d", v / 60, v % 60)
+        }
+        val titleOut = if (label.isEmpty()) reference.title else "${reference.title} ($label ${fmt(s)}–${fmt(e)})"
+
+        return reference.copy(
+            title = titleOut,
+            duration = min(reference.duration, segEnd + 0.4),
+            frames = slicedFrames,
+            phrases = slicedPhrases
+        )
+    }
+
+    fun evaluateSegmentPerformance(
+        reference: ReferenceAnalysis,
+        userFrames: List<PitchFrame>,
+        startTime: Double,
+        endTime: Double,
+        label: String = "A-B",
+        config: ScoringConfig = ScoringConfig(),
+        userAudioOffsetSec: Double = 0.0,
+        recordedPlaybackRate: Double = 1.0
+    ): Pair<VocalReport, ReferenceAnalysis> {
+        val slicedRef = sliceReference(reference, startTime, endTime, label)
+        val segStart = slicedRef.phrases.firstOrNull()?.startTime ?: startTime
+        val segEnd = slicedRef.phrases.lastOrNull()?.endTime ?: endTime
+        val filteredUser = userFrames.filter { it.time in (segStart - 0.50)..(segEnd + 0.50) }
+
+        val rep = evaluatePerformance(slicedRef, filteredUser, config).copy(
+            segmentStartTime = segStart,
+            segmentEndTime = segEnd,
+            userAudioOffsetSec = userAudioOffsetSec,
+            recordedPlaybackRate = recordedPlaybackRate
+        )
+        return rep to slicedRef
+    }
+
+    fun detectSungRange(
+        reference: ReferenceAnalysis,
+        userFrames: List<PitchFrame>
+    ): SungRangeInfo? {
+        val phrases = reference.phrases
+        if (phrases.isEmpty()) return null
+        val voicedTimes = userFrames.mapNotNull { if (it.isVoiced && it.midi > 0) it.time else null }
+        if (voicedTimes.size < 12) return null
+
+        val activeIndices = ArrayList<Int>()
+        for (idx in phrases.indices) {
+            val ph = phrases[idx]
+            val phDur = max(0.3, ph.endTime - ph.startTime)
+            val hitCount = voicedTimes.count { it in (ph.startTime - 0.25)..(ph.endTime + 0.25) }
+            if (hitCount >= max(6, ((phDur / 0.01) * 0.16).toInt())) {
+                activeIndices.add(idx)
+            }
+        }
+        if (activeIndices.isEmpty()) return null
+        val firstIdx = activeIndices.first()
+        val lastIdx = activeIndices.last()
+        return SungRangeInfo(
+            startTime = phrases[firstIdx].startTime,
+            endTime = phrases[lastIdx].endTime,
+            firstPhraseNumber = phrases[firstIdx].index + 1,
+            lastPhraseNumber = phrases[lastIdx].index + 1,
+            sungPhraseCount = activeIndices.size,
+            totalPhraseCount = phrases.size
+        )
+    }
 }
