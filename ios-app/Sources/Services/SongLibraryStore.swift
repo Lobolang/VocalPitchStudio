@@ -1,5 +1,90 @@
 import Foundation
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// 持久化未完成的在线下载 / 分离任务（存盘于 Documents/PendingDownloads/<id>/pending_job.json，退出 App 或暂停后完整保留，支持一键断点续传）
+public struct PendingImportJob: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public var title: String
+    public var artist: String
+    public var source: String // "netease" | "kuwo" | "joox" | "direct"
+    public var urlId: String
+    public var lyricId: String
+    public var directAudioURL: String?
+    public var downloadedAudioFilename: String?
+    public var downloadedBytes: Int64
+    public var expectedBytes: Int64
+    public var stage: String // "downloading" | "downloaded"
+    public var updatedAt: Date
+
+    public init(
+        id: String,
+        title: String,
+        artist: String,
+        source: String,
+        urlId: String,
+        lyricId: String,
+        directAudioURL: String? = nil,
+        downloadedAudioFilename: String? = nil,
+        downloadedBytes: Int64 = 0,
+        expectedBytes: Int64 = 0,
+        stage: String = "downloading",
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.source = source
+        self.urlId = urlId
+        self.lyricId = lyricId
+        self.directAudioURL = directAudioURL
+        self.downloadedAudioFilename = downloadedAudioFilename
+        self.downloadedBytes = downloadedBytes
+        self.expectedBytes = expectedBytes
+        self.stage = stage
+        self.updatedAt = updatedAt
+    }
+
+    public var isAudioReady: Bool {
+        stage == "downloaded" && !(downloadedAudioFilename ?? "").isEmpty
+    }
+
+    public var statusSummary: String {
+        if isAudioReady {
+            return "音频已下载就绪 · 点继续直接 AI 分离"
+        }
+        if downloadedBytes > 0 {
+            let dl = AIModelManager.formatMB(downloadedBytes)
+            if expectedBytes > downloadedBytes {
+                let tot = AIModelManager.formatMB(expectedBytes)
+                let pct = Int(Double(downloadedBytes) / Double(expectedBytes) * 100.0)
+                return "已缓存 \(dl) / \(tot) (\(pct)%) · 断点续传"
+            }
+            return "已缓存 \(dl) · 断点续传"
+        }
+        return "待继续下载"
+    }
+
+    public static func makeJobId(source: String, urlId: String) -> String {
+        let safeSrc = source.filter { $0.isLetter || $0.isNumber || $0 == "_" }
+        let safeId = urlId.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+        if !safeId.isEmpty {
+            return "online_\(safeSrc)_\(String(safeId.prefix(48)))"
+        }
+        return "online_\(safeSrc)_\(abs(urlId.hashValue))"
+    }
+
+    public static func makeDirectJobId(urlString: String) -> String {
+        var h: UInt64 = 14695981039346656037
+        for b in urlString.utf8 {
+            h ^= UInt64(b)
+            h &*= 1099511628211
+        }
+        return String(format: "direct_%016llx", h)
+    }
+}
 
 /// 本地离线曲库、LRC 歌词与历史唱功报告管理器（存储于 Documents/Songs/）
 @MainActor
@@ -7,6 +92,8 @@ import Observation
 public final class SongLibraryStore {
     public var songs: [SongPackage] = []
     public var reports: [VocalReport] = []
+    public var pendingImports: [PendingImportJob] = []
+    public var activeImportJobId: String? = nil
     public var isImporting: Bool = false {
         didSet { updateImportScreenAwake() }
     }
@@ -19,11 +106,28 @@ public final class SongLibraryStore {
     public var audioStoreVersion: Int = 0
     public let aiModelManager = AIModelManager()
 
+    // v2.4.6 在线搜歌会话级持久状态（下拉关闭弹窗、切换 Tab 或返回后搜索结果绝不丢失！）
+    public var onlineSearchKeyword: String = ""
+    public var onlineSearchSource: OnlineMusicSource = .netease
+    public var onlineSearchResults: [OnlineSongItem] = []
+    public var onlineSearchPage: Int = 1
+    public var onlineSearchHasMore: Bool = false
+    public var onlineSearchError: String? = nil
+
+    public func clearOnlineSearch() {
+        onlineSearchResults = []
+        onlineSearchPage = 1
+        onlineSearchHasMore = false
+        onlineSearchError = nil
+    }
+
     private let separationService = CoreMLSeparationService()
     private let fm = FileManager.default
     private let songsRootURL: URL
     private let reportsRootURL: URL
+    private let pendingDownloadsRootURL: URL
 
+    @ObservationIgnored private var activeImportTask: Task<Void, Never>?
     @ObservationIgnored private var analysisCache: [String: (mtime: Date?, value: ReferenceAnalysis)] = [:]
     @ObservationIgnored private var analysisCacheOrder: [String] = []
     @ObservationIgnored private var reportAudioSizeCache: [String: String?] = [:]
@@ -33,10 +137,13 @@ public final class SongLibraryStore {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let sDir = docs.appendingPathComponent("Songs", isDirectory: true)
         let rDir = docs.appendingPathComponent("Reports", isDirectory: true)
+        let pDir = docs.appendingPathComponent("PendingDownloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: sDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: rDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: pDir, withIntermediateDirectories: true)
         self.songsRootURL = sDir
         self.reportsRootURL = rDir
+        self.pendingDownloadsRootURL = pDir
         reloadAll()
     }
 
@@ -144,6 +251,115 @@ public final class SongLibraryStore {
     public func reloadAll() {
         loadSongs()
         loadReports()
+        loadPendingImports()
+    }
+
+    public func pendingDirectory(for jobId: String) -> URL {
+        pendingDownloadsRootURL.appendingPathComponent(jobId, isDirectory: true)
+    }
+
+    public func loadPendingImports() {
+        guard let dirs = try? fm.contentsOfDirectory(at: pendingDownloadsRootURL, includingPropertiesForKeys: nil) else {
+            pendingImports = []
+            return
+        }
+        let decoder = JSONDecoder()
+        var loaded: [PendingImportJob] = []
+        for dir in dirs {
+            let metaURL = dir.appendingPathComponent("pending_job.json")
+            guard let data = try? Data(contentsOf: metaURL),
+                  var job = try? decoder.decode(PendingImportJob.self, from: data) else { continue }
+            // 同步磁盘上真实已缓存字节数（防止杀进程前最后几百 KB 未写入 json）
+            if let audioName = job.downloadedAudioFilename,
+               fm.fileExists(atPath: dir.appendingPathComponent(audioName).path) {
+                let sz = (try? fm.attributesOfItem(atPath: dir.appendingPathComponent(audioName).path)[.size] as? NSNumber)?.int64Value ?? job.downloadedBytes
+                job.downloadedBytes = max(job.downloadedBytes, sz)
+                job.stage = "downloaded"
+            } else if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
+                var maxPart: Int64 = 0
+                for f in files where f.pathExtension == "part" {
+                    let sz = (try? fm.attributesOfItem(atPath: f.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    if sz > maxPart { maxPart = sz }
+                }
+                if maxPart > 0 {
+                    job.downloadedBytes = max(job.downloadedBytes, maxPart)
+                }
+            }
+            loaded.append(job)
+        }
+        pendingImports = loaded.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private func savePendingJob(_ job: PendingImportJob) {
+        let dir = pendingDirectory(for: job.id)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let metaURL = dir.appendingPathComponent("pending_job.json")
+        if let data = try? JSONEncoder().encode(job) {
+            try? data.write(to: metaURL, options: .atomic)
+        }
+        if let idx = pendingImports.firstIndex(where: { $0.id == job.id }) {
+            pendingImports[idx] = job
+        } else {
+            pendingImports.insert(job, at: 0)
+        }
+    }
+
+    public func discardPendingImport(_ job: PendingImportJob) {
+        if activeImportJobId == job.id {
+            activeImportTask?.cancel()
+        }
+        try? fm.removeItem(at: pendingDirectory(for: job.id))
+        pendingImports.removeAll { $0.id == job.id }
+    }
+
+    public func pauseCurrentImport() {
+        guard isImporting else { return }
+        activeImportTask?.cancel()
+    }
+
+    /// 在应用级 Task 中启动在线歌曲下载与分离（关闭搜歌弹窗、切换页面均不中断，支持断点续传）
+    public func startImportOnlineSong(_ item: OnlineSongItem) {
+        guard !isImporting else {
+            statusMessage = "当前有歌曲正在下载/分离，请等待完成或先点「暂停保留」"
+            return
+        }
+        activeImportTask?.cancel()
+        activeImportTask = Task { [weak self] in
+            await self?.importOnlineSong(item)
+        }
+    }
+
+    public func startImportDirectURL(_ urlString: String, customTitle: String = "") {
+        guard !isImporting else {
+            statusMessage = "当前有歌曲正在下载/分离，请等待完成或先点「暂停保留」"
+            return
+        }
+        activeImportTask?.cancel()
+        activeImportTask = Task { [weak self] in
+            await self?.importFromDirectURL(urlString, customTitle: customTitle)
+        }
+    }
+
+    public func resumePendingImport(_ job: PendingImportJob) {
+        guard !isImporting else {
+            statusMessage = "当前有歌曲正在下载/分离，请先等待完成"
+            return
+        }
+        if job.source == "direct", let u = job.directAudioURL {
+            startImportDirectURL(u, customTitle: job.title)
+        } else {
+            let item = OnlineSongItem(
+                id: job.id,
+                name: job.title,
+                artist: job.artist,
+                album: "",
+                urlId: job.urlId,
+                lyricId: job.lyricId,
+                source: job.source,
+                directAudioURL: job.directAudioURL
+            )
+            startImportOnlineSong(item)
+        }
     }
 
     private func loadSongs() {
@@ -274,27 +490,120 @@ public final class SongLibraryStore {
         isImporting = false
     }
 
-    /// 在线搜歌一键下载音频 + 拉取官方 LRC 歌词 + 自动执行免费离线 AI 人声分离入库
+    /// 在线搜歌一键下载音频 + 拉取官方 LRC 歌词 + 自动执行免费离线 AI 人声分离入库（支持 HTTP Range 断点续传与中途退出恢复）
     public func importOnlineSong(_ item: OnlineSongItem) async {
         guard !isImporting else { return }
         isImporting = true
         errorMessage = nil
-        importProgress = SeparationProgress(stage: "正在解析音频下载链接...", fraction: 0.04)
 
-        let songId = UUID().uuidString
-        let destDir = songDirectory(for: songId)
+        #if canImport(UIKit)
+        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "OnlineSongImport") {
+            if bgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = .invalid
+            }
+        }
+        defer {
+            if bgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = .invalid
+            }
+        }
+        #endif
+
+        let jobId = PendingImportJob.makeJobId(source: item.source, urlId: item.urlId)
+        activeImportJobId = jobId
+        let pendingDir = pendingDirectory(for: jobId)
         let displayTitle = item.artist.isEmpty || item.artist == "未知歌手"
             ? item.name
             : "\(item.artist) - \(item.name)"
 
+        var job = pendingImports.first(where: { $0.id == jobId }) ?? PendingImportJob(
+            id: jobId,
+            title: item.name,
+            artist: item.artist,
+            source: item.source,
+            urlId: item.urlId,
+            lyricId: item.lyricId,
+            directAudioURL: item.directAudioURL
+        )
+        job.updatedAt = Date()
+        savePendingJob(job)
+
+        let songId = UUID().uuidString
+        let destDir = songDirectory(for: songId)
+
         do {
+            try fm.createDirectory(at: pendingDir, withIntermediateDirectories: true)
+
+            // 1. 若之前已经把完整音频下载到 PendingDownloads 中，则跳过重新下载，直接进入 AI 分离！
+            let cachedAudioURL: URL
+            if let existingAudioName = job.downloadedAudioFilename,
+               fm.fileExists(atPath: pendingDir.appendingPathComponent(existingAudioName).path) {
+                cachedAudioURL = pendingDir.appendingPathComponent(existingAudioName)
+                importProgress = SeparationProgress(stage: "已命中断点缓存音频，直接开始离线分离...", fraction: 0.24)
+            } else {
+                let startHint = job.downloadedBytes > 0
+                    ? "正在从 \(AIModelManager.formatMB(job.downloadedBytes)) 处断点续传 (\(item.name))..."
+                    : "正在下载高清音频 (\(item.name))..."
+                importProgress = SeparationProgress(stage: startHint, fraction: 0.06)
+
+                let downloaded = try await OnlineMusicService.downloadBestAudio(for: item, in: pendingDir) { [weak self] dlBytes, totBytes in
+                    let frac = (totBytes ?? 0) > 0
+                        ? min(0.22, 0.06 + Double(dlBytes) / Double(totBytes!) * 0.16)
+                        : min(0.20, 0.06 + Double(dlBytes) / 8_000_000.0 * 0.14)
+                    let msg: String
+                    if let t = totBytes, t > 0 {
+                        msg = "正在下载 \(item.name) (\(AIModelManager.formatMB(dlBytes)) / \(AIModelManager.formatMB(t)))..."
+                    } else {
+                        msg = "正在下载 \(item.name) (\(AIModelManager.formatMB(dlBytes)))..."
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.importProgress = SeparationProgress(stage: msg, fraction: frac)
+                        if var cur = self.pendingImports.first(where: { $0.id == jobId }),
+                           dlBytes - cur.downloadedBytes >= 262_144 {
+                            cur.downloadedBytes = dlBytes
+                            if let t = totBytes, t > 0 { cur.expectedBytes = t }
+                            cur.updatedAt = Date()
+                            self.savePendingJob(cur)
+                        }
+                    }
+                }
+                cachedAudioURL = downloaded
+                let finalSz = (try? fm.attributesOfItem(atPath: downloaded.path)[.size] as? NSNumber)?.int64Value ?? 0
+                job.downloadedAudioFilename = downloaded.lastPathComponent
+                job.downloadedBytes = finalSz
+                job.expectedBytes = max(job.expectedBytes, finalSz)
+                job.stage = "downloaded"
+                job.updatedAt = Date()
+                savePendingJob(job)
+            }
+
+            try Task.checkCancellation()
+
+            // 2. 拉取并缓存歌词到 PendingDir，避免下次继续时重复联网
+            let pendingLrcURL = pendingDir.appendingPathComponent("lyrics.lrc")
+            let fetchedLrc: LRCLyrics?
+            if fm.fileExists(atPath: pendingLrcURL.path), let localLrc = try? LRCParser.load(from: pendingLrcURL) {
+                fetchedLrc = localLrc
+            } else {
+                importProgress = SeparationProgress(stage: "正在获取官方同步歌词...", fraction: 0.24)
+                let remote = await OnlineMusicService.fetchLyrics(for: item)
+                if let remote, !remote.lines.isEmpty {
+                    try? LRCParser.serialize(remote).write(to: pendingLrcURL, atomically: true, encoding: .utf8)
+                }
+                fetchedLrc = remote
+            }
+
+            try Task.checkCancellation()
+
+            // 3. 复制已下载音频进入最终歌曲目录并执行离线 AI 分离（成功入库后才删除 PendingDir！）
             try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-
-            importProgress = SeparationProgress(stage: "正在高速下载高清音频 (\(item.name))...", fraction: 0.10)
-            let localCopy = try await OnlineMusicService.downloadBestAudio(for: item, in: destDir)
-
-            importProgress = SeparationProgress(stage: "正在获取官方同步歌词...", fraction: 0.24)
-            let fetchedLrc = await OnlineMusicService.fetchLyrics(for: item)
+            let localCopy = destDir.appendingPathComponent(cachedAudioURL.lastPathComponent)
+            try? fm.removeItem(at: localCopy)
+            try fm.copyItem(at: cachedAudioURL, to: localCopy)
 
             try await runSeparationPipeline(
                 localCopy: localCopy,
@@ -304,15 +613,31 @@ public final class SongLibraryStore {
                 destDir: destDir,
                 preFetchedLrc: fetchedLrc
             )
+
+            // 全部完成入库：清理断点缓存
+            try? fm.removeItem(at: pendingDir)
+            pendingImports.removeAll { $0.id == jobId }
+            statusMessage = "✓ 已完成「\(displayTitle)」下载与离线分离"
+        } catch is CancellationError {
+            try? fm.removeItem(at: destDir)
+            loadPendingImports()
+            statusMessage = "已暂停「\(item.name)」，已下载数据已完整保留，随时点「继续」接着下"
         } catch {
             try? fm.removeItem(at: destDir)
-            errorMessage = "在线导入失败：\(error.localizedDescription)"
+            loadPendingImports()
+            if let cur = pendingImports.first(where: { $0.id == jobId }), cur.downloadedBytes > 0 || cur.isAudioReady {
+                errorMessage = "导入中断（已保留断点数据，可点下方「继续」恢复）：\(error.localizedDescription)"
+            } else {
+                errorMessage = "在线导入失败：\(error.localizedDescription)"
+            }
         }
 
+        activeImportJobId = nil
+        activeImportTask = nil
         isImporting = false
     }
 
-    /// 通过粘贴任意音频直链 URL（mp3 / flac / m4a / wav）一键下载并自动分离入库
+    /// 通过粘贴任意音频直链 URL（mp3 / flac / m4a / wav）一键下载并自动分离入库（支持 HTTP Range 断点续传）
     public func importFromDirectURL(_ urlString: String, customTitle: String = "") async {
         guard !isImporting else { return }
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -325,50 +650,114 @@ public final class SongLibraryStore {
 
         isImporting = true
         errorMessage = nil
-        importProgress = SeparationProgress(stage: "正在下载音频直链...", fraction: 0.08)
 
-        let songId = UUID().uuidString
-        let destDir = songDirectory(for: songId)
+        #if canImport(UIKit)
+        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "DirectURLImport") {
+            if bgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = .invalid
+            }
+        }
+        defer {
+            if bgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = .invalid
+            }
+        }
+        #endif
+
         let inferredTitle = customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (url.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? "在线音频")
             : customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = inferredTitle.isEmpty ? "在线音频" : inferredTitle
+
+        let jobId = PendingImportJob.makeDirectJobId(urlString: trimmed)
+        activeImportJobId = jobId
+        let pendingDir = pendingDirectory(for: jobId)
+        var job = pendingImports.first(where: { $0.id == jobId }) ?? PendingImportJob(
+            id: jobId,
+            title: finalTitle,
+            artist: "在线直链",
+            source: "direct",
+            urlId: trimmed,
+            lyricId: "",
+            directAudioURL: trimmed
+        )
+        job.updatedAt = Date()
+        savePendingJob(job)
+
+        let songId = UUID().uuidString
+        let destDir = songDirectory(for: songId)
 
         do {
-            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: pendingDir, withIntermediateDirectories: true)
             let ext = OnlineMusicService.inferExtension(from: url)
-            let localCopy = destDir.appendingPathComponent("original.\(ext)")
-            try await downloadRemoteAudio(from: url, to: localCopy)
+            let cachedAudioURL: URL
+            if let existingName = job.downloadedAudioFilename,
+               fm.fileExists(atPath: pendingDir.appendingPathComponent(existingName).path) {
+                cachedAudioURL = pendingDir.appendingPathComponent(existingName)
+                importProgress = SeparationProgress(stage: "已命中断点缓存音频，直接开始离线分离...", fraction: 0.24)
+            } else {
+                let targetFile = pendingDir.appendingPathComponent("original.\(ext)")
+                let partFile = pendingDir.appendingPathComponent("original.\(ext).part")
+                importProgress = SeparationProgress(stage: "正在下载音频直链...", fraction: 0.08)
+                let (sz, ok) = try await OnlineMusicService.downloadSingleFileResumable(
+                    from: url,
+                    to: targetFile,
+                    partURL: partFile
+                ) { [weak self] dlBytes, totBytes in
+                    let frac = (totBytes ?? 0) > 0
+                        ? min(0.22, 0.06 + Double(dlBytes) / Double(totBytes!) * 0.16)
+                        : min(0.20, 0.06 + Double(dlBytes) / 8_000_000.0 * 0.14)
+                    let msg = "正在下载直链 (\(AIModelManager.formatMB(dlBytes)))..."
+                    Task { @MainActor [weak self] in
+                        self?.importProgress = SeparationProgress(stage: msg, fraction: frac)
+                    }
+                }
+                guard ok && sz >= 16_384 else {
+                    throw OnlineMusicError.downloadFailed("返回文件过小或并非有效音频，请切换音源重试")
+                }
+                cachedAudioURL = targetFile
+                job.downloadedAudioFilename = targetFile.lastPathComponent
+                job.downloadedBytes = sz
+                job.expectedBytes = max(job.expectedBytes, sz)
+                job.stage = "downloaded"
+                job.updatedAt = Date()
+                savePendingJob(job)
+            }
+
+            try Task.checkCancellation()
+            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let localCopy = destDir.appendingPathComponent(cachedAudioURL.lastPathComponent)
+            try? fm.removeItem(at: localCopy)
+            try fm.copyItem(at: cachedAudioURL, to: localCopy)
 
             try await runSeparationPipeline(
                 localCopy: localCopy,
                 songId: songId,
-                title: inferredTitle.isEmpty ? "在线音频" : inferredTitle,
+                title: finalTitle,
                 defaultArtist: "在线直链",
                 destDir: destDir,
                 preFetchedLrc: nil
             )
+
+            try? fm.removeItem(at: pendingDir)
+            pendingImports.removeAll { $0.id == jobId }
+            statusMessage = "✓ 已完成「\(finalTitle)」下载与离线分离"
+        } catch is CancellationError {
+            try? fm.removeItem(at: destDir)
+            loadPendingImports()
+            statusMessage = "已暂停「\(finalTitle)」，已下载数据已完整保留"
         } catch {
             try? fm.removeItem(at: destDir)
-            errorMessage = "直链导入失败：\(error.localizedDescription)"
+            loadPendingImports()
+            errorMessage = "直链导入失败（已保留断点缓存）：\(error.localizedDescription)"
         }
 
+        activeImportJobId = nil
+        activeImportTask = nil
         isImporting = false
-    }
-
-    private func downloadRemoteAudio(from url: URL, to destination: URL) async throws {
-        var req = URLRequest(url: url, timeoutInterval: 60)
-        req.setValue("VocalPitchStudio/1.8 (iOS)", forHTTPHeaderField: "User-Agent")
-        let (tmpURL, resp) = try await URLSession.shared.download(for: req)
-        if let http = resp as? HTTPURLResponse, http.statusCode < 200 || http.statusCode >= 300 {
-            throw OnlineMusicError.httpError(http.statusCode)
-        }
-        try? fm.removeItem(at: destination)
-        try fm.moveItem(at: tmpURL, to: destination)
-        let attrs = try fm.attributesOfItem(atPath: destination.path)
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        if size < 16_384 {
-            throw OnlineMusicError.downloadFailed("返回文件过小或并非有效音频，请切换音源重试")
-        }
     }
 
     private func runSeparationPipeline(

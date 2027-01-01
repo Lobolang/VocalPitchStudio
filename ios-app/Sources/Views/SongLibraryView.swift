@@ -30,6 +30,7 @@ struct SongLibraryView: View {
                                         .tint(KTVTheme.neonCyan)
                                     Text(library.importProgress.stage)
                                         .font(.subheadline.weight(.semibold))
+                                        .lineLimit(2)
                                     Spacer()
                                     Text("\(Int(library.importProgress.fraction * 100))%")
                                         .font(.caption.monospacedDigit())
@@ -37,9 +38,80 @@ struct SongLibraryView: View {
                                 }
                                 ProgressView(value: library.importProgress.fraction)
                                     .tint(KTVTheme.neonPink)
-                                Text("离线去伴奏与音高提取均在 iPhone 本地完成，无需联网，解析一次即可永久秒开。")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                HStack {
+                                    Text("支持断点续传：切页或退出后已下载数据自动保留。")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if library.activeImportJobId != nil {
+                                        Button("暂停保留") {
+                                            library.pauseCurrentImport()
+                                        }
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(KTVTheme.neonAmber.opacity(0.20), in: Capsule())
+                                        .foregroundStyle(KTVTheme.neonAmber)
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+
+                    // v2.4.6 未完成下载/分离断点恢复卡（中途退出 App 或暂停后一键接着下/接着分离）
+                    let resumableJobs = library.pendingImports.filter { $0.id != library.activeImportJobId }
+                    if !resumableJobs.isEmpty {
+                        GlassCard {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.clockwise.circle.fill")
+                                        .foregroundStyle(KTVTheme.neonAmber)
+                                    Text("未完成的下载（已保留断点数据）")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(KTVTheme.neonAmber)
+                                    Spacer()
+                                }
+                                ForEach(resumableJobs) { job in
+                                    HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(job.artist.isEmpty ? job.title : "\(job.artist) - \(job.title)")
+                                                .font(.caption.bold())
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(job.statusSummary)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Button {
+                                            library.resumePendingImport(job)
+                                        } label: {
+                                            Text("▶ 继续")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(KTVTheme.accentGradient, in: Capsule())
+                                                .foregroundStyle(.white)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(library.isImporting)
+                                        .opacity(library.isImporting ? 0.45 : 1.0)
+
+                                        Button {
+                                            library.discardPendingImport(job)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(8)
+                                    .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+                                }
                             }
                         }
                         .padding(.horizontal)
@@ -158,7 +230,6 @@ struct SongLibraryView: View {
                         .background(KTVTheme.neonPink.opacity(0.24), in: Capsule())
                         .foregroundStyle(KTVTheme.neonPink)
                     }
-                    .disabled(library.isImporting)
 
                     Button {
                         showAudioImporter = true
@@ -339,11 +410,23 @@ struct SongLibraryView: View {
                                 .foregroundStyle(ai.useAiSeparation ? .black : .white)
                         }
                         .buttonStyle(.plain)
-                    } else if !ai.isDownloading {
+                    } else if ai.isDownloading {
                         Button {
-                            Task { await ai.downloadModel() }
+                            ai.pauseDownload()
                         } label: {
-                            Text("免费下载")
+                            Text("暂停 \(Int(ai.downloadProgress * 100))%")
+                                .font(.caption2.bold().monospacedDigit())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(KTVTheme.neonAmber.opacity(0.22), in: Capsule())
+                                .foregroundStyle(KTVTheme.neonAmber)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            ai.startDownload()
+                        } label: {
+                            Text(ai.hasPartialDownload ? "继续下载" : "免费下载")
                                 .font(.caption2.bold())
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
@@ -353,9 +436,9 @@ struct SongLibraryView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                if ai.isDownloading {
+                if ai.isDownloading || ai.hasPartialDownload {
                     ProgressView(value: ai.downloadProgress)
-                        .tint(KTVTheme.neonCyan)
+                        .tint(ai.isDownloading ? KTVTheme.neonCyan : KTVTheme.neonAmber)
                 }
             }
         }

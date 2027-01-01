@@ -442,17 +442,28 @@ public enum OnlineMusicService {
         return candidates
     }
 
-    /// 依次尝试多节点下载有效音频文件（自动跳过 HTML 404 或坏链，返回真实落盘路径）
-    public static func downloadBestAudio(for item: OnlineSongItem, in directory: URL) async throws -> URL {
+    /// 依次尝试多节点下载有效音频文件（支持 HTTP Range 断点续传与实时字节进度；取消/中断时绝不删 `.part` 缓存！）
+    public static func downloadBestAudio(
+        for item: OnlineSongItem,
+        in directory: URL,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws -> URL {
         let candidates = await candidateAudioURLs(for: item)
         var lastError: Error = OnlineMusicError.emptyAudioURL
         var fallbackSmallFile: URL?
         var fallbackSmallSize: Int64 = 0
 
         for (idx, cand) in candidates.enumerated() {
+            try Task.checkCancellation()
+            let partURL = directory.appendingPathComponent("cand_\(idx).\(cand.ext).part")
             let tmpDest = directory.appendingPathComponent("cand_\(idx).\(cand.ext)")
             do {
-                let (size, isAudio) = try await downloadSingleFile(from: cand.url, to: tmpDest)
+                let (size, isAudio) = try await downloadSingleFileResumable(
+                    from: cand.url,
+                    to: tmpDest,
+                    partURL: partURL,
+                    onProgress: onProgress
+                )
                 if isAudio && size >= 450_000 {
                     // 完整高质量音频（> 450KB），直接采用！
                     let finalURL = directory.appendingPathComponent("original.\(cand.ext)")
@@ -467,8 +478,17 @@ public enum OnlineMusicService {
                     fallbackSmallSize = size
                 } else {
                     try? FileManager.default.removeItem(at: tmpDest)
+                    try? FileManager.default.removeItem(at: partURL)
                 }
+            } catch is CancellationError {
+                // 取消/暂停时完整保留 partURL 以便断点续传！
+                throw CancellationError()
             } catch {
+                // 若已经下载了一定有效音频字节（>64KB）却因网络断开失败，保留 partURL 供续传，不再盲删！
+                let partialSz = (try? FileManager.default.attributesOfItem(atPath: partURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                if partialSz < 65_536 {
+                    try? FileManager.default.removeItem(at: partURL)
+                }
                 try? FileManager.default.removeItem(at: tmpDest)
                 lastError = error
             }
@@ -477,8 +497,10 @@ public enum OnlineMusicService {
         // 网易云若国内节点都未命中完整版，再尝试一次 GDStudio 作为最后兜底
         if fallbackSmallFile == nil && item.source == "netease" {
             if let gd = await resolveGDStudioStyleURL(apiBase: gdstudioApiURL, item: item) {
+                let partURL = directory.appendingPathComponent("cand_gd.\(gd.ext).part")
                 let tmpDest = directory.appendingPathComponent("cand_gd.\(gd.ext)")
-                if let (size, isAudio) = try? await downloadSingleFile(from: gd.url, to: tmpDest), isAudio && size >= 80_000 {
+                if let (size, isAudio) = try? await downloadSingleFileResumable(from: gd.url, to: tmpDest, partURL: partURL, onProgress: onProgress),
+                   isAudio && size >= 80_000 {
                     let finalURL = directory.appendingPathComponent("original.\(gd.ext)")
                     try? FileManager.default.removeItem(at: finalURL)
                     try FileManager.default.moveItem(at: tmpDest, to: finalURL)
@@ -501,34 +523,108 @@ public enum OnlineMusicService {
         throw OnlineMusicError.emptyAudioURL
     }
 
-    private static func downloadSingleFile(from url: URL, to destination: URL) async throws -> (Int64, Bool) {
+    /// 支持 HTTP Range 断点续传与 32KB 流式落盘的通用下载器（断网/暂停/杀进程后已下字节完整保留）
+    public static func downloadSingleFileResumable(
+        from url: URL,
+        to destination: URL,
+        partURL: URL,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws -> (Int64, Bool) {
+        let fm = FileManager.default
+        var existing: Int64 = (try? fm.attributesOfItem(atPath: partURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+
         var req = URLRequest(url: url, timeoutInterval: 45)
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        let (tmpURL, resp) = try await URLSession.shared.download(for: req)
-        if let http = resp as? HTTPURLResponse {
-            if http.statusCode < 200 || http.statusCode >= 300 {
+        if existing > 0 {
+            req.setValue("bytes=\(existing)-", forHTTPHeaderField: "Range")
+        }
+
+        let (asyncBytes, resp) = try await URLSession.shared.bytes(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw OnlineMusicError.downloadFailed("网络响应异常")
+        }
+
+        let alreadyDone = (http.statusCode == 416 && existing >= 16_384)
+        if !alreadyDone {
+            if http.statusCode != 200 && http.statusCode != 206 {
                 throw OnlineMusicError.httpError(http.statusCode)
             }
             let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             if ct.contains("text/html") || ct.contains("application/json") {
+                try? fm.removeItem(at: partURL)
                 return (0, false)
             }
+
+            var totalExpected: Int64? = resp.expectedContentLength > 0 ? resp.expectedContentLength : nil
+            var downloaded: Int64 = 0
+            if http.statusCode == 206 {
+                if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+                   let slash = cr.lastIndex(of: "/"),
+                   let parsedTotal = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)),
+                   parsedTotal > 0 {
+                    totalExpected = parsedTotal
+                } else if let rem = totalExpected {
+                    totalExpected = existing + rem
+                }
+                downloaded = existing
+            } else {
+                existing = 0
+                downloaded = 0
+                fm.createFile(atPath: partURL.path, contents: nil)
+            }
+
+            if !fm.fileExists(atPath: partURL.path) {
+                fm.createFile(atPath: partURL.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: partURL)
+            defer { try? handle.close() }
+            if http.statusCode == 206 && downloaded > 0 {
+                try handle.seekToEnd()
+            } else {
+                try handle.truncate(atOffset: 0)
+            }
+            onProgress?(downloaded, totalExpected)
+
+            var buffer = Data()
+            buffer.reserveCapacity(32_768)
+            for try await byte in asyncBytes {
+                try Task.checkCancellation()
+                buffer.append(byte)
+                if buffer.count >= 32_768 {
+                    try handle.write(contentsOf: buffer)
+                    downloaded += Int64(buffer.count)
+                    buffer.removeAll(keepingCapacity: true)
+                    onProgress?(downloaded, totalExpected)
+                }
+            }
+            if !buffer.isEmpty {
+                try handle.write(contentsOf: buffer)
+                downloaded += Int64(buffer.count)
+                onProgress?(downloaded, totalExpected)
+            }
+            try handle.close()
         }
-        try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.moveItem(at: tmpURL, to: destination)
-        let attrs = try FileManager.default.attributesOfItem(atPath: destination.path)
+
+        let attrs = try fm.attributesOfItem(atPath: partURL.path)
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        if size < 16_384 { return (size, false) }
+        if size < 16_384 {
+            try? fm.removeItem(at: partURL)
+            return (size, false)
+        }
 
         // 检查文件头不是 HTML/JSON 文本页
-        if let fh = try? FileHandle(forReadingFrom: destination) {
+        if let fh = try? FileHandle(forReadingFrom: partURL) {
             let head = fh.readData(ofLength: 32)
             try? fh.close()
             if let s = String(data: head, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                s.hasPrefix("<html") || s.hasPrefix("<!doctype") || s.hasPrefix("{") {
+                try? fm.removeItem(at: partURL)
                 return (0, false)
             }
         }
+
+        try? fm.removeItem(at: destination)
+        try fm.moveItem(at: partURL, to: destination)
         return (size, true)
     }
 

@@ -162,14 +162,14 @@ fun AIExtensionsHubScreen(
                             color = KTVColors.NeonCyan
                         )
                         else -> Text(
-                            "下载",
+                            "下载/续传",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .background(KTVColors.AccentBrush)
-                                .clickable { scope.launch { repo.aiModelManager.downloadModel() } }
+                                .clickable { repo.aiModelManager.startDownload() }
                                 .padding(horizontal = 11.dp, vertical = 5.dp)
                         )
                     }

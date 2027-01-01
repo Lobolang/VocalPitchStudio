@@ -259,8 +259,15 @@ object OnlineMusicService {
         }
     }
 
-    /** 多节点容灾下载高清完整音频（国内 .cn 320kbps 优先，自动跳过 HTML 404 或试听短片） */
-    fun downloadBestAudio(apiBase: String, useCustomApi: Boolean, item: OnlineSongItem, dir: File): File {
+    /** 多节点容灾下载高清完整音频（支持 HTTP Range 断点续传与字节进度；取消/断网时绝不删 `.part` 缓存！） */
+    fun downloadBestAudio(
+        apiBase: String,
+        useCustomApi: Boolean,
+        item: OnlineSongItem,
+        dir: File,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+        onProgress: ((Long, Long?) -> Unit)? = null
+    ): File {
         val candidates = ArrayList<Pair<String, String>>()
         if (!item.directAudioUrl.isNullOrBlank()) {
             candidates.add(item.directAudioUrl to inferExtension(item.directAudioUrl))
@@ -288,10 +295,12 @@ object OnlineMusicService {
         var fallbackSize = 0L
 
         for ((idx, pair) in candidates.withIndex()) {
+            if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
             val (u, ext) = pair
+            val part = File(dir, "cand_$idx.$ext.part")
             val tmp = File(dir, "cand_$idx.$ext")
             try {
-                val (size, ok) = downloadSingleAudio(u, tmp)
+                val (size, ok) = downloadSingleAudioResumable(u, tmp, part, isCancelled, onProgress)
                 if (ok && size >= 450_000L) {
                     fallbackSmall?.delete()
                     val finalFile = File(dir, "original.$ext")
@@ -304,16 +313,21 @@ object OnlineMusicService {
                     fallbackSize = size
                 } else {
                     tmp.delete()
+                    part.delete()
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Throwable) {
+                if (part.exists() && part.length() < 65_536L) part.delete()
                 tmp.delete()
             }
         }
 
         if (fallbackSmall == null && item.source == "netease") {
             resolveGDStudioUrl(GDSTUDIO_API_URL, item)?.let { (u, ext) ->
+                val part = File(dir, "cand_gd.$ext.part")
                 val tmp = File(dir, "cand_gd.$ext")
-                val res = runCatching { downloadSingleAudio(u, tmp) }.getOrNull()
+                val res = runCatching { downloadSingleAudioResumable(u, tmp, part, isCancelled, onProgress) }.getOrNull()
                 if (res != null && res.second && res.first >= 80_000L) {
                     val finalFile = File(dir, "original.$ext")
                     if (finalFile.exists()) finalFile.delete()
@@ -389,37 +403,92 @@ object OnlineMusicService {
         }
     }
 
-    fun downloadFile(urlStr: String, destFile: File) {
-        val (size, ok) = downloadSingleAudio(urlStr, destFile)
+    fun downloadFile(
+        urlStr: String,
+        destFile: File,
+        partFile: File = File(destFile.parentFile, "${destFile.name}.part"),
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+        onProgress: ((Long, Long?) -> Unit)? = null
+    ) {
+        val (size, ok) = downloadSingleAudioResumable(urlStr, destFile, partFile, isCancelled, onProgress)
         if (!ok || size < 16_384L) {
             throw IllegalStateException("下载到的文件过小或并非有效音频，请切换音源重试")
         }
     }
 
-    private fun downloadSingleAudio(urlStr: String, destFile: File): Pair<Long, Boolean> {
+    fun downloadSingleAudioResumable(
+        urlStr: String,
+        destFile: File,
+        partFile: File,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+        onProgress: ((Long, Long?) -> Unit)? = null
+    ): Pair<Long, Boolean> {
+        val existing = if (partFile.exists()) partFile.length() else 0L
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = true
             connectTimeout = 15_000
             readTimeout = 45_000
             setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+            if (existing > 0L) {
+                setRequestProperty("Range", "bytes=$existing-")
+            }
         }
         return try {
             val code = conn.responseCode
-            if (code !in 200..299) return 0L to false
-            val ct = (conn.contentType ?: "").lowercase()
-            if (ct.contains("text/html") || ct.contains("application/json")) return 0L to false
-            conn.inputStream.use { input ->
-                destFile.outputStream().use { output -> input.copyTo(output) }
+            val alreadyDone = (code == 416 && existing >= 16_384L)
+            if (!alreadyDone) {
+                if (code != 200 && code != 206) return 0L to false
+                val ct = (conn.contentType ?: "").lowercase()
+                if (ct.contains("text/html") || ct.contains("application/json")) {
+                    partFile.delete()
+                    return 0L to false
+                }
+                val isResuming = (code == 206 && existing > 0L)
+                var totalExpected: Long? = if (conn.contentLengthLong > 0L) conn.contentLengthLong else null
+                if (isResuming) {
+                    val cr = conn.getHeaderField("Content-Range")
+                    val slash = cr?.lastIndexOf('/') ?: -1
+                    val parsedTotal = if (slash >= 0) cr!!.substring(slash + 1).trim().toLongOrNull() else null
+                    totalExpected = when {
+                        parsedTotal != null && parsedTotal > 0L -> parsedTotal
+                        totalExpected != null -> existing + totalExpected
+                        else -> null
+                    }
+                }
+                var downloaded = if (isResuming) existing else 0L
+                onProgress?.invoke(downloaded, totalExpected)
+                conn.inputStream.use { input ->
+                    java.io.FileOutputStream(partFile, isResuming).use { output ->
+                        val buf = ByteArray(32768)
+                        while (true) {
+                            if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            output.write(buf, 0, r)
+                            downloaded += r
+                            onProgress?.invoke(downloaded, totalExpected)
+                        }
+                    }
+                }
             }
-            val size = destFile.length()
-            if (size < 16_384L) return size to false
+            val size = partFile.length()
+            if (size < 16_384L) {
+                partFile.delete()
+                return size to false
+            }
             val head = ByteArray(32)
-            val read = destFile.inputStream().use { it.read(head) }
+            val read = partFile.inputStream().use { it.read(head) }
             if (read > 0) {
                 val headStr = String(head, 0, read, Charsets.UTF_8).trimStart().lowercase()
                 if (headStr.startsWith("<html") || headStr.startsWith("<!doctype") || headStr.startsWith("{")) {
+                    partFile.delete()
                     return 0L to false
                 }
+            }
+            if (destFile.exists()) destFile.delete()
+            if (!partFile.renameTo(destFile)) {
+                partFile.copyTo(destFile, overwrite = true)
+                partFile.delete()
             }
             size to true
         } finally {

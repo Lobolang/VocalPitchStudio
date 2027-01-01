@@ -47,6 +47,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.vocalpitchstudio.app.audio.OnlineMusicService
 import com.vocalpitchstudio.app.audio.OnlineMusicSource
 import com.vocalpitchstudio.app.audio.OnlineSongItem
+import com.vocalpitchstudio.app.audio.PendingImportJob
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
 import com.vocalpitchstudio.app.model.SongPackage
 import kotlinx.coroutines.Dispatchers
@@ -69,7 +70,10 @@ fun SongLibraryScreen(
     val aiEnabled by repo.aiModelManager.useAiSeparation.collectAsState()
     val aiDownloading by repo.aiModelManager.isDownloading.collectAsState()
     val aiDownloadProg by repo.aiModelManager.downloadProgress.collectAsState()
+    val aiPartialBytes by repo.aiModelManager.partialDownloadedBytes.collectAsState()
     val aiStatus by repo.aiModelManager.statusMessage.collectAsState()
+    val pendingImports by repo.pendingImports.collectAsState()
+    val activeImportJobId by repo.activeImportJobId.collectAsState()
     val scope = rememberCoroutineScope()
 
     var lrcTargetSong by remember { mutableStateOf<SongPackage?>(null) }
@@ -77,7 +81,7 @@ fun SongLibraryScreen(
 
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
-            scope.launch { repo.importSong(uri) }
+            repo.startImportSong(uri)
         }
     }
 
@@ -110,7 +114,7 @@ fun SongLibraryScreen(
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(KTVColors.NeonPink.copy(alpha = 0.22f))
-                        .clickable(enabled = !isImporting) { showOnlineSearch = true }
+                        .clickable { showOnlineSearch = true }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 )
                 Text(
@@ -162,25 +166,37 @@ fun SongLibraryScreen(
                                 .clickable { repo.aiModelManager.toggleUseAi() }
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         )
-                    } else if (!aiDownloading) {
+                    } else if (aiDownloading) {
                         Text(
-                            "免费下载",
+                            "暂停 ${(aiDownloadProg * 100).toInt()}%",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KTVColors.NeonAmber,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(KTVColors.NeonAmber.copy(alpha = 0.20f))
+                                .clickable { repo.aiModelManager.pauseDownload() }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    } else {
+                        Text(
+                            if (aiPartialBytes > 0L) "继续下载" else "免费下载",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .background(KTVColors.AccentBrush)
-                                .clickable { scope.launch { repo.aiModelManager.downloadModel() } }
+                                .clickable { repo.aiModelManager.startDownload() }
                                 .padding(horizontal = 11.dp, vertical = 5.dp)
                         )
                     }
                 }
-                if (aiDownloading) {
+                if (aiDownloading || aiPartialBytes > 0L) {
                     LinearProgressIndicator(
                         progress = { aiDownloadProg.coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
-                        color = KTVColors.NeonCyan,
+                        color = if (aiDownloading) KTVColors.NeonCyan else KTVColors.NeonAmber,
                         trackColor = Color.White.copy(alpha = 0.12f)
                     )
                 }
@@ -191,7 +207,7 @@ fun SongLibraryScreen(
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(progress.stage, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        Text(progress.stage, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White, modifier = Modifier.weight(1f), maxLines = 2)
                         Text("${(progress.fraction * 100).toInt()}%", fontSize = 12.sp, color = KTVColors.NeonCyan)
                     }
                     LinearProgressIndicator(
@@ -200,7 +216,75 @@ fun SongLibraryScreen(
                         color = KTVColors.NeonPink,
                         trackColor = Color.White.copy(alpha = 0.12f)
                     )
-                    Text("自动在手机本地过滤背景音乐、提取原唱音高线并解析 MP3 内嵌歌词。", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("切页或退出自动保留断点数据，随时续传。", fontSize = 11.sp, color = KTVColors.TextSecondary)
+                        if (activeImportJobId != null) {
+                            Text(
+                                "暂停保留",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KTVColors.NeonAmber,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(KTVColors.NeonAmber.copy(alpha = 0.20f))
+                                    .clickable { repo.pauseCurrentImport() }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val resumableJobs = pendingImports.filter { it.id != activeImportJobId }
+        if (resumableJobs.isNotEmpty()) {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text("↻ 未完成的下载（已保留断点数据）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonAmber)
+                    resumableJobs.forEach { job ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.Black.copy(alpha = 0.28f))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    if (job.artist.isBlank()) job.title else "${job.artist} - ${job.title}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(job.statusSummary(), fontSize = 10.5.sp, color = KTVColors.TextSecondary, maxLines = 1)
+                            }
+                            Text(
+                                "▶ 继续",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(KTVColors.AccentBrush)
+                                    .clickable(enabled = !isImporting) { repo.resumePendingImport(job) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                            Text(
+                                "✕",
+                                fontSize = 12.sp,
+                                color = KTVColors.TextSecondary,
+                                modifier = Modifier.clickable { repo.discardPendingImport(job) }.padding(4.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -336,7 +420,7 @@ fun SongLibraryScreen(
                                             color = KTVColors.NeonPink,
                                             fontWeight = FontWeight.Bold,
                                             modifier = Modifier.clickable {
-                                                scope.launch { repo.reseparateWithAi(song) }
+                                                repo.startReseparateWithAi(song)
                                             }
                                         )
                                     } else if (song.separationMode == "ai_mdx" && !isImporting) {
@@ -350,7 +434,7 @@ fun SongLibraryScreen(
                                                 .clip(CircleShape)
                                                 .background(KTVColors.NeonAmber.copy(alpha = 0.14f))
                                                 .clickable(enabled = refiningSongId == null) {
-                                                    scope.launch { repo.reanalyzeSongFromSeparatedStems(song, showUserFeedback = true) }
+                                                    repo.startReanalyzeSongFromSeparatedStems(song, showUserFeedback = true)
                                                 }
                                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
@@ -393,14 +477,15 @@ fun SongLibraryScreen(
 
     if (showOnlineSearch) {
         OnlineSongSearchDialog(
+            repo = repo,
             onDismiss = { showOnlineSearch = false },
             onPickSong = { item ->
                 showOnlineSearch = false
-                scope.launch { repo.importOnlineSong(item) }
+                repo.startImportOnlineSong(item)
             },
             onImportDirectUrl = { url, title ->
                 showOnlineSearch = false
-                scope.launch { repo.importFromDirectUrl(url, title) }
+                repo.startImportDirectUrl(url, title)
             }
         )
     }
@@ -408,20 +493,24 @@ fun SongLibraryScreen(
 
 @Composable
 private fun OnlineSongSearchDialog(
+    repo: SongLibraryRepository,
     onDismiss: () -> Unit,
     onPickSong: (OnlineSongItem) -> Unit,
     onImportDirectUrl: (String, String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var keyword by remember { mutableStateOf("") }
-    var selectedSource by remember { mutableStateOf(OnlineMusicSource.NETEASE) }
-    var results by remember { mutableStateOf<List<OnlineSongItem>>(emptyList()) }
-    var currentPage by remember { mutableIntStateOf(1) }
-    var hasMore by remember { mutableStateOf(false) }
+    val keyword by repo.onlineSearchKeyword.collectAsState()
+    val selectedSource by repo.onlineSearchSource.collectAsState()
+    val results by repo.onlineSearchResults.collectAsState()
+    val currentPage by repo.onlineSearchPage.collectAsState()
+    val hasMore by repo.onlineSearchHasMore.collectAsState()
+    val errorText by repo.onlineSearchError.collectAsState()
+    val isImporting by repo.isImporting.collectAsState()
+    val pendingImports by repo.pendingImports.collectAsState()
+
     var isSearching by remember { mutableStateOf(false) }
     var isLoadingMore by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
     var lastSearchMs by remember { mutableLongStateOf(0L) }
 
     var showSettings by remember { mutableStateOf(false) }
@@ -439,9 +528,7 @@ private fun OnlineSongSearchDialog(
 
         isSearching = true
         isLoadingMore = false
-        currentPage = 1
-        hasMore = false
-        errorText = null
+        repo.setOnlineSearchError(null)
         scope.launch {
             try {
                 val apiBase = OnlineMusicService.getApiBaseUrl(context)
@@ -451,13 +538,10 @@ private fun OnlineSongSearchDialog(
                 }
                 val seen = HashSet<String>()
                 val unique = list.filter { seen.add("${it.source}-${it.urlId}") }
-                results = unique
-                hasMore = list.size >= 15
-                if (unique.isEmpty()) {
-                    errorText = "未找到「$q」，可切换「网易云 / 酷我」音源重试。"
-                }
+                val err = if (unique.isEmpty()) "未找到「$q」，可切换「网易云 / 酷我」音源重试。" else null
+                repo.setOnlineSearchState(unique, page = 1, hasMore = list.size >= 15, error = err)
             } catch (e: Throwable) {
-                errorText = e.message ?: "搜索失败"
+                repo.setOnlineSearchError(e.message ?: "搜索失败")
             } finally {
                 isSearching = false
             }
@@ -483,14 +567,12 @@ private fun OnlineSongSearchDialog(
                     else item.copy(id = "${item.source}-${item.urlId}-p$nextPage-$idx")
                 }
                 if (fresh.isEmpty()) {
-                    hasMore = false
+                    repo.setOnlineSearchState(results, page = currentPage, hasMore = false, error = errorText)
                 } else {
-                    results = results + fresh
-                    currentPage = nextPage
-                    hasMore = more.size >= 12
+                    repo.setOnlineSearchState(results + fresh, page = nextPage, hasMore = more.size >= 12, error = errorText)
                 }
             } catch (_: Throwable) {
-                hasMore = false
+                repo.setOnlineSearchState(results, page = currentPage, hasMore = false, error = errorText)
             } finally {
                 isLoadingMore = false
             }
@@ -530,7 +612,7 @@ private fun OnlineSongSearchDialog(
             ) {
                 OutlinedTextField(
                     value = keyword,
-                    onValueChange = { keyword = it },
+                    onValueChange = { repo.setOnlineSearchKeyword(it) },
                     placeholder = { Text("输入歌名或歌手（如：周杰伦 晴天）", fontSize = 12.sp, color = KTVColors.TextSecondary) },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -572,7 +654,7 @@ private fun OnlineSongSearchDialog(
                                 .background(if (active) KTVColors.NeonCyan.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f))
                                 .border(1.dp, if (active) KTVColors.NeonCyan else Color.Transparent, CircleShape)
                                 .clickable {
-                                    selectedSource = src
+                                    repo.setOnlineSearchSource(src)
                                     if (keyword.isNotBlank()) doSearch(src)
                                 }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
@@ -685,11 +767,27 @@ private fun OnlineSongSearchDialog(
                     }
                 }
             } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("已保留 ${results.size} 条搜索结果（关闭返回不丢失）", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                    Text(
+                        "清空结果",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = KTVColors.TextSecondary,
+                        modifier = Modifier.clickable { repo.clearOnlineSearch() }.padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(results, key = { it.id }) { item ->
+                        val jobId = PendingImportJob.makeJobId(item.source, item.urlId)
+                        val hasPending = pendingImports.any { it.id == jobId }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -710,14 +808,14 @@ private fun OnlineSongSearchDialog(
                                 )
                             }
                             Text(
-                                "⬇ 下载分离",
+                                if (hasPending) "▶ 续传分离" else "⬇ 下载分离",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .background(KTVColors.AccentBrush)
-                                    .clickable { onPickSong(item) }
+                                    .clickable(enabled = !isImporting) { onPickSong(item) }
                                     .padding(horizontal = 11.dp, vertical = 7.dp)
                             )
                         }

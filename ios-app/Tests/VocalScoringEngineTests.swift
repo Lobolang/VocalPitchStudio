@@ -815,4 +815,53 @@ final class VocalScoringEngineTests: XCTestCase {
         XCTAssertTrue(coachInput.contains("气息（Breath）"))
         XCTAssertTrue(coachInput.contains("【本场最低分维度】"))
     }
+
+    func testV246PendingImportJobDeterministicIdsAndPersistence() throws {
+        let id1 = PendingImportJob.makeJobId(source: "netease", urlId: "25642214")
+        let id2 = PendingImportJob.makeJobId(source: "netease", urlId: "25642214")
+        XCTAssertEqual(id1, id2)
+        XCTAssertEqual(id1, "online_netease_25642214")
+
+        let d1 = PendingImportJob.makeDirectJobId(urlString: "https://example.com/song.mp3")
+        let d2 = PendingImportJob.makeDirectJobId(urlString: "https://example.com/song.mp3")
+        let d3 = PendingImportJob.makeDirectJobId(urlString: "https://example.com/other.mp3")
+        XCTAssertEqual(d1, d2)
+        XCTAssertNotEqual(d1, d3)
+
+        let partial = PendingImportJob(
+            id: id1,
+            title: "爱错",
+            artist: "王力宏",
+            source: "netease",
+            urlId: "25642214",
+            lyricId: "25642214",
+            downloadedAudioFilename: nil,
+            downloadedBytes: 3_145_728,
+            expectedBytes: 6_291_456,
+            stage: "downloading"
+        )
+        XCTAssertFalse(partial.isAudioReady)
+        XCTAssertTrue(partial.statusSummary.contains("50%"))
+        XCTAssertTrue(partial.statusSummary.contains("断点续传"))
+
+        let data = try JSONEncoder().encode(partial)
+        let decoded = try JSONDecoder().decode(PendingImportJob.self, from: data)
+        XCTAssertEqual(decoded.id, partial.id)
+        XCTAssertEqual(decoded.downloadedBytes, 3_145_728)
+
+        let ready = PendingImportJob(
+            id: id1,
+            title: "爱错",
+            artist: "王力宏",
+            source: "netease",
+            urlId: "25642214",
+            lyricId: "25642214",
+            downloadedAudioFilename: "original.mp3",
+            downloadedBytes: 6_291_456,
+            expectedBytes: 6_291_456,
+            stage: "downloaded"
+        )
+        XCTAssertTrue(ready.isAudioReady)
+        XCTAssertTrue(ready.statusSummary.contains("AI 分离"))
+    }
 }

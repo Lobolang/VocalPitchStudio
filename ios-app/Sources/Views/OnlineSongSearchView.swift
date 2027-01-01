@@ -5,14 +5,8 @@ struct OnlineSongSearchView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(SongLibraryStore.self) private var library
 
-    @State private var keyword: String = ""
-    @State private var selectedSource: OnlineMusicSource = .netease
-    @State private var results: [OnlineSongItem] = []
-    @State private var currentPage: Int = 1
-    @State private var hasMore: Bool = false
     @State private var isSearching: Bool = false
     @State private var isLoadingMore: Bool = false
-    @State private var searchError: String?
     @State private var lastSearchDate: Date = .distantPast
 
     // 自定义音源 & 直链设置区
@@ -21,6 +15,13 @@ struct OnlineSongSearchView: View {
     @State private var directUrlText: String = ""
     @State private var directTitleText: String = ""
     @State private var settingsSavedHint: String?
+
+    private var keywordBinding: Binding<String> {
+        Binding(
+            get: { library.onlineSearchKeyword },
+            set: { library.onlineSearchKeyword = $0 }
+        )
+    }
 
     var body: some View {
         NavigationStack {
@@ -34,12 +35,12 @@ struct OnlineSongSearchView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "magnifyingglass")
                                     .foregroundStyle(.secondary)
-                                TextField("输入歌名或歌手（如：周杰伦 晴天）", text: $keyword)
+                                TextField("输入歌名或歌手（如：周杰伦 晴天）", text: keywordBinding)
                                     .submitLabel(.search)
                                     .onSubmit { triggerSearch() }
-                                if !keyword.isEmpty {
+                                if !library.onlineSearchKeyword.isEmpty {
                                     Button {
-                                        keyword = ""
+                                        library.onlineSearchKeyword = ""
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .foregroundStyle(.secondary)
@@ -62,15 +63,15 @@ struct OnlineSongSearchView: View {
                                     .foregroundStyle(.white)
                             }
                             .buttonStyle(.plain)
-                            .disabled(isSearching || keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(isSearching || library.onlineSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
 
                         HStack(spacing: 8) {
                             ForEach(OnlineMusicSource.allCases) { src in
-                                let active = (selectedSource == src)
+                                let active = (library.onlineSearchSource == src)
                                 Button {
-                                    selectedSource = src
-                                    if !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    library.onlineSearchSource = src
+                                    if !library.onlineSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         triggerSearch()
                                     }
                                 } label: {
@@ -106,7 +107,7 @@ struct OnlineSongSearchView: View {
                             .padding(.horizontal)
                     }
 
-                    if let err = searchError {
+                    if let err = library.onlineSearchError {
                         Text(err)
                             .font(.caption)
                             .foregroundStyle(KTVTheme.neonAmber)
@@ -114,13 +115,31 @@ struct OnlineSongSearchView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    // 3. 搜索结果列表
+                    if library.isImporting {
+                        HStack(spacing: 8) {
+                            ProgressView().scaleEffect(0.75).tint(KTVTheme.neonCyan)
+                            Text(library.importProgress.stage)
+                                .font(.caption2.bold())
+                                .foregroundStyle(KTVTheme.neonCyan)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(Int(library.importProgress.fraction * 100))%")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(KTVTheme.neonCyan.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal)
+                    }
+
+                    // 3. 搜索结果列表（持久化在 SongLibraryStore，下拉返回/重新打开仍完整保留！）
                     if isSearching {
                         Spacer()
                         ProgressView("正在搜索在线曲库...")
                             .tint(KTVTheme.neonCyan)
                         Spacer()
-                    } else if results.isEmpty {
+                    } else if library.onlineSearchResults.isEmpty {
                         Spacer()
                         VStack(spacing: 10) {
                             Image(systemName: "music.note.tv")
@@ -136,8 +155,24 @@ struct OnlineSongSearchView: View {
                         }
                         Spacer()
                     } else {
+                        HStack {
+                            Text("已保留 \(library.onlineSearchResults.count) 条搜索结果（下拉返回不丢失）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("清空结果") {
+                                library.clearOnlineSearch()
+                            }
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 18)
+
                         List {
-                            ForEach(results) { item in
+                            ForEach(library.onlineSearchResults) { item in
+                                let jobId = PendingImportJob.makeJobId(source: item.source, urlId: item.urlId)
+                                let pendingMatch = library.pendingImports.first(where: { $0.id == jobId })
                                 HStack(spacing: 10) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(item.name)
@@ -153,11 +188,11 @@ struct OnlineSongSearchView: View {
                                     Button {
                                         let picked = item
                                         dismiss()
-                                        Task { await library.importOnlineSong(picked) }
+                                        library.startImportOnlineSong(picked)
                                     } label: {
                                         HStack(spacing: 4) {
-                                            Image(systemName: "arrow.down.circle.fill")
-                                            Text("下载分离")
+                                            Image(systemName: pendingMatch != nil ? "play.circle.fill" : "arrow.down.circle.fill")
+                                            Text(pendingMatch != nil ? "续传分离" : "下载分离")
                                         }
                                         .font(.caption.bold())
                                         .padding(.horizontal, 11)
@@ -166,6 +201,8 @@ struct OnlineSongSearchView: View {
                                         .foregroundStyle(.white)
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(library.isImporting)
+                                    .opacity(library.isImporting ? 0.5 : 1.0)
                                 }
                                 .padding(.vertical, 4)
                                 .listRowBackground(Color.white.opacity(0.05))
@@ -177,16 +214,16 @@ struct OnlineSongSearchView: View {
                                 if isLoadingMore {
                                     HStack(spacing: 8) {
                                         ProgressView().tint(KTVTheme.neonCyan)
-                                        Text("正在加载第 \(currentPage + 1) 页…")
+                                        Text("正在加载第 \(library.onlineSearchPage + 1) 页…")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
                                     .padding(.vertical, 10)
-                                } else if hasMore {
+                                } else if library.onlineSearchHasMore {
                                     Button {
                                         loadNextPage()
                                     } label: {
-                                        Text("加载更多（已显示 \(results.count) 首）")
+                                        Text("加载更多（已显示 \(library.onlineSearchResults.count) 首）")
                                             .font(.caption.bold())
                                             .padding(.horizontal, 16)
                                             .padding(.vertical, 8)
@@ -198,7 +235,7 @@ struct OnlineSongSearchView: View {
                                     .padding(.vertical, 8)
                                     .onAppear { loadNextPage() }
                                 } else {
-                                    Text("已显示全部搜索结果（共 \(results.count) 首）")
+                                    Text("已显示全部搜索结果（共 \(library.onlineSearchResults.count) 首）")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .padding(.vertical, 10)
@@ -244,7 +281,7 @@ struct OnlineSongSearchView: View {
                         let u = directUrlText
                         let t = directTitleText
                         dismiss()
-                        Task { await library.importFromDirectURL(u, customTitle: t) }
+                        library.startImportDirectURL(u, customTitle: t)
                     }
                     .font(.caption.bold())
                     .padding(.horizontal, 12)
@@ -296,7 +333,7 @@ struct OnlineSongSearchView: View {
     }
 
     private func triggerSearch() {
-        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = library.onlineSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         let now = Date()
         if now.timeIntervalSince(lastSearchDate) < 0.8 && isSearching { return }
@@ -304,37 +341,37 @@ struct OnlineSongSearchView: View {
 
         isSearching = true
         isLoadingMore = false
-        currentPage = 1
-        hasMore = false
-        searchError = nil
-        let src = selectedSource
+        library.onlineSearchPage = 1
+        library.onlineSearchHasMore = false
+        library.onlineSearchError = nil
+        let src = library.onlineSearchSource
         Task {
             do {
                 let items = try await OnlineMusicService.searchSongs(keyword: q, source: src, count: 25, page: 1)
                 var seen = Set<String>()
                 let unique = items.filter { seen.insert("\($0.source)-\($0.urlId)").inserted }
-                results = unique
-                hasMore = items.count >= 15
+                library.onlineSearchResults = unique
+                library.onlineSearchHasMore = items.count >= 15
                 if unique.isEmpty {
-                    searchError = "未找到「\(q)」，可尝试切换「网易云 / 酷我」音源重试。"
+                    library.onlineSearchError = "未找到「\(q)」，可尝试切换「网易云 / 酷我」音源重试。"
                 }
             } catch {
-                searchError = error.localizedDescription
+                library.onlineSearchError = error.localizedDescription
             }
             isSearching = false
         }
     }
 
     private func loadNextPage() {
-        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, hasMore, !isSearching, !isLoadingMore else { return }
+        let q = library.onlineSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, library.onlineSearchHasMore, !isSearching, !isLoadingMore else { return }
         isLoadingMore = true
-        let nextPage = currentPage + 1
-        let src = selectedSource
+        let nextPage = library.onlineSearchPage + 1
+        let src = library.onlineSearchSource
         Task {
             do {
                 let more = try await OnlineMusicService.searchSongs(keyword: q, source: src, count: 25, page: nextPage)
-                var seen = Set(results.map { "\($0.source)-\($0.urlId)" })
+                var seen = Set(library.onlineSearchResults.map { "\($0.source)-\($0.urlId)" })
                 let fresh = more.enumerated().compactMap { idx, item -> OnlineSongItem? in
                     guard seen.insert("\(item.source)-\(item.urlId)").inserted else { return nil }
                     return OnlineSongItem(
@@ -349,14 +386,14 @@ struct OnlineSongSearchView: View {
                     )
                 }
                 if fresh.isEmpty {
-                    hasMore = false
+                    library.onlineSearchHasMore = false
                 } else {
-                    results.append(contentsOf: fresh)
-                    currentPage = nextPage
-                    hasMore = more.count >= 12
+                    library.onlineSearchResults.append(contentsOf: fresh)
+                    library.onlineSearchPage = nextPage
+                    library.onlineSearchHasMore = more.count >= 12
                 }
             } catch {
-                hasMore = false
+                library.onlineSearchHasMore = false
             }
             isLoadingMore = false
         }

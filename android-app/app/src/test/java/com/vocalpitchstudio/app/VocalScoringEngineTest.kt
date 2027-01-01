@@ -645,4 +645,37 @@ class VocalScoringEngineTest {
         assertTrue(coachInput.contains("气息（Breath）"))
         assertTrue(coachInput.contains("【本场最低分维度】"))
     }
+
+    @Test
+    fun testV246PendingImportJobDeterministicIdsAndSummary() {
+        val id1 = com.vocalpitchstudio.app.audio.PendingImportJob.makeJobId("netease", "25642214")
+        val id2 = com.vocalpitchstudio.app.audio.PendingImportJob.makeJobId("netease", "25642214")
+        assertEquals(id1, id2)
+        assertEquals("online_netease_25642214", id1)
+
+        val d1 = com.vocalpitchstudio.app.audio.PendingImportJob.makeDirectJobId("https://example.com/song.mp3")
+        val d2 = com.vocalpitchstudio.app.audio.PendingImportJob.makeDirectJobId("https://example.com/song.mp3")
+        val d3 = com.vocalpitchstudio.app.audio.PendingImportJob.makeDirectJobId("https://example.com/other.mp3")
+        assertEquals(d1, d2)
+        assertTrue(d1 != d3)
+
+        val partial = com.vocalpitchstudio.app.audio.PendingImportJob(
+            id = id1,
+            title = "爱错",
+            artist = "王力宏",
+            source = "netease",
+            urlId = "25642214",
+            lyricId = "25642214",
+            downloadedBytes = 3_145_728L,
+            expectedBytes = 6_291_456L,
+            stage = "downloading"
+        )
+        assertTrue(!partial.isAudioReady)
+        assertTrue(partial.statusSummary().contains("50%"))
+        assertTrue(partial.statusSummary().contains("断点续传"))
+
+        val ready = partial.copy(downloadedAudioFilename = "original.mp3", stage = "downloaded")
+        assertTrue(ready.isAudioReady)
+        assertTrue(ready.statusSummary().contains("AI 分离"))
+    }
 }

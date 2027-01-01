@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：彻底根治「唱功报告」下拉与详情页滑动掉帧卡顿——1）历史报告列表改用懒加载路由 NavigationLink(value:) + 后台线程解码与内存缓存，消除每滑过一条就同步反序列化数 MB 参考谱导致的 200–400ms 卡顿；2）复盘详情页缓存切片参考谱、音频文件状态与 Markdown 预解析，改用 LazyVStack、零 GeometryReader 进度条与 Metal 雷达渲染，满帧顺滑滚动。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：1）在线搜歌结果会话级持久化——搜索后下拉关闭、切换页面或返回再打开搜歌，关键词、音源与已翻页结果全部完整保留（支持手动一键清空）；2）全链路 HTTP Range 断点续传与中途退出恢复——无论是下载 32MB AI 人声分离模型还是在线歌曲/直链，中途切页、暂停、切后台或杀进程退出，已下载字节与缓存音频均完整留存，重新进入一键接着下或直接续做离线分离。",
                               "minOSVersion": min_os
                           }
                       ],

@@ -121,8 +121,8 @@ struct AIExtensionsHubView: View {
                             .frame(width: 60)
                             .tint(KTVTheme.neonCyan)
                     } else {
-                        Button("下载") {
-                            Task { await library.aiModelManager.downloadModel() }
+                        Button(library.aiModelManager.hasPartialDownload ? "继续下载" : "下载") {
+                            library.aiModelManager.startDownload()
                         }
                         .font(.caption2.bold())
                         .padding(.horizontal, 10)

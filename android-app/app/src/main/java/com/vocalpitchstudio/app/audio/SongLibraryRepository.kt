@@ -9,28 +9,133 @@ import com.vocalpitchstudio.app.model.ReferenceAnalysis
 import com.vocalpitchstudio.app.model.SeparationProgress
 import com.vocalpitchstudio.app.model.SongPackage
 import com.vocalpitchstudio.app.model.VocalReport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 
 /**
- * Android 本地离线曲库、LRC 歌词与历史唱功报告仓库（用户个人干声仅放临时 cacheDir，退出报告即销毁）。
+ * 持久化未完成的在线下载/分离任务（存盘于 filesDir/pending_downloads/<id>/pending_job.json，切页/退出后完整保留）
+ */
+data class PendingImportJob(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val source: String, // "netease" | "kuwo" | "joox" | "direct"
+    val urlId: String,
+    val lyricId: String,
+    val directAudioUrl: String? = null,
+    val downloadedAudioFilename: String? = null,
+    val downloadedBytes: Long = 0L,
+    val expectedBytes: Long = 0L,
+    val stage: String = "downloading", // "downloading" | "downloaded"
+    val updatedAtMs: Long = System.currentTimeMillis()
+) {
+    val isAudioReady: Boolean
+        get() = stage == "downloaded" && !downloadedAudioFilename.isNullOrBlank()
+
+    fun statusSummary(): String {
+        if (isAudioReady) return "音频已下载就绪 · 点继续直接 AI 分离"
+        if (downloadedBytes > 0L) {
+            val dl = AIModelManager.formatMB(downloadedBytes)
+            if (expectedBytes > downloadedBytes) {
+                val tot = AIModelManager.formatMB(expectedBytes)
+                val pct = ((downloadedBytes.toDouble() / expectedBytes.toDouble()) * 100.0).toInt()
+                return "已缓存 $dl / $tot ($pct%) · 断点续传"
+            }
+            return "已缓存 $dl · 断点续传"
+        }
+        return "待继续下载"
+    }
+
+    companion object {
+        fun makeJobId(source: String, urlId: String): String {
+            val safeSrc = source.filter { it.isLetterOrDigit() || it == '_' }
+            val safeId = urlId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+            return if (safeId.isNotEmpty()) "online_${safeSrc}_${safeId.take(48)}"
+            else "online_${safeSrc}_${urlId.hashCode().toUInt()}"
+        }
+
+        fun makeDirectJobId(urlStr: String): String {
+            var h = -3750763034362895579L // FNV-1a 64-bit
+            for (b in urlStr.toByteArray(Charsets.UTF_8)) {
+                h = h xor (b.toLong() and 0xFFL)
+                h *= 1099511628211L
+            }
+            return String.format("direct_%016x", h)
+        }
+    }
+}
+
+/**
+ * Android 本地离线曲库、LRC 歌词与历史唱功报告仓库（应用级作用域驱动下载/分离，切换 Tab 绝不中断，支持 HTTP Range 断点续传）。
  */
 class SongLibraryRepository(private val context: Context) {
     private val gson = Gson()
     val aiModelManager = AIModelManager(context)
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var activeImportJob: Job? = null
+
     private val songsRoot = File(context.filesDir, "songs").apply { mkdirs() }
     private val reportsRoot = File(context.filesDir, "reports").apply { mkdirs() }
+    private val pendingDownloadsRoot = File(context.filesDir, "pending_downloads").apply { mkdirs() }
 
     private val _songs = MutableStateFlow<List<SongPackage>>(emptyList())
     val songs: StateFlow<List<SongPackage>> = _songs.asStateFlow()
 
     private val _reports = MutableStateFlow<List<VocalReport>>(emptyList())
     val reports: StateFlow<List<VocalReport>> = _reports.asStateFlow()
+
+    private val _pendingImports = MutableStateFlow<List<PendingImportJob>>(emptyList())
+    val pendingImports: StateFlow<List<PendingImportJob>> = _pendingImports.asStateFlow()
+
+    private val _activeImportJobId = MutableStateFlow<String?>(null)
+    val activeImportJobId: StateFlow<String?> = _activeImportJobId.asStateFlow()
+
+    // v2.4.6 在线搜歌持久会话状态（关闭/下拉返回或切 Tab 后搜索结果不丢失！）
+    private val _onlineSearchKeyword = MutableStateFlow("")
+    val onlineSearchKeyword: StateFlow<String> = _onlineSearchKeyword.asStateFlow()
+
+    private val _onlineSearchSource = MutableStateFlow(OnlineMusicSource.NETEASE)
+    val onlineSearchSource: StateFlow<OnlineMusicSource> = _onlineSearchSource.asStateFlow()
+
+    private val _onlineSearchResults = MutableStateFlow<List<OnlineSongItem>>(emptyList())
+    val onlineSearchResults: StateFlow<List<OnlineSongItem>> = _onlineSearchResults.asStateFlow()
+
+    private val _onlineSearchPage = MutableStateFlow(1)
+    val onlineSearchPage: StateFlow<Int> = _onlineSearchPage.asStateFlow()
+
+    private val _onlineSearchHasMore = MutableStateFlow(false)
+    val onlineSearchHasMore: StateFlow<Boolean> = _onlineSearchHasMore.asStateFlow()
+
+    private val _onlineSearchError = MutableStateFlow<String?>(null)
+    val onlineSearchError: StateFlow<String?> = _onlineSearchError.asStateFlow()
+
+    fun setOnlineSearchKeyword(value: String) { _onlineSearchKeyword.value = value }
+    fun setOnlineSearchSource(value: OnlineMusicSource) { _onlineSearchSource.value = value }
+    fun setOnlineSearchState(results: List<OnlineSongItem>, page: Int, hasMore: Boolean, error: String?) {
+        _onlineSearchResults.value = results
+        _onlineSearchPage.value = page
+        _onlineSearchHasMore.value = hasMore
+        _onlineSearchError.value = error
+    }
+    fun setOnlineSearchError(error: String?) { _onlineSearchError.value = error }
+    fun clearOnlineSearch() {
+        _onlineSearchResults.value = emptyList()
+        _onlineSearchPage.value = 1
+        _onlineSearchHasMore.value = false
+        _onlineSearchError.value = null
+    }
 
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
@@ -126,6 +231,103 @@ class SongLibraryRepository(private val context: Context) {
             ?.sortedByDescending { it.recordedAtMs }
             ?: emptyList()
         _reports.value = loadedReports
+        loadPendingImports()
+    }
+
+    fun pendingDir(jobId: String): File = File(pendingDownloadsRoot, jobId)
+
+    fun loadPendingImports() {
+        val loaded = pendingDownloadsRoot.listFiles()
+            ?.mapNotNull { dir ->
+                val meta = File(dir, "pending_job.json")
+                if (!meta.exists()) return@mapNotNull null
+                val raw = runCatching { gson.fromJson(meta.readText(), PendingImportJob::class.java) }.getOrNull()
+                    ?: return@mapNotNull null
+                val audioName = raw.downloadedAudioFilename
+                if (!audioName.isNullOrBlank() && File(dir, audioName).exists()) {
+                    val sz = File(dir, audioName).length()
+                    raw.copy(downloadedBytes = maxOf(raw.downloadedBytes, sz), stage = "downloaded")
+                } else {
+                    val maxPart = dir.listFiles()?.filter { it.extension == "part" }?.maxOfOrNull { it.length() } ?: 0L
+                    if (maxPart > 0L) raw.copy(downloadedBytes = maxOf(raw.downloadedBytes, maxPart)) else raw
+                }
+            }
+            ?.sortedByDescending { it.updatedAtMs }
+            ?: emptyList()
+        _pendingImports.value = loaded
+    }
+
+    private fun savePendingJob(job: PendingImportJob) {
+        val dir = pendingDir(job.id).apply { mkdirs() }
+        runCatching { File(dir, "pending_job.json").writeText(gson.toJson(job)) }
+        val cur = _pendingImports.value.toMutableList()
+        val idx = cur.indexOfFirst { it.id == job.id }
+        if (idx >= 0) cur[idx] = job else cur.add(0, job)
+        _pendingImports.value = cur
+    }
+
+    fun discardPendingImport(job: PendingImportJob) {
+        if (_activeImportJobId.value == job.id) {
+            activeImportJob?.cancel()
+        }
+        runCatching { pendingDir(job.id).deleteRecursively() }
+        _pendingImports.value = _pendingImports.value.filterNot { it.id == job.id }
+    }
+
+    fun pauseCurrentImport() {
+        if (!_isImporting.value) return
+        activeImportJob?.cancel()
+    }
+
+    /** 应用级启动下载与分离任务（切换底部 Tab 绝不取消！） */
+    fun startImportSong(uri: Uri) {
+        if (_isImporting.value) return
+        activeImportJob = repoScope.launch { importSong(uri) }
+    }
+
+    fun startImportOnlineSong(item: OnlineSongItem) {
+        if (_isImporting.value) {
+            _statusMessage.value = "当前有歌曲正在下载/分离，请等待完成或先点「暂停保留」"
+            return
+        }
+        activeImportJob = repoScope.launch { importOnlineSong(item) }
+    }
+
+    fun startImportDirectUrl(urlStr: String, customTitle: String = "") {
+        if (_isImporting.value) {
+            _statusMessage.value = "当前有歌曲正在下载/分离，请等待完成或先点「暂停保留」"
+            return
+        }
+        activeImportJob = repoScope.launch { importFromDirectUrl(urlStr, customTitle) }
+    }
+
+    fun startReseparateWithAi(song: SongPackage) {
+        if (_isImporting.value) return
+        activeImportJob = repoScope.launch { reseparateWithAi(song) }
+    }
+
+    fun startReanalyzeSongFromSeparatedStems(song: SongPackage, showUserFeedback: Boolean = true) {
+        if (_refiningSongId.value != null) return
+        repoScope.launch { reanalyzeSongFromSeparatedStems(song, showUserFeedback) }
+    }
+
+    fun resumePendingImport(job: PendingImportJob) {
+        if (_isImporting.value) return
+        if (job.source == "direct" && !job.directAudioUrl.isNullOrBlank()) {
+            startImportDirectUrl(job.directAudioUrl, job.title)
+        } else {
+            val item = OnlineSongItem(
+                id = job.id,
+                name = job.title,
+                artist = job.artist,
+                album = "",
+                urlId = job.urlId,
+                lyricId = job.lyricId,
+                source = job.source,
+                directAudioUrl = job.directAudioUrl
+            )
+            startImportOnlineSong(item)
+        }
     }
 
     suspend fun importSong(uri: Uri) = withContext(Dispatchers.IO) {
@@ -190,26 +392,124 @@ class SongLibraryRepository(private val context: Context) {
         if (_isImporting.value) return@withContext
         _isImporting.value = true
         _errorMessage.value = null
-        _importProgress.value = SeparationProgress("正在解析音频下载链接...", 0.04f)
 
-        val songId = UUID.randomUUID().toString()
-        val dir = songDir(songId).apply { mkdirs() }
+        val jobId = PendingImportJob.makeJobId(item.source, item.urlId)
+        _activeImportJobId.value = jobId
+        val pDir = pendingDir(jobId).apply { mkdirs() }
         val displayTitle = if (item.artist.isBlank() || item.artist == "未知歌手") item.name else "${item.artist} - ${item.name}"
         val apiBase = OnlineMusicService.getApiBaseUrl(context)
         val useCustom = OnlineMusicService.hasCustomApiUrl(context)
 
-        try {
-            _importProgress.value = SeparationProgress("正在高速下载高清音频 (${item.name})...", 0.10f)
-            val localCopy = OnlineMusicService.downloadBestAudio(apiBase, useCustom, item, dir)
+        var job = _pendingImports.value.firstOrNull { it.id == jobId } ?: PendingImportJob(
+            id = jobId,
+            title = item.name,
+            artist = item.artist,
+            source = item.source,
+            urlId = item.urlId,
+            lyricId = item.lyricId,
+            directAudioUrl = item.directAudioUrl
+        )
+        job = job.copy(updatedAtMs = System.currentTimeMillis())
+        savePendingJob(job)
 
-            _importProgress.value = SeparationProgress("正在获取官方同步歌词...", 0.24f)
-            val fetchedLrc = OnlineMusicService.fetchLyrics(apiBase, useCustom, item)
+        val songId = UUID.randomUUID().toString()
+        val dir = songDir(songId)
+
+        try {
+            val cachedAudioFile: File = if (!job.downloadedAudioFilename.isNullOrBlank() && File(pDir, job.downloadedAudioFilename!!).exists()) {
+                _importProgress.value = SeparationProgress("已命中断点缓存音频，直接开始离线分离...", 0.24f)
+                File(pDir, job.downloadedAudioFilename!!)
+            } else {
+                val hint = if (job.downloadedBytes > 0L) {
+                    "正在从 ${AIModelManager.formatMB(job.downloadedBytes)} 处断点续传 (${item.name})..."
+                } else {
+                    "正在下载高清音频 (${item.name})..."
+                }
+                _importProgress.value = SeparationProgress(hint, 0.06f)
+                var lastSaved = job.downloadedBytes
+                val currentJob = coroutineContext[Job]
+                val downloaded = OnlineMusicService.downloadBestAudio(
+                    apiBase = apiBase,
+                    useCustomApi = useCustom,
+                    item = item,
+                    dir = pDir,
+                    isCancelled = { currentJob?.isActive == false },
+                    onProgress = { dlBytes, totBytes ->
+                        val frac = if (totBytes != null && totBytes > 0L) {
+                            (0.06f + (dlBytes.toFloat() / totBytes.toFloat()) * 0.16f).coerceIn(0.06f, 0.22f)
+                        } else {
+                            (0.06f + (dlBytes.toFloat() / 8_000_000f) * 0.14f).coerceIn(0.06f, 0.20f)
+                        }
+                        val msg = if (totBytes != null && totBytes > 0L) {
+                            "正在下载 ${item.name} (${AIModelManager.formatMB(dlBytes)} / ${AIModelManager.formatMB(totBytes)})..."
+                        } else {
+                            "正在下载 ${item.name} (${AIModelManager.formatMB(dlBytes)})..."
+                        }
+                        _importProgress.value = SeparationProgress(msg, frac)
+                        if (dlBytes - lastSaved >= 262_144L) {
+                            lastSaved = dlBytes
+                            job = job.copy(
+                                downloadedBytes = dlBytes,
+                                expectedBytes = maxOf(job.expectedBytes, totBytes ?: 0L),
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                            savePendingJob(job)
+                        }
+                    }
+                )
+                val finalSz = downloaded.length()
+                job = job.copy(
+                    downloadedAudioFilename = downloaded.name,
+                    downloadedBytes = finalSz,
+                    expectedBytes = maxOf(job.expectedBytes, finalSz),
+                    stage = "downloaded",
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                savePendingJob(job)
+                downloaded
+            }
+
+            coroutineContext.ensureActive()
+
+            val pendingLrcFile = File(pDir, "lyrics.lrc")
+            val fetchedLrc = if (pendingLrcFile.exists()) {
+                runCatching { LRCParser.parse(pendingLrcFile.readText()) }.getOrNull()?.takeIf { it.lines.isNotEmpty() }
+            } else {
+                _importProgress.value = SeparationProgress("正在获取官方同步歌词...", 0.24f)
+                val remote = OnlineMusicService.fetchLyrics(apiBase, useCustom, item)
+                if (remote != null && remote.lines.isNotEmpty()) {
+                    runCatching { pendingLrcFile.writeText(LRCParser.serialize(remote)) }
+                }
+                remote
+            }
+
+            coroutineContext.ensureActive()
+
+            dir.mkdirs()
+            val localCopy = File(dir, cachedAudioFile.name)
+            cachedAudioFile.copyTo(localCopy, overwrite = true)
 
             runSeparationAndSave(localCopy, songId, displayTitle, item.artist, dir, fetchedLrc)
+
+            pDir.deleteRecursively()
+            _pendingImports.value = _pendingImports.value.filterNot { it.id == jobId }
+            _statusMessage.value = "✓ 已完成「$displayTitle」下载与离线分离"
+        } catch (e: CancellationException) {
+            dir.deleteRecursively()
+            loadPendingImports()
+            _statusMessage.value = "已暂停「${item.name}」，已下载数据已完整保留，随时点「继续」接着下"
+            throw e
         } catch (e: Throwable) {
             dir.deleteRecursively()
-            _errorMessage.value = "在线导入失败：${e.message ?: e::class.java.simpleName}"
+            loadPendingImports()
+            val cur = _pendingImports.value.firstOrNull { it.id == jobId }
+            _errorMessage.value = if (cur != null && (cur.downloadedBytes > 0L || cur.isAudioReady)) {
+                "导入中断（已保留断点数据，可点下方「继续」恢复）：${e.message ?: e::class.java.simpleName}"
+            } else {
+                "在线导入失败：${e.message ?: e::class.java.simpleName}"
+            }
         } finally {
+            _activeImportJobId.value = null
             _isImporting.value = false
         }
     }
@@ -223,23 +523,85 @@ class SongLibraryRepository(private val context: Context) {
         }
         _isImporting.value = true
         _errorMessage.value = null
-        _importProgress.value = SeparationProgress("正在下载音频直链...", 0.08f)
 
-        val songId = UUID.randomUUID().toString()
-        val dir = songDir(songId).apply { mkdirs() }
         val ext = OnlineMusicService.inferExtension(trimmed)
         val inferred = customTitle.trim().ifEmpty {
             trimmed.substringBefore('?').substringAfterLast('/').substringBeforeLast('.').ifBlank { "在线音频" }
         }
+        val jobId = PendingImportJob.makeDirectJobId(trimmed)
+        _activeImportJobId.value = jobId
+        val pDir = pendingDir(jobId).apply { mkdirs() }
+        var job = _pendingImports.value.firstOrNull { it.id == jobId } ?: PendingImportJob(
+            id = jobId,
+            title = inferred,
+            artist = "在线直链",
+            source = "direct",
+            urlId = trimmed,
+            lyricId = "",
+            directAudioUrl = trimmed
+        )
+        job = job.copy(updatedAtMs = System.currentTimeMillis())
+        savePendingJob(job)
+
+        val songId = UUID.randomUUID().toString()
+        val dir = songDir(songId)
 
         try {
-            val localCopy = File(dir, "original.$ext")
-            OnlineMusicService.downloadFile(trimmed, localCopy)
+            val cachedAudioFile: File = if (!job.downloadedAudioFilename.isNullOrBlank() && File(pDir, job.downloadedAudioFilename!!).exists()) {
+                _importProgress.value = SeparationProgress("已命中断点缓存音频，直接开始离线分离...", 0.24f)
+                File(pDir, job.downloadedAudioFilename!!)
+            } else {
+                _importProgress.value = SeparationProgress("正在下载音频直链...", 0.08f)
+                val targetFile = File(pDir, "original.$ext")
+                val partFile = File(pDir, "original.$ext.part")
+                val currentJob = coroutineContext[Job]
+                OnlineMusicService.downloadFile(
+                    urlStr = trimmed,
+                    destFile = targetFile,
+                    partFile = partFile,
+                    isCancelled = { currentJob?.isActive == false },
+                    onProgress = { dlBytes, totBytes ->
+                        val frac = if (totBytes != null && totBytes > 0L) {
+                            (0.06f + (dlBytes.toFloat() / totBytes.toFloat()) * 0.16f).coerceIn(0.06f, 0.22f)
+                        } else {
+                            (0.06f + (dlBytes.toFloat() / 8_000_000f) * 0.14f).coerceIn(0.06f, 0.20f)
+                        }
+                        _importProgress.value = SeparationProgress("正在下载直链 (${AIModelManager.formatMB(dlBytes)})...", frac)
+                    }
+                )
+                val finalSz = targetFile.length()
+                job = job.copy(
+                    downloadedAudioFilename = targetFile.name,
+                    downloadedBytes = finalSz,
+                    expectedBytes = maxOf(job.expectedBytes, finalSz),
+                    stage = "downloaded",
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                savePendingJob(job)
+                targetFile
+            }
+
+            coroutineContext.ensureActive()
+            dir.mkdirs()
+            val localCopy = File(dir, cachedAudioFile.name)
+            cachedAudioFile.copyTo(localCopy, overwrite = true)
+
             runSeparationAndSave(localCopy, songId, inferred, "在线直链", dir, null)
+
+            pDir.deleteRecursively()
+            _pendingImports.value = _pendingImports.value.filterNot { it.id == jobId }
+            _statusMessage.value = "✓ 已完成「$inferred」下载与离线分离"
+        } catch (e: CancellationException) {
+            dir.deleteRecursively()
+            loadPendingImports()
+            _statusMessage.value = "已暂停「$inferred」，已下载数据已完整保留"
+            throw e
         } catch (e: Throwable) {
             dir.deleteRecursively()
-            _errorMessage.value = "直链导入失败：${e.message ?: e::class.java.simpleName}"
+            loadPendingImports()
+            _errorMessage.value = "直链导入失败（已保留断点缓存）：${e.message ?: e::class.java.simpleName}"
         } finally {
+            _activeImportJobId.value = null
             _isImporting.value = false
         }
     }
