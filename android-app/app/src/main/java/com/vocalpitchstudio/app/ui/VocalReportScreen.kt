@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -480,13 +481,15 @@ fun VocalReportScreen(
                         .verticalScroll(rememberScrollState())
                         .padding(10.dp)
                 ) {
-                    Text(
-                        debugLogText,
-                        fontSize = 10.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color(0xFFDBEAFE),
-                        lineHeight = 14.sp
-                    )
+                    SelectionContainer {
+                        Text(
+                            debugLogText,
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFFDBEAFE),
+                            lineHeight = 14.sp
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -594,7 +597,7 @@ fun VocalReportScreen(
                                 val pi = context.packageManager.getPackageInfo(context.packageName, 0)
                                 val buildNo = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi)
                                 "v${pi.versionName ?: "2.4.0"} Build $buildNo"
-                            }.getOrDefault("v2.4.2 Build 28")
+                            }.getOrDefault("v2.4.4 Build 30")
                             debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(activeReport, effectiveReference, verLabel)
                             copiedDebugLog = false
                             showDebugLogDialog = true

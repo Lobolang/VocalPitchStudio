@@ -35,9 +35,7 @@ struct VocalReportView: View {
     @State private var showOriginalTrack: Bool = true
     @State private var showMyTrack: Bool = true
     @State private var showRulesSheet: Bool = false
-    @State private var showDebugLogSheet: Bool = false
-    @State private var debugLogText: String = ""
-    @State private var copiedDebugLog: Bool = false
+    @State private var debugLogPayload: DebugLogPayload?
     @State private var showDeleteAudioAlert: Bool = false
 
     // 全曲连续双轨同步播放状态
@@ -259,8 +257,8 @@ struct VocalReportView: View {
         .sheet(isPresented: $showRulesSheet) {
             scoringFormulaSheet
         }
-        .sheet(isPresented: $showDebugLogSheet) {
-            debugLogSheet
+        .sheet(item: $debugLogPayload) { payload in
+            DebugLogSheetView(logText: payload.text)
         }
         .alert("删除本场干声录音？", isPresented: $showDeleteAudioAlert) {
             Button("取消", role: .cancel) {}
@@ -305,9 +303,8 @@ struct VocalReportView: View {
             Spacer()
             HStack(spacing: 6) {
                 Button {
-                    debugLogText = VocalScoringEngine.buildDebugDiagnosticLog(report: cur, reference: effectiveReference)
-                    copiedDebugLog = false
-                    showDebugLogSheet = true
+                    let text = VocalScoringEngine.buildDebugDiagnosticLog(report: cur, reference: effectiveReference)
+                    debugLogPayload = DebugLogPayload(text: text)
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "doc.text.magnifyingglass")
@@ -1695,36 +1692,6 @@ struct VocalReportView: View {
         )
     }
 
-    private var debugLogSheet: some View {
-        NavigationStack {
-            ScrollView([.vertical, .horizontal]) {
-                Text(debugLogText)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .background(Color.black.opacity(0.92))
-            .foregroundStyle(Color(red: 0.86, green: 0.94, blue: 1.0))
-            .navigationTitle("实测诊断日志")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showDebugLogSheet = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(copiedDebugLog ? "✓ 已复制" : "一键复制") {
-                        #if canImport(UIKit)
-                        UIPasteboard.general.string = debugLogText
-                        #endif
-                        copiedDebugLog = true
-                    }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
     private var scoringFormulaSheet: some View {
         NavigationStack {
             List {
@@ -2008,5 +1975,53 @@ struct VocalReportView: View {
     private func formatTime(_ sec: Double) -> String {
         let s = max(0, Int(sec))
         return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+private struct DebugLogPayload: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+/// 独立实测诊断日志弹窗：通过 `.sheet(item:)` 直接传入不可变文本，点开首帧立即展示完整日志，彻底避免 SwiftUI `.sheet(isPresented:)` 旧状态空屏问题
+private struct DebugLogSheetView: View {
+    let logText: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical) {
+                Text(logText)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.86, green: 0.94, blue: 1.0))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(14)
+            }
+            .background(Color(red: 0.04, green: 0.06, blue: 0.12))
+            .navigationTitle("实测诊断日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = logText
+                        #endif
+                        copied = true
+                    } label: {
+                        Text(copied ? "✓ 已复制" : "一键复制")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(copied ? KTVTheme.neonGreen : KTVTheme.neonCyan)
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .presentationDetents([.large, .medium])
     }
 }

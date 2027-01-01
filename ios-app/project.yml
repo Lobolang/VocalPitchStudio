@@ -31,8 +31,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: 声乐小助手
-        CFBundleShortVersionString: "2.4.3"
-        CFBundleVersion: "29"
+        CFBundleShortVersionString: "2.4.4"
+        CFBundleVersion: "30"
         LSRequiresIPhoneOS: true
         NSMicrophoneUsageDescription: 需要使用麦克风实时识别你的歌唱音高，并在 K 歌结束后生成多维度唱功分析报告。
         NSLocalNetworkUsageDescription: 用于连接同一 Wi-Fi 下你电脑运行的本地 Seed-VC AI 歌声转换服务。
