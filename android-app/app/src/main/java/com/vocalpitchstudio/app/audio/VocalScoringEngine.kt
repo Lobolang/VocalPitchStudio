@@ -16,6 +16,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -36,14 +37,15 @@ data class ScoringConfig(
  */
 object VocalScoringEngine {
 
+    // v2.4.3 校准后的精准音准评分映射（保留 ±18¢ 自然微颤容差，50¢=83.6、100¢=52，杜绝跑调虚高）
     fun centErrorToScore(absCents: Double): Double = when {
-        absCents <= 20.0 -> 100.0
-        absCents <= 45.0 -> 100.0 - (absCents - 20.0) * (4.0 / 25.0)
-        absCents <= 90.0 -> 96.0 - (absCents - 45.0) * (16.0 / 45.0)
-        absCents <= 150.0 -> 80.0 - (absCents - 90.0) * (25.0 / 60.0)
-        absCents <= 220.0 -> 55.0 - (absCents - 150.0) * (35.0 / 70.0)
-        absCents <= 270.0 -> 20.0 - (absCents - 220.0) * (15.0 / 50.0)
-        else -> max(0.0, 5.0 - (absCents - 270.0) * 0.05)
+        absCents <= 18.0 -> 100.0
+        absCents <= 35.0 -> 100.0 - (absCents - 18.0) * (8.0 / 17.0)
+        absCents <= 60.0 -> 92.0 - (absCents - 35.0) * (14.0 / 25.0)
+        absCents <= 100.0 -> 78.0 - (absCents - 60.0) * (26.0 / 40.0)
+        absCents <= 160.0 -> 52.0 - (absCents - 100.0) * (32.0 / 60.0)
+        absCents <= 240.0 -> 20.0 - (absCents - 160.0) * (16.0 / 80.0)
+        else -> max(0.0, 4.0 - (absCents - 240.0) * 0.04)
     }
 
     fun scoreToGrade(total: Double): String = when {
@@ -182,7 +184,7 @@ object VocalScoringEngine {
             val prevEnd = if (pIdx > 0) phrases[pIdx - 1].endTime else 0.0
             val nextStart = if (pIdx + 1 < phrases.size) phrases[pIdx + 1].startTime else duration
             evaluateSinglePhrase(
-                ph, prevEnd, nextStart, times, hop, refMidi, refS.voiced,
+                ph, prevEnd, nextStart, times, hop, refMidi, refS.voiced, refS.rmsDb,
                 usrMidiEval, usrAligned.voiced, usrAligned.rmsDb, config.transientIgnoreSec, config.allowOctaveShift
             )
         }
@@ -215,34 +217,6 @@ object VocalScoringEngine {
         var userDynRange = 0.0
         var refDynRange = 0.0
         val expressionDim = if (rEnv.size >= 20) {
-            val smoothWin = min(25, max(5, rEnv.size / 12))
-            val rMacro = movingAverage(rEnv, smoothWin)
-            val uMacro = movingAverage(uEnv, smoothWin)
-            var bestCorr = if (stdDev(rMacro) > 0.4 && stdDev(uMacro) > 0.4) pearson(rMacro, uMacro) else 0.0
-            val phRefMeans = ArrayList<Double>()
-            val phUsrMeans = ArrayList<Double>()
-            for (ph in phrases) {
-                val s = max(0, kotlin.math.floor(ph.startTime / hop).toInt())
-                val e = min(numSteps - 1, ceil(ph.endTime / hop).toInt())
-                var rSum = 0.0; var uSum = 0.0; var cnt = 0
-                for (i in s..e) {
-                    if (refS.voiced[i] && usrAligned.voiced[i]) {
-                        rSum += refS.rmsDb[i]; uSum += usrAligned.rmsDb[i]; cnt++
-                    }
-                }
-                if (cnt >= 10) {
-                    phRefMeans.add(rSum / cnt)
-                    phUsrMeans.add(uSum / cnt)
-                }
-            }
-            if (phRefMeans.size >= 4 && stdDev(phRefMeans) > 0.4 && stdDev(phUsrMeans) > 0.4) {
-                bestCorr = max(bestCorr, max(pearson(phRefMeans, phUsrMeans), spearman(phRefMeans, phUsrMeans)))
-            }
-            val corrScore = when {
-                stdDev(rEnv) <= 0.5 -> 75.0
-                stdDev(uEnv) <= 0.5 -> 20.0
-                else -> ((bestCorr + 0.32) * 100.0).coerceIn(0.0, 100.0)
-            }
             val sortedU = uEnv.sorted()
             val p95 = sortedU[min(sortedU.lastIndex, (sortedU.size * 0.95).toInt())]
             val p10 = sortedU[(sortedU.size * 0.10).toInt()]
@@ -251,9 +225,79 @@ object VocalScoringEngine {
             val rp95 = sortedR[min(sortedR.lastIndex, (sortedR.size * 0.95).toInt())]
             val rp10 = sortedR[(sortedR.size * 0.10).toInt()]
             refDynRange = rp95 - rp10
-            val targetDynSpan = min(15.0, max(9.0, refDynRange * 0.80))
-            val dynScore = (50.0 + (userDynRange / targetDynSpan) * 50.0).coerceIn(30.0, 100.0)
-            0.55 * corrScore + 0.45 * dynScore
+
+            val rStdAll = stdDev(rEnv)
+            val uStdAll = stdDev(uEnv)
+            when {
+                rStdAll <= 0.5 -> if (uStdAll <= 0.5) 78.0 else 82.0
+                uStdAll <= 0.5 -> 22.0
+                else -> {
+                    val smoothWin = min(25, max(5, rEnv.size / 12))
+                    val rMacro = movingAverage(rEnv, smoothWin)
+                    val uMacro = movingAverage(uEnv, smoothWin)
+                    var bestCorr = if (stdDev(rMacro) > 0.35 && stdDev(uMacro) > 0.35) pearson(rMacro, uMacro) else -1.0
+
+                    val phRefMeans = ArrayList<Double>()
+                    val phUsrMeans = ArrayList<Double>()
+                    val intraPhraseSpreads = ArrayList<Double>()
+                    val centeredR = ArrayList<Double>()
+                    val centeredU = ArrayList<Double>()
+                    for (ph in phrases) {
+                        val s = max(0, kotlin.math.floor(ph.startTime / hop).toInt())
+                        val e = min(numSteps - 1, ceil(ph.endTime / hop).toInt())
+                        val prVals = ArrayList<Double>()
+                        val puVals = ArrayList<Double>()
+                        for (i in s..e) {
+                            if (refS.voiced[i] && usrAligned.voiced[i]) {
+                                prVals.add(refS.rmsDb[i]); puVals.add(usrAligned.rmsDb[i])
+                            }
+                        }
+                        if (prVals.size >= 10) {
+                            val rm = prVals.average()
+                            val um = puVals.average()
+                            phRefMeans.add(rm)
+                            phUsrMeans.add(um)
+                            if (puVals.size >= 15) {
+                                val su = puVals.sorted()
+                                val uSpread = su[min(su.lastIndex, (su.size * 0.85).toInt())] - su[(su.size * 0.15).toInt()]
+                                intraPhraseSpreads.add(uSpread)
+                                for (k in prVals.indices) {
+                                    centeredR.add(prVals[k] - rm)
+                                    centeredU.add(puVals[k] - um)
+                                }
+                            }
+                        }
+                    }
+                    if (phRefMeans.size >= 4 && stdDev(phRefMeans) > 0.4 && stdDev(phUsrMeans) > 0.4) {
+                        bestCorr = max(bestCorr, max(pearson(phRefMeans, phUsrMeans), spearman(phRefMeans, phUsrMeans)))
+                    }
+                    if (centeredR.size >= 25) {
+                        val cWin = min(15, max(5, centeredR.size / 12))
+                        val crSmooth = movingAverage(centeredR, cWin)
+                        val cuSmooth = movingAverage(centeredU, cWin)
+                        if (stdDev(crSmooth) > 0.35 && stdDev(cuSmooth) > 0.35) {
+                            bestCorr = max(bestCorr, pearson(crSmooth, cuSmooth))
+                        }
+                    }
+                    if (bestCorr < -0.99) bestCorr = 0.0
+
+                    val targetDynSpan = min(14.0, max(7.5, refDynRange * 0.85))
+                    val rawDynScore = min(100.0, 35.0 + (userDynRange / targetDynSpan) * 65.0)
+                    val dynSpanScore = if (userDynRange > refDynRange * 1.9 + 6.5) min(rawDynScore, 92.0) else rawDynScore
+
+                    val avgIntraSpread = if (intraPhraseSpreads.isEmpty()) 0.0 else intraPhraseSpreads.average()
+                    val interPhraseSpan = if (phUsrMeans.size >= 2) ((phUsrMeans.maxOrNull() ?: 0.0) - (phUsrMeans.minOrNull() ?: 0.0)) else 0.0
+                    val phrasingActivity = max(avgIntraSpread, interPhraseSpan)
+                    val phrasingScore = (35.0 + min(1.0, phrasingActivity / 6.0) * 65.0).coerceIn(25.0, 100.0)
+
+                    val compressedWeight = ((10.5 - refDynRange) / 3.5).coerceIn(0.0, 1.0)
+                    val corrFloor = 28.0 + compressedWeight * 22.0
+                    val corrNorm = ((bestCorr + 0.30) / 0.98).coerceIn(0.0, 1.0)
+                    val contourScore = corrFloor + corrNorm * (100.0 - corrFloor)
+
+                    0.30 * dynSpanScore + 0.25 * phrasingScore + 0.45 * contourScore
+                }
+            }
         } else {
             0.0
         }
@@ -312,15 +356,23 @@ object VocalScoringEngine {
             )
         }
 
+        val refVoicedMidis = (0 until numSteps)
+            .mapNotNull { if (refS.voiced[it] && refMidi[it] > 0.0) refMidi[it] else null }
+            .sorted()
+        val refSpanSemitones = if (refVoicedMidis.size >= 10) {
+            max(0.0, refVoicedMidis[min(refVoicedMidis.lastIndex, (refVoicedMidis.size * 0.97).toInt())] - refVoicedMidis[(refVoicedMidis.size * 0.03).toInt()])
+        } else 12.0
+
         val techDim = if (completenessRatio < 0.15) {
             0.0
         } else {
-            min(100.0, 62.0 + min(18.0, vibCount * 4.5) + min(10.0, glissCount * 3.5) + min(10.0, max(0.0, (span - 8.0) * 1.25)))
+            val rangeBaseline = min(8.0, max(5.0, refSpanSemitones * 0.65))
+            min(100.0, 62.0 + min(18.0, vibCount * 4.5) + min(10.0, glissCount * 3.5) + min(10.0, max(0.0, (span - rangeBaseline) * 1.25)))
         }
 
-        // 吐字 Articulation（字头起音清晰度 40% + 2–6kHz 咬字明亮度 35% + 短音/句尾防吞字率 25%）
+        // 吐字 Articulation（字头起音清晰度 40% + 2–6kHz 对数校准咬字明亮度 35% + 短音/句尾防吞字率 25%）
         val artResult = evaluateArticulation(
-            phrases, times, refS.rmsDb, refS.voiced,
+            phrases, times, refS.rmsDb, refS.voiced, refS.clarity,
             usrAligned.rmsDb, usrAligned.voiced, usrAligned.clarity, usrAligned.conf, completenessRatio
         )
 
@@ -409,6 +461,7 @@ object VocalScoringEngine {
         times: DoubleArray,
         refDb: DoubleArray,
         refVoiced: BooleanArray,
+        refClarity: DoubleArray,
         userDb: DoubleArray,
         userVoiced: BooleanArray,
         userClarity: DoubleArray,
@@ -464,7 +517,7 @@ object VocalScoringEngine {
             else -> 76.0
         }
 
-        // 2. 2–6kHz 咬字频带明亮度（35%）
+        // 2. 2–6kHz 咬字频带明亮度（35%，v2.4.3 对数分贝标定 + 原唱相对标定，修复近麦男声被线性尺度误压到 9% 的问题）
         val spectralVals = times.indices
             .mapNotNull { if (userVoiced[it] && userClarity[it] > 0.001) userClarity[it] else null }
             .sorted()
@@ -472,8 +525,20 @@ object VocalScoringEngine {
         val brightnessMetric: Double
         if (spectralVals.size >= 8) {
             val p75 = spectralVals[min(spectralVals.lastIndex, (spectralVals.size * 0.75).toInt())]
-            brightnessMetric = round1((p75 * 115.0).coerceIn(0.0, 100.0))
-            clarityBandScore = (44.0 + (p75 / 0.62) * 56.0).coerceIn(40.0, 100.0)
+            val userBandDb = 20.0 * log10(max(1e-4, p75 / 1.85))
+            val absBright = (((userBandDb + 38.0) / 26.0) * 100.0).coerceIn(5.0, 100.0)
+            val refSpectral = times.indices
+                .mapNotNull { if (refVoiced[it] && refClarity[it] > 0.001) refClarity[it] else null }
+                .sorted()
+            brightnessMetric = if (refSpectral.size >= 8) {
+                val refP75 = refSpectral[min(refSpectral.lastIndex, (refSpectral.size * 0.75).toInt())]
+                val refBandDb = 20.0 * log10(max(1e-4, refP75 / 1.85))
+                val relBright = (75.0 + (userBandDb - refBandDb) * 2.4).coerceIn(20.0, 100.0)
+                round1(0.55 * absBright + 0.45 * relBright)
+            } else {
+                round1(absBright)
+            }
+            clarityBandScore = (35.0 + brightnessMetric * 0.65).coerceIn(35.0, 100.0)
         } else {
             val confVals = times.indices.mapNotNull { if (userVoiced[it]) userConf[it] else null }
             val avgConf = if (confVals.isEmpty()) 0.75 else confVals.average()
@@ -528,7 +593,7 @@ object VocalScoringEngine {
         val totalArt = (0.40 * onsetScore + 0.35 * clarityBandScore + 0.25 * antiSwallowScore).coerceIn(0.0, 100.0)
         val summary = when {
             swallowedTotal >= 6 && swallowRatio >= 0.14 -> "检出 $swallowedTotal 处快词/句尾轻微吞字"
-            brightnessMetric < 52.0 -> "2–6kHz 咬字明亮度偏暗，略闷在喉咙"
+            brightnessMetric < 42.0 -> "2–6kHz 咬字明亮度偏暗，略闷在喉咙"
             totalArt >= 85.0 -> "字头干脆利落，咬字归韵清晰"
             else -> "吐字整体自然，连音处可再收紧字头"
         }
@@ -590,22 +655,22 @@ object VocalScoringEngine {
             }
         }
 
-        // 2. 节奏分布统计（±105ms 内均判准拍）
+        // 2. 节奏分布统计（±85ms 内判准拍）
         val activePhrases = phraseEvals.filter { it.coverage >= 0.25 }
         var onBeat = 0; var early = 0; var late = 0
         for (p in activePhrases) {
             when {
-                p.onsetOffsetMs < -105.0 -> early++
-                p.onsetOffsetMs > 105.0 -> late++
+                p.onsetOffsetMs < -85.0 -> early++
+                p.onsetOffsetMs > 85.0 -> late++
                 else -> onBeat++
             }
         }
         val worstRhythm = activePhrases.maxByOrNull { abs(it.onsetOffsetMs) }
-        val worstRhythmDetail = if (worstRhythm != null && abs(worstRhythm.onsetOffsetMs) > 105.0) {
+        val worstRhythmDetail = if (worstRhythm != null && abs(worstRhythm.onsetOffsetMs) > 85.0) {
             val dir = if (worstRhythm.onsetOffsetMs < 0) "抢拍" else "拖拍"
             "第 ${worstRhythm.phraseIndex + 1} 句$dir ${String.format("%+.0fms", worstRhythm.onsetOffsetMs)}"
         } else {
-            if (activePhrases.isEmpty()) "等待完整跟唱" else "各句进拍误差均在 ±105ms 内"
+            if (activePhrases.isEmpty()) "等待完整跟唱" else "各句进拍误差均在 ±85ms 内"
         }
 
         // 3. 长音尾段趋势检测（剔除倍频毛刺）
@@ -742,13 +807,13 @@ object VocalScoringEngine {
             )
         }
 
-        if (dims.effectiveArticulation < 82.0 || (artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14)) {
+        if (dims.effectiveArticulation < 78.0 || (artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14)) {
             val swPh = artResult.worstSwallowPhraseIndex?.let { idx -> phraseEvals.firstOrNull { it.phraseIndex == idx } }
             val jt = swPh?.startTime ?: activePhrases.firstOrNull()?.startTime ?: 0.0
             val body = if (artResult.swallowedCount >= 6 && artResult.swallowRatio >= 0.14 && swPh != null) {
                 "全曲检出 ${artResult.swallowedCount} 处快词/句尾轻微吞字（${phraseLabel(swPh)} 最明显），咬字明亮度 ${artResult.brightness.toInt()}%。"
             } else {
-                "2–6kHz 咬字明亮度 ${artResult.brightness.toInt()}%（${artResult.summary}），吐字得分 ${dims.effectiveArticulation.toInt()} 分。"
+                "2–6kHz 咬字明亮度 ${artResult.brightness.toInt()}%（${artResult.summary}），吐字得分 ${dims.effectiveArticulation.roundToInt()} 分。"
             }
             items.add(
                 DiagnosisItem(
@@ -760,14 +825,19 @@ object VocalScoringEngine {
                     jumpLabel = fmtJump(jt, "听吐字")
                 )
             )
-        } else if (activePhrases.isNotEmpty() && userDynRange > 0 && refDynRange > 4.0 && userDynRange < max(7.5, refDynRange * 0.58)) {
+        } else if (activePhrases.isNotEmpty() && (dims.expression < 72.0 || (userDynRange > 0 && refDynRange > 4.0 && userDynRange < max(7.5, refDynRange * 0.58)))) {
             val midPh = activePhrases[activePhrases.size / 2]
+            val exprBody = if (userDynRange < max(7.5, refDynRange * 0.58)) {
+                "整曲音量动态跨度仅 ${String.format("%.1f", userDynRange)} dB（原唱为 ${String.format("%.1f", refDynRange)} dB），主歌与副歌强弱对比还不够拉开。"
+            } else {
+                "本场感情表现 ${dims.expression.roundToInt()} 分（强弱跨度 ${String.format("%.1f", userDynRange)} dB），强弱推进落点与原唱起伏略有错位。"
+            }
             items.add(
                 DiagnosisItem(
-                    badge = "情感强弱层次偏平",
+                    badge = "情感强弱层次可加强",
                     severity = "info",
-                    body = "整曲音量动态跨度仅 ${String.format("%.1f", userDynRange)} dB（原唱为 ${String.format("%.1f", refDynRange)} dB），主歌与副歌强弱对比还不够拉开。",
-                    actionTip = "主歌收气轻唱、副歌首字加重气量形成反差，感情分能直接拉高。",
+                    body = exprBody,
+                    actionTip = "主歌收气轻唱、句尾轻放、副歌首字加重气量形成反差，感情分能直接拉高。",
                     jumpTime = midPh.startTime,
                     jumpLabel = fmtJump(midPh.startTime, "对比原唱")
                 )
@@ -927,8 +997,8 @@ object VocalScoringEngine {
 
     private fun octaveAwareDiffSemitones(rawDiff: Double, allowOctaveShift: Boolean): Double {
         if (!allowOctaveShift) return rawDiff
-        if (abs(rawDiff - 12.0) <= 1.25) return rawDiff - 12.0
-        if (abs(rawDiff + 12.0) <= 1.25) return rawDiff + 12.0
+        if (abs(rawDiff - 12.0) <= 0.95) return rawDiff - 12.0
+        if (abs(rawDiff + 12.0) <= 0.95) return rawDiff + 12.0
         return rawDiff
     }
 
@@ -965,6 +1035,7 @@ object VocalScoringEngine {
         hopSeconds: Double,
         refM: DoubleArray,
         refV: BooleanArray,
+        refDb: DoubleArray,
         usrM: DoubleArray,
         usrV: BooleanArray,
         usrDb: DoubleArray,
@@ -984,6 +1055,7 @@ object VocalScoringEngine {
         val rawOverlapCov = both.size.toDouble() / refCount
         val softVoicedCov = min(1.0, userAny.toDouble() / refCount)
         val coverage = max(rawOverlapCov, softVoicedCov * 0.78)
+        val covGate = if (coverage >= 0.65) 1.0 else (max(0.0, coverage) / 0.65).pow(0.55)
         val nonTrans = both.filter { times[it] >= phrase.startTime + transientIgnoreSec }
         val evalIdx = if (nonTrans.size >= 3) nonTrans else both
 
@@ -996,8 +1068,8 @@ object VocalScoringEngine {
             }
             val absC = signed.map { abs(it) }
             val sortedScores = absC.map { centErrorToScore(it) }.sortedDescending()
-            val keepN = max(1, ceil(sortedScores.size * 0.88).toInt())
-            pitchScore = sortedScores.take(keepN).average()
+            val keepN = max(1, ceil(sortedScores.size * 0.94).toInt())
+            pitchScore = sortedScores.take(keepN).average() * covGate
 
             val medAbs = absC.sorted()[absC.size / 2]
             val cleanSigned = if (medAbs < 250.0) signed.filter { abs(it) <= 550.0 } else signed
@@ -1052,12 +1124,25 @@ object VocalScoringEngine {
             }
             onsetMs = bestLag * hopSeconds * 1000.0
             val am = abs(onsetMs)
-            rhythmScore = when {
-                am <= 95.0 -> 100.0
-                am <= 220.0 -> 100.0 - (am - 95.0) * (28.0 / 125.0)
-                am <= 360.0 -> 72.0 - (am - 220.0) * (37.0 / 140.0)
-                else -> max(0.0, 35.0 - (am - 360.0) * 0.12)
+            val onsetPart = when {
+                am <= 50.0 -> 100.0
+                am <= 120.0 -> 100.0 - (am - 50.0) * (18.0 / 70.0)
+                am <= 240.0 -> 82.0 - (am - 120.0) * (32.0 / 120.0)
+                am <= 380.0 -> 50.0 - (am - 240.0) * (32.0 / 140.0)
+                else -> max(0.0, 18.0 - (am - 380.0) * 0.08)
             }
+            var rOn = 0; var uOn = 0; var bothOn = 0
+            for (i in indices) {
+                val j = i + bestLag
+                val rv = refV[i]
+                val uv = (j in 0 until n) && usrV[j]
+                if (rv) rOn++
+                if (uv) uOn++
+                if (rv && uv) bothOn++
+            }
+            val f1 = (2.0 * bothOn) / max(1, rOn + uOn)
+            val internalPart = min(100.0, (f1 / 0.86) * 100.0)
+            rhythmScore = (0.70 * onsetPart + 0.30 * internalPart) * covGate
         } else {
             onsetMs = 0.0; rhythmScore = 0.0
         }
@@ -1065,7 +1150,8 @@ object VocalScoringEngine {
         val stabs = ArrayList<Double>()
         val vibCancelWin = max(7, (0.18 / hopSeconds).roundToInt())
         for (note in phrase.notes) {
-            if (note.endTime - note.startTime < 0.30) continue
+            val noteDur = note.endTime - note.startTime
+            if (noteDur < 0.30) continue
             val noteIdx = indices.filter {
                 times[it] in (note.startTime + 0.05)..(note.endTime - 0.04) && usrV[it] && usrM[it] > 0.0
             }
@@ -1076,30 +1162,72 @@ object VocalScoringEngine {
 
             val valsU = cleanIdx.map { usrM[it] }
             val absTrend = movingAverage(valsU, min(vibCancelWin, max(5, valsU.size / 2)))
-            val absDrift = stdDev(absTrend) * 100.0
+            val absStd = stdDev(absTrend) * 100.0
+            val absSpan = ((absTrend.maxOrNull() ?: 0.0) - (absTrend.minOrNull() ?: 0.0)) * 100.0
+            val absDrift = max(absStd * 1.45, absSpan * 0.42)
+
             val pairedRes = cleanIdx.mapNotNull { idx ->
                 if (refV[idx] && refM[idx] > 0.0) octaveAwareDiffSemitones(usrM[idx] - refM[idx], allowOctaveShift) else null
             }
             val effectiveDrift = if (pairedRes.size >= 6) {
                 val relTrend = movingAverage(pairedRes, min(vibCancelWin, max(5, pairedRes.size / 2)))
-                min(absDrift, stdDev(relTrend) * 100.0)
+                val relStd = stdDev(relTrend) * 100.0
+                val relSpan = ((relTrend.maxOrNull() ?: 0.0) - (relTrend.minOrNull() ?: 0.0)) * 100.0
+                min(absDrift, max(relStd * 1.45, relSpan * 0.42))
             } else {
                 absDrift
             }
-            stabs.add((100.0 - max(0.0, effectiveDrift - 22.0) * (100.0 / 83.0)).coerceIn(0.0, 100.0))
+            val midScore = (100.0 - max(0.0, effectiveDrift - 14.0) * (100.0 / 66.0)).coerceIn(0.0, 100.0)
+
+            val headEnd = max(2, (valsU.size * 0.45).toInt())
+            val tailStart = min(valsU.size - 2, (valsU.size * 0.65).toInt())
+            val uHeadAvg = valsU.subList(0, headEnd).average()
+            val uTailAvg = valsU.subList(tailStart, valsU.size).average()
+            val signedNetTail = if (pairedRes.size >= 6) {
+                val pHeadEnd = max(2, (pairedRes.size * 0.45).toInt())
+                val pTailStart = min(pairedRes.size - 2, (pairedRes.size * 0.65).toInt())
+                (pairedRes.subList(pTailStart, pairedRes.size).average() - pairedRes.subList(0, pHeadEnd).average()) * 100.0
+            } else {
+                (uTailAvg - uHeadAvg) * 100.0
+            }
+            val weightedTail = if (signedNetTail < 0) abs(signedNetTail) * 1.15 else abs(signedNetTail)
+            val tailSupportScore = (100.0 - max(0.0, weightedTail - 12.0) * 1.15).coerceIn(0.0, 100.0)
+
+            val uNoteDbs = cleanIdx.map { usrDb[it] }
+            val uDbStd = stdDev(uNoteDbs)
+            val rNoteDbs = cleanIdx.mapNotNull { if (refV[it]) refDb[it] else null }
+            val rDbStd = if (rNoteDbs.size >= 4) stdDev(rNoteDbs) else 2.0
+            val excessDbStd = max(0.0, uDbStd - max(2.2, rDbStd * 1.15))
+            var tailSustainFactor = 1.0
+            if (noteDur >= 0.45) {
+                val tailCutStart = note.startTime + noteDur * 0.70
+                var tRef = 0; var tUsr = 0
+                for (idx in indices) {
+                    if (times[idx] in tailCutStart..(note.endTime - 0.02) && refV[idx]) {
+                        tRef++
+                        if (usrV[idx] || usrDb[idx] >= -44.0) tUsr++
+                    }
+                }
+                if (tRef >= 4) {
+                    val tCov = tUsr.toDouble() / tRef
+                    tailSustainFactor = min(1.0, 0.45 + 0.55 * (tCov / 0.70))
+                }
+            }
+            val ampScore = (100.0 - excessDbStd * 11.0).coerceIn(25.0, 100.0) * tailSustainFactor
+            stabs.add(0.45 * midScore + 0.30 * tailSupportScore + 0.25 * ampScore)
         }
         val stabScore = when {
-            stabs.isNotEmpty() -> stabs.average()
+            stabs.isNotEmpty() -> stabs.average() * covGate
             coverage > 0.25 -> {
                 val dbs = indices.filter { usrV[it] }.map { usrDb[it] }
                 val s = if (dbs.size > 3) stdDev(dbs) else 12.0
-                (100.0 - max(0.0, s - 5.5) * 4.5).coerceIn(45.0, 100.0)
+                (100.0 - max(0.0, s - 4.0) * 5.0).coerceIn(40.0, 100.0) * covGate
             }
             else -> 0.0
         }
 
         val raw = 0.55 * pitchScore + 0.25 * rhythmScore + 0.20 * stabScore
-        val covFactor = if (coverage < 0.48) min(1.0, (coverage / 0.48).pow(0.72)) else 1.0
+        val covFactor = if (coverage < 0.60) min(1.0, (coverage / 0.60).pow(0.35)) else 1.0
         val finalScore = round1(raw * covFactor)
 
         val tips = ArrayList<String>()
@@ -1340,7 +1468,7 @@ object VocalScoringEngine {
             lines.add("Ref: <not loaded>")
         }
         val d = report.dimensions
-        lines.add("Score: ${report.totalScore1000}/1000 (${report.grade}) | P=${d.pitch.toInt()}(${(d.pitch * 3).roundToInt()}/300) R=${d.rhythm.toInt()}(${(d.rhythm * 2).roundToInt()}/200) E=${d.expression.toInt()}(${(d.expression * 1.5).roundToInt()}/150) B=${d.breathStability.toInt()}(${(d.breathStability * 1.5).roundToInt()}/150) A=${d.effectiveArticulation.toInt()}(${d.effectiveArticulation.roundToInt()}/100) T=${d.techniques.toInt()}(${d.techniques.roundToInt()}/100) Cov=${d.completeness.toInt()}%")
+        lines.add("Score: ${report.totalScore1000}/1000 (${report.grade}) | P=${d.pitch.roundToInt()}(${(d.pitch * 3).roundToInt()}/300) R=${d.rhythm.roundToInt()}(${(d.rhythm * 2).roundToInt()}/200) E=${d.expression.roundToInt()}(${(d.expression * 1.5).roundToInt()}/150) B=${d.breathStability.roundToInt()}(${(d.breathStability * 1.5).roundToInt()}/150) A=${d.effectiveArticulation.roundToInt()}(${d.effectiveArticulation.roundToInt()}/100) T=${d.techniques.roundToInt()}(${d.techniques.roundToInt()}/100) Cov=${d.completeness.roundToInt()}%")
         lines.add("Meta: lag=${String.format("%.0fms", report.estimatedLatencyMs)} oct=${report.octaveShiftSemitones} range=${report.lowestNote ?: "--"}–${report.highestNote ?: "--"} vib=${report.vibratoCount} gliss=${report.glissandoCount} userFrames=${report.userFrames.size}")
 
         report.diagnostics?.let { diag ->

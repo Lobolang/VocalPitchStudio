@@ -725,4 +725,94 @@ final class VocalScoringEngineTests: XCTestCase {
         XCTAssertEqual(decoded.userAudioOffsetSec ?? 0, 19.8, accuracy: 0.01)
         XCTAssertEqual(decoded.recordedPlaybackRate ?? 0, 0.75, accuracy: 0.01)
     }
+
+    func testV243SixDimensionCalibrationAndCoachGrounding() {
+        let hop = 0.01
+        let dur = 18.0
+        let totalN = Int(dur / hop)
+        // 构造 6 句压缩主歌参考谱（refDyn ≈ 7.2dB，每句 2.2s 含长音，模拟《爱错》主歌片段）
+        let refDbByPhrase = [-17.5, -16.0, -17.0, -15.5, -16.5, -15.0]
+        var refFrames: [PitchFrame] = []
+        var flatHalfSemitoneUsr: [PitchFrame] = []
+        var breathSagUsr: [PitchFrame] = []
+        var verseExpressiveUsr: [PitchFrame] = []
+        var halfMissedUsr: [PitchFrame] = []
+
+        for i in 0..<totalN {
+            let t = Double(i) * hop
+            let pIdx = Int(t / 3.0)
+            let localT = t - Double(pIdx) * 3.0
+            if pIdx < 6 && localT >= 0.4 && localT <= 2.6 {
+                let u = (localT - 0.4) / 2.2 // 0..1
+                let rm = 60.0 + Double(pIdx % 3) * 2.0
+                let rDb = refDbByPhrase[pIdx] + 2.5 * sin(Double.pi * u)
+                refFrames.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(rm), midi: rm, confidence: 0.95, rmsDb: rDb, isVoiced: true, articulationClarity: 0.22))
+
+                // Case A: 全程稳定偏低 48¢ + 近麦男声 clarity=0.085（此前明亮度被线性压缩成 9%、音准被虚高到 95+）
+                let mA = rm - 0.48
+                flatHalfSemitoneUsr.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(mA), midi: mA, confidence: 0.93, rmsDb: rDb, isVoiced: true, articulationClarity: 0.085))
+
+                // Case B: 长音泄气下滑 -60¢ + 呼吸声压抖动 ±5dB（此前因 stdDev<22¢ 误拿气息 99 分）
+                let mB = rm - 0.60 * u
+                let dbB = rDb + 5.2 * sin(2.0 * Double.pi * 2.2 * localT) - 3.0 * u
+                breathSagUsr.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(mB), midi: mB, confidence: 0.92, rmsDb: dbB, isVoiced: true, articulationClarity: 0.20))
+
+                // Case C: 主歌短片段里句间音量顺序与压缩原唱略反（如离麦距离漂移），但演唱动态丰富 11dB 且句内有呼吸起伏
+                let exprPhraseBase = [-13.5, -18.0, -14.5, -18.5, -15.0, -19.0][pIdx]
+                let dbC = exprPhraseBase + 4.5 * sin(Double.pi * u)
+                verseExpressiveUsr.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(rm), midi: rm, confidence: 0.94, rmsDb: dbC, isVoiced: true, articulationClarity: 0.20))
+
+                // Case D: 每句只唱前 47% 后半句断气漏唱（此前 #8 覆盖 47% 却拿 96 分）
+                if u <= 0.47 {
+                    halfMissedUsr.append(PitchFrame(time: t, frequency: PitchMath.midiToFreq(rm), midi: rm, confidence: 0.94, rmsDb: rDb, isVoiced: true, articulationClarity: 0.20))
+                } else {
+                    halfMissedUsr.append(PitchFrame(time: t, frequency: 0, midi: 0, confidence: 0, rmsDb: -80, isVoiced: false))
+                }
+            } else {
+                let s = PitchFrame(time: t, frequency: 0, midi: 0, confidence: 0, rmsDb: -80, isVoiced: false)
+                refFrames.append(s); flatHalfSemitoneUsr.append(s); breathSagUsr.append(s); verseExpressiveUsr.append(s); halfMissedUsr.append(s)
+            }
+        }
+
+        let phrases = CoreMLSeparationService.segmentPhrases(frames: refFrames, hopSeconds: hop)
+        let ref = ReferenceAnalysis(
+            songId: "v243-cal",
+            title: "六维校准基准曲",
+            duration: dur,
+            sampleRate: 44100,
+            hopSeconds: hop,
+            estimatedBpm: 90,
+            estimatedKey: "C Major",
+            separationMode: "ai_mdx",
+            frames: refFrames,
+            phrases: phrases
+        )
+
+        // 1. 稳定偏低 48¢ 的音准应落在真实的 78–89 区间（不再虚高到 95+）；近麦男声明亮度不再被压到 9%
+        let repA = VocalScoringEngine.evaluatePerformance(reference: ref, userFrames: flatHalfSemitoneUsr)
+        XCTAssertLessThan(repA.dimensions.pitch, 90.0, "全程偏低 48¢ 音准不得虚高到 90+，实测 \(repA.dimensions.pitch)")
+        XCTAssertGreaterThan(repA.dimensions.pitch, 75.0, "48¢ 微偏不应误判崩盘，实测 \(repA.dimensions.pitch)")
+        let brightA = repA.diagnostics?.articulationBrightness ?? 0
+        XCTAssertGreaterThanOrEqual(brightA, 35.0, "近麦男声对数标定咬字明亮度不应被压到 9%，实测 \(brightA)%")
+
+        // 2. 长音尾段泄气下落 -60¢ + 呼吸晃动必须明显拉低气息分（不再白送 99 分）
+        let repB = VocalScoringEngine.evaluatePerformance(reference: ref, userFrames: breathSagUsr)
+        XCTAssertLessThan(repB.dimensions.breathStability, 78.0, "长音泄气掉高 60¢ + 音量晃动必须拉低气息分，实测 \(repB.dimensions.breathStability)")
+
+        // 3. 压缩主歌短段中正常富有起伏的演唱，感情分不应误崩到 50 分
+        let repC = VocalScoringEngine.evaluatePerformance(reference: ref, userFrames: verseExpressiveUsr)
+        XCTAssertGreaterThanOrEqual(repC.dimensions.expression, 70.0, "主歌富有动态起伏的演唱感情分不应崩到 50，实测 \(repC.dimensions.expression)")
+
+        // 4. 半句漏唱 (cov=47%) 单句得分必须明显低于 85（不再拿 96 分 Perfect）
+        let repD = VocalScoringEngine.evaluatePerformance(reference: ref, userFrames: halfMissedUsr)
+        let firstPhraseScore = repD.phrases.first?.score ?? 100
+        XCTAssertLessThan(firstPhraseScore, 83.0, "仅覆盖 47% 的乐句不得拿 96 分，实测 \(firstPhraseScore)")
+
+        // 5. AI 私教输入日志必须自带中文六维实得分核对表与最低/最高分提示，杜绝把感情 E 错看成气息 B
+        let coachInput = AIVocalCoachService.buildCoachInputLog(report: repB, reference: ref)
+        XCTAssertTrue(coachInput.contains("本场六维实得分核对表"))
+        XCTAssertTrue(coachInput.contains("感情（Expression）"))
+        XCTAssertTrue(coachInput.contains("气息（Breath）"))
+        XCTAssertTrue(coachInput.contains("【本场最低分维度】"))
+    }
 }

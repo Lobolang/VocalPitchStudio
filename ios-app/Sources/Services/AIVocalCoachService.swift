@@ -63,6 +63,7 @@ public enum AIVocalCoachService {
     2. 说人话：严禁直接照搬英文/日志缩写（如 `other>150c`、`rawMed`、`sc35`、`userDyn`、`P85 R91`、`B0`），请全部转成自然中文声乐表达（如“音高偏低 41 音分”、“强弱跨度 9.8 dB”、“气息偏弱”）。
     3. 凡提到具体乐句，必须严格写成 `[mm:ss 第X句]` 格式（例如 `[03:04 第33句]`），禁止写原始秒数（如 `184.2`），也禁止用反引号包裹时间标签，方便用户一键点击跳回音高图回听。
     4. 每段用 2~3 条简洁列表（`- **关键词**：具体说明` 或 `1. **步骤名**：操作方法`），总字数控制在 300~450 字。
+    5. 严禁张冠李戴：六维名称、百分制与分项满分必须 100% 严格对照顶部「本场六维实得分核对表」（例如切勿把“感情 Expression”错写成“气息 Breath”，也不要把百分制分数误说成 150/300 分制实得分）；某项得分 ≥85 分时不可将其定性为“最大失分项”。
     """
 
     public static func normalizedEndpoint(from baseURL: String) throws -> URL {
@@ -94,9 +95,34 @@ public enum AIVocalCoachService {
         return "✓ 连接成功（\(ms)ms · \(reply.prefix(16))）"
     }
 
-    /// 构建给私教的完整输入（附带 mm:ss 时刻表，避免大模型照抄原始秒数）
+    /// 构建给私教的完整输入（顶部附明确中文六维实得分核对表 + 底部 mm:ss 时刻表，彻底杜绝大模型把 E 感情误读成气息或照抄原始秒数）
     public static func buildCoachInputLog(report: VocalReport, reference: ReferenceAnalysis?) -> String {
-        var base = VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: reference)
+        let d = report.dimensions
+        let dimList: [(name: String, pct: Int, pts: Int, maxPts: Int)] = [
+            ("音准（Pitch）", Int(d.pitch.rounded()), Int((d.pitch * 3.0).rounded()), 300),
+            ("节奏（Rhythm）", Int(d.rhythm.rounded()), Int((d.rhythm * 2.0).rounded()), 200),
+            ("感情（Expression）", Int(d.expression.rounded()), Int((d.expression * 1.5).rounded()), 150),
+            ("气息（Breath）", Int(d.breathStability.rounded()), Int((d.breathStability * 1.5).rounded()), 150),
+            ("吐字（Articulation）", Int(d.articulation.rounded()), Int(d.articulation.rounded()), 100),
+            ("技巧（Techniques）", Int(d.techniques.rounded()), Int(d.techniques.rounded()), 100),
+        ]
+        let sortedDims = dimList.sorted { $0.pct < $1.pct }
+        let weakest = sortedDims.first
+        let strongest = sortedDims.last
+
+        var headerLines: [String] = [
+            "=== 本场六维实得分核对表（引用任何维度名称与分值必须 100% 以此表为准，严禁混淆感情/气息或百分制/分项满分）===",
+            "歌曲：\(report.title) | 综合总分：\(report.totalScore1000)/1000（\(report.grade) 级）| 覆盖完整度：\(Int(d.completeness.rounded()))%",
+        ]
+        for item in dimList {
+            headerLines.append("- \(item.name)：实得 \(item.pts)/\(item.maxPts) 分（百分制 \(item.pct)/100 分）")
+        }
+        if let w = weakest, let s = strongest {
+            headerLines.append("【本场最低分维度】：\(w.name)（百分制 \(w.pct)/100，实得 \(w.pts)/\(w.maxPts)）｜【本场最高分维度】：\(s.name)（百分制 \(s.pct)/100，实得 \(s.pts)/\(s.maxPts)）")
+        }
+        headerLines.append("")
+
+        var base = headerLines.joined(separator: "\n") + VocalScoringEngine.buildDebugDiagnosticLog(report: report, reference: reference)
         let worst = report.phrases.sorted { $0.score < $1.score }.prefix(8)
         if !worst.isEmpty {
             var tableLines: [String] = ["", "--- 待改进乐句 mm:ss 时刻表（引用时请直接使用方括号内格式）---"]
@@ -105,8 +131,8 @@ public enum AIVocalCoachService {
                 let lyr = p.lyric.isEmpty ? "(无歌词)" : p.lyric
                 let rhythmDir = p.onsetOffsetMs > 80 ? "拖拍" : (p.onsetOffsetMs < -80 ? "抢拍" : "节拍稳")
                 tableLines.append(String(
-                    format: "[%@ 第%d句] 得分 %.0f | 音准偏差 %+.0f¢ | %@ %+.0fms | 歌词：%@",
-                    clock, p.phraseIndex + 1, p.score, p.signedCentBias, rhythmDir, p.onsetOffsetMs, lyr
+                    format: "[%@ 第%d句] 得分 %.0f | 音准 %.0f(偏差 %+.0f¢) | 节奏 %.0f(%@ %+.0fms) | 气息 %.0f | 覆盖 %.0f%% | 歌词：%@",
+                    clock, p.phraseIndex + 1, p.score, p.pitchScore, p.signedCentBias, p.rhythmScore, rhythmDir, p.onsetOffsetMs, p.stabilityScore, p.coverage * 100.0, lyr
                 ))
             }
             base += "\n" + tableLines.joined(separator: "\n")

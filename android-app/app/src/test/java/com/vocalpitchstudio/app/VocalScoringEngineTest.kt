@@ -575,4 +575,74 @@ class VocalScoringEngineTest {
         assertEquals(3, sung.firstPhraseNumber)
         assertEquals(3, sung.lastPhraseNumber)
     }
+
+    @Test
+    fun testV243SixDimensionCalibrationAndCoachGrounding() {
+        val hop = 0.01
+        val dur = 18.0
+        val totalN = (dur / hop).toInt()
+        val refDbByPhrase = doubleArrayOf(-17.5, -16.0, -17.0, -15.5, -16.5, -15.0)
+        val exprPhraseBase = doubleArrayOf(-13.5, -18.0, -14.5, -18.5, -15.0, -19.0)
+        val refFrames = ArrayList<PitchFrame>(totalN)
+        val flatHalfSemitoneUsr = ArrayList<PitchFrame>(totalN)
+        val breathSagUsr = ArrayList<PitchFrame>(totalN)
+        val verseExpressiveUsr = ArrayList<PitchFrame>(totalN)
+        val halfMissedUsr = ArrayList<PitchFrame>(totalN)
+
+        for (i in 0 until totalN) {
+            val t = i * hop
+            val pIdx = (t / 3.0).toInt()
+            val localT = t - pIdx * 3.0
+            if (pIdx < 6 && localT in 0.4..2.6) {
+                val u = (localT - 0.4) / 2.2
+                val rm = 60.0 + (pIdx % 3) * 2.0
+                val rDb = refDbByPhrase[pIdx] + 2.5 * sin(PI * u)
+                refFrames.add(PitchFrame(t, PitchMath.midiToFreq(rm), rm, 0.95, rDb, true, 0.22))
+
+                val mA = rm - 0.48
+                flatHalfSemitoneUsr.add(PitchFrame(t, PitchMath.midiToFreq(mA), mA, 0.93, rDb, true, 0.085))
+
+                val mB = rm - 0.60 * u
+                val dbB = rDb + 5.2 * sin(2.0 * PI * 2.2 * localT) - 3.0 * u
+                breathSagUsr.add(PitchFrame(t, PitchMath.midiToFreq(mB), mB, 0.92, dbB, true, 0.20))
+
+                val dbC = exprPhraseBase[pIdx] + 4.5 * sin(PI * u)
+                verseExpressiveUsr.add(PitchFrame(t, PitchMath.midiToFreq(rm), rm, 0.94, dbC, true, 0.20))
+
+                if (u <= 0.47) {
+                    halfMissedUsr.add(PitchFrame(t, PitchMath.midiToFreq(rm), rm, 0.94, rDb, true, 0.20))
+                } else {
+                    halfMissedUsr.add(PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false))
+                }
+            } else {
+                val s = PitchFrame(t, 0.0, 0.0, 0.0, -80.0, false)
+                refFrames.add(s); flatHalfSemitoneUsr.add(s); breathSagUsr.add(s); verseExpressiveUsr.add(s); halfMissedUsr.add(s)
+            }
+        }
+
+        val phrases = SongSeparationService.segmentPhrases(refFrames, hop)
+        val ref = ReferenceAnalysis("v243-cal", "六维校准基准曲", dur, 44100, hop, 90.0, "C Major", "ai_mdx", refFrames, phrases)
+
+        val repA = VocalScoringEngine.evaluatePerformance(ref, flatHalfSemitoneUsr)
+        assertTrue("Expected 48c flat pitch < 90, got ${repA.dimensions.pitch}", repA.dimensions.pitch < 90.0)
+        assertTrue("Expected 48c flat pitch > 75, got ${repA.dimensions.pitch}", repA.dimensions.pitch > 75.0)
+        val brightA = repA.diagnostics?.articulationBrightness ?: 0.0
+        assertTrue("Expected calibrated brightness >= 35%, got $brightA%", brightA >= 35.0)
+
+        val repB = VocalScoringEngine.evaluatePerformance(ref, breathSagUsr)
+        assertTrue("Expected breath sag < 78, got ${repB.dimensions.breathStability}", repB.dimensions.breathStability < 78.0)
+
+        val repC = VocalScoringEngine.evaluatePerformance(ref, verseExpressiveUsr)
+        assertTrue("Expected verse expressive >= 70, got ${repC.dimensions.expression}", repC.dimensions.expression >= 70.0)
+
+        val repD = VocalScoringEngine.evaluatePerformance(ref, halfMissedUsr)
+        val p0Score = repD.phrases.firstOrNull()?.score ?: 100.0
+        assertTrue("Expected 47% coverage phrase score < 83, got $p0Score", p0Score < 83.0)
+
+        val coachInput = com.vocalpitchstudio.app.audio.AIVocalCoachService.buildCoachInputLog(repB, ref)
+        assertTrue(coachInput.contains("本场六维实得分核对表"))
+        assertTrue(coachInput.contains("感情（Expression）"))
+        assertTrue(coachInput.contains("气息（Breath）"))
+        assertTrue(coachInput.contains("【本场最低分维度】"))
+    }
 }

@@ -50,6 +50,7 @@ object AIVocalCoachService {
         2. 说人话：严禁直接照搬英文/日志缩写（如 `other>150c`、`rawMed`、`sc35`、`userDyn`、`P85 R91`、`B0`），请全部转成自然中文声乐表达（如“音高偏低 41 音分”、“强弱跨度 9.8 dB”、“气息偏弱”）。
         3. 凡提到具体乐句，必须严格写成 `[mm:ss 第X句]` 格式（例如 `[03:04 第33句]`），禁止写原始秒数（如 `184.2`），也禁止用反引号包裹时间标签，方便用户一键点击跳回音高图回听。
         4. 每段用 2~3 条简洁列表（`- **关键词**：具体说明` 或 `1. **步骤名**：操作方法`），总字数控制在 300~450 字。
+        5. 严禁张冠李戴：六维名称、百分制与分项满分必须 100% 严格对照顶部「本场六维实得分核对表」（例如切勿把“感情 Expression”错写成“气息 Breath”，也不要把百分制分数误说成 150/300 分制实得分）；某项得分 ≥85 分时不可将其定性为“最大失分项”。
     """.trimIndent()
 
     fun normalizedEndpoint(baseUrl: String): String {
@@ -77,7 +78,32 @@ object AIVocalCoachService {
     }
 
     fun buildCoachInputLog(report: VocalReport, reference: ReferenceAnalysis?): String {
-        var base = VocalScoringEngine.buildDebugDiagnosticLog(report, reference)
+        val d = report.dimensions
+        class DimRow(val name: String, val pct: Int, val pts: Int, val maxPts: Int)
+        val dimList = listOf(
+            DimRow("音准（Pitch）", d.pitch.roundToInt(), (d.pitch * 3.0).roundToInt(), 300),
+            DimRow("节奏（Rhythm）", d.rhythm.roundToInt(), (d.rhythm * 2.0).roundToInt(), 200),
+            DimRow("感情（Expression）", d.expression.roundToInt(), (d.expression * 1.5).roundToInt(), 150),
+            DimRow("气息（Breath）", d.breathStability.roundToInt(), (d.breathStability * 1.5).roundToInt(), 150),
+            DimRow("吐字（Articulation）", d.effectiveArticulation.roundToInt(), d.effectiveArticulation.roundToInt(), 100),
+            DimRow("技巧（Techniques）", d.techniques.roundToInt(), d.techniques.roundToInt(), 100)
+        )
+        val sortedDims = dimList.sortedBy { it.pct }
+        val weakest = sortedDims.firstOrNull()
+        val strongest = sortedDims.lastOrNull()
+        val header = buildString {
+            appendLine("=== 本场六维实得分核对表（引用任何维度名称与分值必须 100% 以此表为准，严禁混淆感情/气息或百分制/分项满分）===")
+            appendLine("歌曲：${report.title} | 综合总分：${report.totalScore1000}/1000（${report.grade} 级）| 覆盖完整度：${d.completeness.roundToInt()}%")
+            for (item in dimList) {
+                appendLine("- ${item.name}：实得 ${item.pts}/${item.maxPts} 分（百分制 ${item.pct}/100 分）")
+            }
+            if (weakest != null && strongest != null) {
+                appendLine("【本场最低分维度】：${weakest.name}（百分制 ${weakest.pct}/100，实得 ${weakest.pts}/${weakest.maxPts}）｜【本场最高分维度】：${strongest.name}（百分制 ${strongest.pct}/100，实得 ${strongest.pts}/${strongest.maxPts}）")
+            }
+            appendLine()
+        }
+
+        var base = header + VocalScoringEngine.buildDebugDiagnosticLog(report, reference)
         val worst = report.phrases.sortedBy { it.score }.take(8)
         if (worst.isNotEmpty()) {
             val table = buildString {
@@ -92,8 +118,8 @@ object AIVocalCoachService {
                     }
                     append(
                         String.format(
-                            "\n[%s 第%d句] 得分 %.0f | 音准偏差 %+.0f¢ | %s %+.0fms | 歌词：%s",
-                            clock, p.phraseIndex + 1, p.score, p.signedCentBias, rhythmDir, p.onsetOffsetMs, lyr
+                            "\n[%s 第%d句] 得分 %.0f | 音准 %.0f(偏差 %+.0f¢) | 节奏 %.0f(%s %+.0fms) | 气息 %.0f | 覆盖 %.0f%% | 歌词：%s",
+                            clock, p.phraseIndex + 1, p.score, p.pitchScore, p.signedCentBias, p.rhythmScore, rhythmDir, p.onsetOffsetMs, p.stabilityScore, p.coverage * 100.0, lyr
                         )
                     )
                 }
