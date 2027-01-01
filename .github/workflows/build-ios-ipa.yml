@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build-ios:
     name: Build & Test iOS App on macOS
-    runs-on: macos-26-intel
+    runs-on: macos-15
 
     steps:
       - name: Checkout repository
@@ -40,7 +40,7 @@ jobs:
 
       - name: Compile iOS App & Unit Tests (Simulator)
         working-directory: ios-app
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           set +e
           set -o pipefail
@@ -63,7 +63,7 @@ jobs:
 
       - name: Run iOS Unit Tests on Simulator
         working-directory: ios-app
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           set +e
           set -o pipefail
@@ -89,7 +89,7 @@ jobs:
 
       - name: Build Unsigned Release App for iPhone (arm64)
         working-directory: ios-app
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           set +e
           set -o pipefail
