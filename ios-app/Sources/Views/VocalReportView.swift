@@ -51,6 +51,15 @@ struct VocalReportView: View {
     @State private var syncTimer: Timer?
     @State private var hasInitializedReport: Bool = false
 
+    // v2.4.5 缓存切片后的参考谱、音符列表与磁盘音频状态（绝不在 body / 30Hz 刷新中重复切 24,000 帧或做 FileManager I/O）
+    @State private var resolvedReference: ReferenceAnalysis?
+    @State private var cachedReferenceNotes: [NoteBlock] = []
+    @State private var cachedRawUserAudioURL: URL?
+    @State private var cachedPurifiedAudioURL: URL?
+    @State private var cachedOriginalVocalsURL: URL?
+    @State private var cachedAccompanimentURL: URL?
+    @State private var cachedAudioSizeLabel: String?
+
     // v2.4 可选扩展：外放干声 AI 提纯重算（非破坏式对比）与大模型 AI 声乐私教
     @State private var extSettings = AIExtensionSettings.shared
     @State private var purifiedResult: PurifiedReviewResult?
@@ -91,6 +100,36 @@ struct VocalReportView: View {
         self.tempUserAudioURL = tempUserAudioURL
         self.userAudioOffsetSec = userAudioOffsetSec
         self.isLiveSegmentReport = isLiveSegmentReport
+        let sliced = Self.computeEffectiveReference(reference: reference, report: report)
+        _resolvedReference = State(initialValue: sliced)
+        _cachedReferenceNotes = State(initialValue: sliced?.phrases.flatMap(\.notes) ?? [])
+    }
+
+    private static func computeEffectiveReference(reference: ReferenceAnalysis?, report: VocalReport) -> ReferenceAnalysis? {
+        guard let ref = reference else { return nil }
+        if let segS = report.segmentStartTime, let segE = report.segmentEndTime {
+            if ref.phrases.count > report.phrases.count + 2 || ref.duration > segE + 1.5 {
+                return VocalScoringEngine.sliceReference(reference: ref, startTime: segS, endTime: segE, label: "")
+            }
+        }
+        return ref
+    }
+
+    private func refreshAudioFileCache() {
+        let persisted = library.existingReportAudioURL(for: report.id)
+        if let persisted {
+            cachedRawUserAudioURL = persisted
+        } else if let url = tempUserAudioURL, FileManager.default.fileExists(atPath: url.path) {
+            cachedRawUserAudioURL = url
+        } else {
+            cachedRawUserAudioURL = nil
+        }
+        cachedPurifiedAudioURL = VocalPurifyService.existingPurifiedAudioURL(for: report.id)
+        let oURL = library.vocalsURL(for: report.songId)
+        cachedOriginalVocalsURL = FileManager.default.fileExists(atPath: oURL.path) ? oURL : nil
+        let aURL = library.accompanimentURL(for: report.songId)
+        cachedAccompanimentURL = FileManager.default.fileExists(atPath: aURL.path) ? aURL : nil
+        cachedAudioSizeLabel = library.reportAudioSizeLabel(for: report.id)
     }
 
     private var activeReport: VocalReport {
@@ -98,22 +137,14 @@ struct VocalReportView: View {
     }
 
     private var rawUserAudioURL: URL? {
-        _ = library.audioStoreVersion
-        if let persisted = library.existingReportAudioURL(for: report.id) {
-            return persisted
-        }
-        if let url = tempUserAudioURL, FileManager.default.fileExists(atPath: url.path) {
-            return url
-        }
-        return nil
+        cachedRawUserAudioURL
     }
 
     private var resolvedUserAudioURL: URL? {
-        _ = library.audioStoreVersion
-        if usePurifiedView, let purified = VocalPurifyService.existingPurifiedAudioURL(for: report.id) {
+        if usePurifiedView, let purified = cachedPurifiedAudioURL {
             return purified
         }
-        return rawUserAudioURL
+        return cachedRawUserAudioURL
     }
 
     private var hasTempUserAudio: Bool {
@@ -121,24 +152,15 @@ struct VocalReportView: View {
     }
 
     private var originalVocalsURL: URL? {
-        let url = library.vocalsURL(for: report.songId)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        cachedOriginalVocalsURL
     }
 
     private var accompanimentAudioURL: URL? {
-        let url = library.accompanimentURL(for: report.songId)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        cachedAccompanimentURL
     }
 
     private var effectiveReference: ReferenceAnalysis? {
-        guard let ref = reference else { return nil }
-        if let segS = report.segmentStartTime, let segE = report.segmentEndTime {
-            // 从历史记录重开片段报告时，自动把整曲参考谱切片到该 A–B / 片段区间，保证双轨曲线与 AI 提纯对齐
-            if ref.phrases.count > report.phrases.count + 2 || ref.duration > segE + 1.5 {
-                return VocalScoringEngine.sliceReference(reference: ref, startTime: segS, endTime: segE, label: "")
-            }
-        }
-        return ref
+        resolvedReference
     }
 
     private var effectiveAudioOffsetSec: Double {
@@ -212,6 +234,7 @@ struct VocalReportView: View {
         .navigationTitle("唱功复盘")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            refreshAudioFileCache()
             if !hasInitializedReport {
                 hasInitializedReport = true
                 if let cached = VocalPurifyService.loadCachedResult(for: report.id) {
@@ -233,7 +256,23 @@ struct VocalReportView: View {
                 prepareReviewPlayers()
             }
         }
+        .task(id: report.id) {
+            if resolvedReference == nil {
+                let loaded = await library.loadAnalysisAsync(for: report.songId)
+                let sliced = Self.computeEffectiveReference(reference: loaded, report: report)
+                resolvedReference = sliced
+                cachedReferenceNotes = sliced?.phrases.flatMap(\.notes) ?? []
+                refreshAudioFileCache()
+                if minePlayer == nil && origPlayer == nil && demoPlayer == nil {
+                    prepareReviewPlayers()
+                }
+            }
+        }
+        .onChange(of: library.audioStoreVersion) { _, _ in
+            refreshAudioFileCache()
+        }
         .onChange(of: usePurifiedView) { _, _ in
+            refreshAudioFileCache()
             let wasPlaying = isPlaying
             let curT = playbackTime
             prepareReviewPlayers()
@@ -438,7 +477,7 @@ struct VocalReportView: View {
                 InteractivePitchTimelineView(
                     frames: cur.userFrames,
                     referenceFrames: effectiveReference?.frames ?? [],
-                    referenceNotes: effectiveReference?.phrases.flatMap(\.notes) ?? [],
+                    referenceNotes: cachedReferenceNotes,
                     isLive: false,
                     octaveShiftSemitones: cur.octaveShiftSemitones,
                     focusTime: focusedPhraseTime,
@@ -478,7 +517,7 @@ struct VocalReportView: View {
                     .lineLimit(1)
                 Spacer()
                 if hasTempUserAudio && !isLiveSegmentReport {
-                    let sz = library.reportAudioSizeLabel(for: report.id).map { " (\($0))" } ?? ""
+                    let sz = cachedAudioSizeLabel.map { " (\($0))" } ?? ""
                     Button {
                         showDeleteAudioAlert = true
                     } label: {
@@ -626,7 +665,7 @@ struct VocalReportView: View {
         let breakdown = cur.dimensions.scoreBreakdown1000
 
         return ScrollView {
-            VStack(spacing: 14) {
+            LazyVStack(spacing: 14) {
                 // 1. 1000分制大总分卡 + 声音画像 + 核心指标
                 GlassCard {
                     VStack(spacing: 12) {
@@ -693,13 +732,10 @@ struct VocalReportView: View {
                                     Text(item.label)
                                         .font(.caption.bold())
                                         .frame(width: 38, alignment: .leading)
-                                    GeometryReader { geo in
-                                        ZStack(alignment: .leading) {
-                                            Capsule().fill(Color.white.opacity(0.08))
-                                            Capsule()
-                                                .fill(KTVTheme.accentGradient)
-                                                .frame(width: geo.size.width * CGFloat(max(0, min(1, item.score100 / 100.0))))
-                                        }
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.white.opacity(0.08))
+                                        HorizontalCapsuleFill(fraction: max(0, min(1, item.score100 / 100.0)))
+                                            .fill(KTVTheme.accentGradient)
                                     }
                                     .frame(height: 8)
                                     Text("\(item.points)/\(item.maxPoints)")
@@ -963,6 +999,7 @@ struct VocalReportView: View {
                 )
                 await MainActor.run {
                     purifiedResult = res
+                    refreshAudioFileCache()
                     usePurifiedView = true
                     isPurifying = false
                 }
@@ -1095,6 +1132,7 @@ struct VocalReportView: View {
 
             if isAssistant {
                 AICoachMarkdownView(markdown: msg.content)
+                    .equatable()
             } else {
                 Text(msg.content)
                     .font(.system(size: 13))
@@ -1981,6 +2019,15 @@ struct VocalReportView: View {
 private struct DebugLogPayload: Identifiable {
     let id = UUID()
     let text: String
+}
+
+/// 零 GeometryReader 的纯矢量比例条（避免滚动六维雷达页时触发多余布局重算）
+private struct HorizontalCapsuleFill: Shape {
+    let fraction: Double
+    func path(in rect: CGRect) -> Path {
+        let w = max(rect.height, rect.width * CGFloat(max(0.0, min(1.0, fraction))))
+        return Path(roundedRect: CGRect(x: 0, y: 0, width: min(rect.width, w), height: rect.height), cornerRadius: rect.height / 2)
+    }
 }
 
 /// 独立实测诊断日志弹窗：通过 `.sheet(item:)` 直接传入不可变文本，点开首帧立即展示完整日志，彻底避免 SwiftUI `.sheet(isPresented:)` 旧状态空屏问题

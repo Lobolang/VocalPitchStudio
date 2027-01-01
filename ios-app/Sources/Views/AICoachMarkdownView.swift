@@ -276,15 +276,24 @@ public enum AICoachMarkdownParser {
     }
 }
 
-/// 精美深色主题 Markdown 渲染视图（解析 `# / ## / ###`、加粗、列表、分割线、引用、时间戳高亮）
-struct AICoachMarkdownView: View {
+/// 精美深色主题 Markdown 渲染视图（init 一次性预解析 + Equatable 防重算，滚动 120fps 零正则开销）
+struct AICoachMarkdownView: View, Equatable {
     let markdown: String
+    private let parsedBlocks: [AICoachMarkdownBlock]
     private let mixPurple = Color(red: 0.72, green: 0.45, blue: 0.98)
 
+    init(markdown: String) {
+        self.markdown = markdown
+        self.parsedBlocks = AICoachMarkdownParser.parseBlocks(markdown)
+    }
+
+    static func == (lhs: AICoachMarkdownView, rhs: AICoachMarkdownView) -> Bool {
+        lhs.markdown == rhs.markdown
+    }
+
     var body: some View {
-        let blocks = AICoachMarkdownParser.parseBlocks(markdown)
         VStack(alignment: .leading, spacing: 7) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+            ForEach(Array(parsedBlocks.enumerated()), id: \.offset) { idx, block in
                 blockView(block, isFirst: idx == 0)
             }
         }

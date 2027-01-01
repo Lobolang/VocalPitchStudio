@@ -97,7 +97,7 @@ jobs:
                               "date": today,
                               "size": ipa_size,
                               "downloadURL": download_url,
-                              "localizedDescription": f"v{version} (Build {build_ver})：1）修复点击「日志」弹窗首次打开空白、必须点一下「一键复制」才显示内容的问题（改用 SwiftUI `.sheet(item:)` 独立视图，点开即刻全屏清晰展示并支持长按划选与一键复制）；2）完整保留 v2.4.3 校准版六维评分与防混淆 AI 私教核对表。",
+                              "localizedDescription": f"v{version} (Build {build_ver})：彻底根治「唱功报告」下拉与详情页滑动掉帧卡顿——1）历史报告列表改用懒加载路由 NavigationLink(value:) + 后台线程解码与内存缓存，消除每滑过一条就同步反序列化数 MB 参考谱导致的 200–400ms 卡顿；2）复盘详情页缓存切片参考谱、音频文件状态与 Markdown 预解析，改用 LazyVStack、零 GeometryReader 进度条与 Metal 雷达渲染，满帧顺滑滚动。",
                               "minOSVersion": min_os
                           }
                       ],

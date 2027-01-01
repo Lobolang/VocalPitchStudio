@@ -21,22 +21,22 @@ public final class SongLibraryStore {
 
     private let separationService = CoreMLSeparationService()
     private let fm = FileManager.default
+    private let songsRootURL: URL
+    private let reportsRootURL: URL
 
-    private var songsRootURL: URL {
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = docs.appendingPathComponent("Songs", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    private var reportsRootURL: URL {
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = docs.appendingPathComponent("Reports", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
+    @ObservationIgnored private var analysisCache: [String: (mtime: Date?, value: ReferenceAnalysis)] = [:]
+    @ObservationIgnored private var analysisCacheOrder: [String] = []
+    @ObservationIgnored private var reportAudioSizeCache: [String: String?] = [:]
+    @ObservationIgnored private var cachedAudioMetaVersion: Int = -1
 
     public init() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let sDir = docs.appendingPathComponent("Songs", isDirectory: true)
+        let rDir = docs.appendingPathComponent("Reports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: rDir, withIntermediateDirectories: true)
+        self.songsRootURL = sDir
+        self.reportsRootURL = rDir
         reloadAll()
     }
 
@@ -66,22 +66,34 @@ public final class SongLibraryStore {
     }
 
     public func existingReportAudioURL(for reportId: String) -> URL? {
-        let url = reportAudioURL(for: reportId)
-        return fm.fileExists(atPath: url.path) ? url : nil
+        guard hasReportAudio(for: reportId) else { return nil }
+        return reportAudioURL(for: reportId)
     }
 
     public func hasReportAudio(for reportId: String) -> Bool {
-        fm.fileExists(atPath: reportAudioURL(for: reportId).path)
+        reportAudioSizeLabel(for: reportId) != nil
     }
 
+    /// 内存缓存的报告干声大小查询（按 audioStoreVersion 自动失效，避免滚动历史列表时逐行做磁盘 stat 系统调用）
     public func reportAudioSizeLabel(for reportId: String) -> String? {
-        let url = reportAudioURL(for: reportId)
-        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let bytes = (attrs[.size] as? NSNumber)?.int64Value, bytes > 0 else {
-            return nil
+        if cachedAudioMetaVersion != audioStoreVersion {
+            reportAudioSizeCache.removeAll(keepingCapacity: true)
+            cachedAudioMetaVersion = audioStoreVersion
         }
-        let mb = Double(bytes) / 1_048_576.0
-        return mb >= 0.1 ? String(format: "%.1fMB", mb) : "\(max(1, bytes / 1024))KB"
+        if let hit = reportAudioSizeCache[reportId] {
+            return hit
+        }
+        let url = reportAudioURL(for: reportId)
+        let label: String?
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let bytes = (attrs[.size] as? NSNumber)?.int64Value, bytes > 0 {
+            let mb = Double(bytes) / 1_048_576.0
+            label = mb >= 0.1 ? String(format: "%.1fMB", mb) : "\(max(1, bytes / 1024))KB"
+        } else {
+            label = nil
+        }
+        reportAudioSizeCache[reportId] = label
+        return label
     }
 
     /// 将本次跟唱录制完成的干声持久化保存到对应唱功报告，便于日后在历史报告中回放与 AI 生成
@@ -465,10 +477,50 @@ public final class SongLibraryStore {
         }
     }
 
+    /// O(1) 纯内存缓存命中查询（零磁盘 I/O，用于秒开已加载歌曲的复盘页）
+    public func cachedAnalysis(for songId: String) -> ReferenceAnalysis? {
+        analysisCache[songId]?.value
+    }
+
+    private func storeCachedAnalysis(_ analysis: ReferenceAnalysis, for songId: String, mtime: Date?) {
+        analysisCache[songId] = (mtime: mtime, value: analysis)
+        analysisCacheOrder.removeAll { $0 == songId }
+        analysisCacheOrder.append(songId)
+        while analysisCacheOrder.count > 6 {
+            let oldest = analysisCacheOrder.removeFirst()
+            analysisCache.removeValue(forKey: oldest)
+        }
+    }
+
     public func loadAnalysis(for songId: String) -> ReferenceAnalysis? {
         let url = songDirectory(for: songId).appendingPathComponent("reference_analysis.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(ReferenceAnalysis.self, from: data)
+        let mtime = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        if let entry = analysisCache[songId], entry.mtime == mtime {
+            return entry.value
+        }
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(ReferenceAnalysis.self, from: data) else {
+            return nil
+        }
+        storeCachedAnalysis(decoded, for: songId, mtime: mtime)
+        return decoded
+    }
+
+    /// 后台线程解码大体积 reference_analysis.json（4–6MB），彻底避免点击进入复盘页或滑动列表时阻塞主线程掉帧
+    public func loadAnalysisAsync(for songId: String) async -> ReferenceAnalysis? {
+        let url = songDirectory(for: songId).appendingPathComponent("reference_analysis.json")
+        let mtime = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        if let entry = analysisCache[songId], entry.mtime == mtime {
+            return entry.value
+        }
+        let decoded: ReferenceAnalysis? = await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(ReferenceAnalysis.self, from: data)
+        }.value
+        if let decoded {
+            storeCachedAnalysis(decoded, for: songId, mtime: mtime)
+        }
+        return decoded
     }
 
     public func loadLyrics(for songId: String) -> LRCLyrics? {
@@ -486,6 +538,8 @@ public final class SongLibraryStore {
     }
 
     public func deleteSong(_ song: SongPackage) {
+        analysisCache.removeValue(forKey: song.id)
+        analysisCacheOrder.removeAll { $0 == song.id }
         try? fm.removeItem(at: songDirectory(for: song.id))
         loadSongs()
     }

@@ -26,13 +26,7 @@ struct HistoryView: View {
                 } else {
                     List {
                         ForEach(library.reports) { report in
-                            NavigationLink {
-                                VocalReportView(
-                                    report: report,
-                                    reference: library.loadAnalysis(for: report.songId),
-                                    tempUserAudioURL: library.existingReportAudioURL(for: report.id)
-                                )
-                            } label: {
+                            NavigationLink(value: report.id) {
                                 reportCard(report)
                             }
                             .listRowBackground(Color.clear)
@@ -56,6 +50,15 @@ struct HistoryView: View {
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
+                    .navigationDestination(for: String.self) { reportId in
+                        if let report = library.reports.first(where: { $0.id == reportId }) {
+                            VocalReportView(
+                                report: report,
+                                reference: library.cachedAnalysis(for: report.songId),
+                                tempUserAudioURL: library.existingReportAudioURL(for: report.id)
+                            )
+                        }
+                    }
                 }
             }
             .navigationTitle("历史唱功报告")
@@ -95,7 +98,7 @@ struct HistoryView: View {
                         .font(.headline)
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    Text("总分 \(report.totalScore1000) / 1000 · 音准 \(Int(report.dimensions.pitch)) · 节奏 \(Int(report.dimensions.rhythm)) · 吐字 \(Int(report.dimensions.articulation))")
+                    Text("总分 \(report.totalScore1000) / 1000 · 音准 \(Int(report.dimensions.pitch.rounded())) · 节奏 \(Int(report.dimensions.rhythm.rounded())) · 吐字 \(Int(report.dimensions.articulation.rounded()))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     HStack(spacing: 6) {

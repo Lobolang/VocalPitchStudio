@@ -71,6 +71,7 @@ struct RadarChartView: View {
                     .position(pt)
                 }
             }
+            .drawingGroup()
         }
         .onAppear {
             withAnimation(.spring(response: 0.85, dampingFraction: 0.72)) {
