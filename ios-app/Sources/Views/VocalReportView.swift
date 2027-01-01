@@ -981,186 +981,9 @@ struct VocalReportView: View {
     // MARK: - v2.4 扩展 2：大模型 API「AI 声乐私教 1 对 1 点评」
     private var aiVocalCoachSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { showCoachSection.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    Text("🎓 AI 声乐私教 1 对 1 点评")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Text(extSettings.isCoachConfigured ? extSettings.coachProvider.displayName : "未配置 API")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(mixPurple.opacity(0.24), in: Capsule())
-                        .foregroundStyle(mixPurple)
-                    Image(systemName: showCoachSection ? "chevron.up" : "chevron.down")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .buttonStyle(.plain)
-
+            coachHeaderButton
             if showCoachSection {
-                if !extSettings.isCoachConfigured {
-                    Text("在底部「✨ AI 扩展」中填入任意 OpenAI 兼容 API Key（DeepSeek / 通义千问 / Gemini / OpenAI）即可一键基于本场实测数据生成专属声乐私教复盘与多轮问答。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else {
-                    if coachMessages.isEmpty && !isCoachLoading {
-                        Button {
-                            requestInitialCoachReview()
-                        } label: {
-                            Label("✨ 生成本场 AI 声乐私教点评", systemImage: "sparkles")
-                                .font(.caption.bold())
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(
-                                    LinearGradient(colors: [mixPurple, KTVTheme.neonCyan], startPoint: .leading, endPoint: .trailing),
-                                    in: RoundedRectangle(cornerRadius: 11)
-                                )
-                                .foregroundStyle(.white)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        ForEach(coachMessages) { msg in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(msg.role == "assistant" ? "🎓 声乐私教" : "我")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(msg.role == "assistant" ? mixPurple : KTVTheme.neonCyan)
-                                    Spacer()
-                                    if msg.role == "assistant" {
-                                        Button {
-                                            #if canImport(UIKit)
-                                            UIPasteboard.general.string = msg.content
-                                            #endif
-                                            copiedCoachMsgId = msg.id
-                                        } label: {
-                                            HStack(spacing: 3) {
-                                                Image(systemName: copiedCoachMsgId == msg.id ? "checkmark" : "doc.on.doc")
-                                                Text(copiedCoachMsgId == msg.id ? "已复制" : "复制")
-                                            }
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(Color.white.opacity(0.08), in: Capsule())
-                                            .foregroundStyle(copiedCoachMsgId == msg.id ? KTVTheme.neonGreen : .secondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-
-                                if msg.role == "assistant" {
-                                    AICoachMarkdownView(markdown: msg.content)
-                                } else {
-                                    Text(msg.content)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.white.opacity(0.94))
-                                        .lineSpacing(3)
-                                        .textSelection(.enabled)
-                                }
-
-                                if msg.role == "assistant" {
-                                    let links = AIVocalCoachService.extractTimestampLinks(from: msg.content)
-                                    if !links.isEmpty {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            Divider().overlay(Color.white.opacity(0.10))
-                                            Text("🎯 点击跳回音高对比回听")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                            ScrollView(.horizontal, showsIndicators: false) {
-                                                HStack(spacing: 7) {
-                                                    ForEach(links) { link in
-                                                        Button {
-                                                            jumpToCompareAndPlay(at: link.seconds)
-                                                        } label: {
-                                                            HStack(spacing: 4) {
-                                                                Image(systemName: "play.fill")
-                                                                    .font(.system(size: 9))
-                                                                Text(link.label)
-                                                            }
-                                                            .font(.caption2.bold().monospacedDigit())
-                                                            .padding(.horizontal, 9)
-                                                            .padding(.vertical, 5)
-                                                            .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
-                                                            .overlay(Capsule().stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.8))
-                                                            .foregroundStyle(KTVTheme.neonCyan)
-                                                        }
-                                                        .buttonStyle(.plain)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        .padding(.top, 2)
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12)
-                            .background(
-                                (msg.role == "assistant" ? Color.black.opacity(0.36) : KTVTheme.neonCyan.opacity(0.12)),
-                                in: RoundedRectangle(cornerRadius: 12)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .stroke(msg.role == "assistant" ? mixPurple.opacity(0.22) : KTVTheme.neonCyan.opacity(0.25), lineWidth: 0.8)
-                            )
-                        }
-
-                        if isCoachLoading {
-                            HStack(spacing: 8) {
-                                ProgressView().scaleEffect(0.8).tint(mixPurple)
-                                Text("私教正在结合你的音高与气息数据思考中…")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        HStack(spacing: 6) {
-                            TextField("继续追问私教：如“高潮 A4 怎么不挤卡？”", text: $coachQuestionInput)
-                                .font(.caption)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(Color.black.opacity(0.34), in: Capsule())
-                                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.9))
-
-                            Button {
-                                sendCoachFollowUp()
-                            } label: {
-                                Text("发送")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        LinearGradient(colors: [mixPurple, KTVTheme.neonCyan], startPoint: .leading, endPoint: .trailing),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(.white)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isCoachLoading || coachQuestionInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-
-                        HStack {
-                            Spacer()
-                            Button("重新生成点评") {
-                                requestInitialCoachReview()
-                            }
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .buttonStyle(.plain)
-                            .disabled(isCoachLoading)
-                        }
-                    }
-
-                    if let err = coachError {
-                        Text(err)
-                            .font(.caption2)
-                            .foregroundStyle(KTVTheme.neonRed)
-                    }
-                }
+                coachExpandedContent
             }
         }
         .padding(12)
@@ -1169,6 +992,211 @@ struct VocalReportView: View {
                 .fill(mixPurple.opacity(0.10))
                 .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(mixPurple.opacity(0.34), lineWidth: 1))
         )
+    }
+
+    private var coachHeaderButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { showCoachSection.toggle() }
+        } label: {
+            HStack(spacing: 8) {
+                Text("🎓 AI 声乐私教 1 对 1 点评")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(extSettings.isCoachConfigured ? extSettings.coachProvider.displayName : "未配置 API")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(mixPurple.opacity(0.24), in: Capsule())
+                    .foregroundStyle(mixPurple)
+                Image(systemName: showCoachSection ? "chevron.up" : "chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var coachExpandedContent: some View {
+        if !extSettings.isCoachConfigured {
+            Text("在底部「✨ AI 扩展」中填入任意 OpenAI 兼容 API Key（DeepSeek / 通义千问 / Gemini / OpenAI）即可一键基于本场实测数据生成专属声乐私教复盘与多轮问答。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else {
+            if coachMessages.isEmpty && !isCoachLoading {
+                coachStartReviewButton
+            } else {
+                ForEach(coachMessages) { msg in
+                    coachMessageCard(msg)
+                }
+
+                if isCoachLoading {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.8).tint(mixPurple)
+                        Text("私教正在结合你的音高与气息数据思考中…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                coachFollowUpBar
+
+                HStack {
+                    Spacer()
+                    Button("重新生成点评") {
+                        requestInitialCoachReview()
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                    .disabled(isCoachLoading)
+                }
+            }
+
+            if let err = coachError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(KTVTheme.neonRed)
+            }
+        }
+    }
+
+    private var coachStartReviewButton: some View {
+        Button {
+            requestInitialCoachReview()
+        } label: {
+            Label("✨ 生成本场 AI 声乐私教点评", systemImage: "sparkles")
+                .font(.caption.bold())
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(
+                    LinearGradient(colors: [mixPurple, KTVTheme.neonCyan], startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: 11)
+                )
+                .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func coachMessageCard(_ msg: AICoachMessage) -> some View {
+        let isAssistant = (msg.role == "assistant")
+        let cardBg: Color = isAssistant ? Color.black.opacity(0.36) : KTVTheme.neonCyan.opacity(0.12)
+        let strokeColor: Color = isAssistant ? mixPurple.opacity(0.22) : KTVTheme.neonCyan.opacity(0.25)
+        let links: [AICoachTimestampLink] = isAssistant ? AIVocalCoachService.extractTimestampLinks(from: msg.content) : []
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(isAssistant ? "🎓 声乐私教" : "我")
+                    .font(.caption.bold())
+                    .foregroundStyle(isAssistant ? mixPurple : KTVTheme.neonCyan)
+                Spacer()
+                if isAssistant {
+                    coachCopyButton(for: msg)
+                }
+            }
+
+            if isAssistant {
+                AICoachMarkdownView(markdown: msg.content)
+            } else {
+                Text(msg.content)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+            }
+
+            if !links.isEmpty {
+                coachTimestampStrip(links)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(strokeColor, lineWidth: 0.8)
+        )
+    }
+
+    private func coachCopyButton(for msg: AICoachMessage) -> some View {
+        let isCopied = (copiedCoachMsgId == msg.id)
+        return Button {
+            #if canImport(UIKit)
+            UIPasteboard.general.string = msg.content
+            #endif
+            copiedCoachMsgId = msg.id
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                Text(isCopied ? "已复制" : "复制")
+            }
+            .font(.caption2.bold())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.white.opacity(0.08), in: Capsule())
+            .foregroundStyle(isCopied ? KTVTheme.neonGreen : .secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func coachTimestampStrip(_ links: [AICoachTimestampLink]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider().overlay(Color.white.opacity(0.10))
+            Text("🎯 点击跳回音高对比回听")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(links) { link in
+                        Button {
+                            jumpToCompareAndPlay(at: link.seconds)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 9))
+                                Text(link.label)
+                            }
+                            .font(.caption2.bold().monospacedDigit())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(KTVTheme.neonCyan.opacity(0.18), in: Capsule())
+                            .overlay(Capsule().stroke(KTVTheme.neonCyan.opacity(0.45), lineWidth: 0.8))
+                            .foregroundStyle(KTVTheme.neonCyan)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private var coachFollowUpBar: some View {
+        HStack(spacing: 6) {
+            TextField("继续追问私教：如“高潮 A4 怎么不挤卡？”", text: $coachQuestionInput)
+                .font(.caption)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.34), in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.9))
+
+            Button {
+                sendCoachFollowUp()
+            } label: {
+                Text("发送")
+                    .font(.caption.bold())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        LinearGradient(colors: [mixPurple, KTVTheme.neonCyan], startPoint: .leading, endPoint: .trailing),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .disabled(isCoachLoading || coachQuestionInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
     }
 
     private func requestInitialCoachReview() {
