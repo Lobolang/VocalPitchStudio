@@ -197,7 +197,13 @@ struct AIExtensionsHubView: View {
                     .foregroundStyle(.secondary)
 
                 if liveStore.isAnalyzing {
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let t = liveStore.analyzingTitle, !t.isEmpty {
+                            Text("🎬 正在解析：《\(t)》")
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
                         HStack(spacing: 8) {
                             ProgressView().tint(KTVTheme.neonCyan).scaleEffect(0.85)
                             Text(liveStore.progress.stage.isEmpty ? "正在准备解析..." : liveStore.progress.stage)

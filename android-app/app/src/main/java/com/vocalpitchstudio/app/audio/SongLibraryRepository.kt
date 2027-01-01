@@ -144,6 +144,9 @@ class SongLibraryRepository(private val context: Context) {
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
 
+    private val _importingTitle = MutableStateFlow<String?>(null)
+    val importingTitle: StateFlow<String?> = _importingTitle.asStateFlow()
+
     private val _importProgress = MutableStateFlow(SeparationProgress("", 0f))
     val importProgress: StateFlow<SeparationProgress> = _importProgress.asStateFlow()
 
@@ -355,6 +358,7 @@ class SongLibraryRepository(private val context: Context) {
         val dir = songDir(songId).apply { mkdirs() }
         val displayName = queryDisplayName(uri) ?: "本地歌曲"
         val title = displayName.substringBeforeLast('.')
+        _importingTitle.value = title
         val ext = displayName.substringAfterLast('.', "mp3")
         val localCopy = File(dir, "original.$ext")
 
@@ -414,6 +418,7 @@ class SongLibraryRepository(private val context: Context) {
         } finally {
             pauseRequested = false
             _isPausingImport.value = false
+            _importingTitle.value = null
             _isImporting.value = false
         }
     }
@@ -427,6 +432,7 @@ class SongLibraryRepository(private val context: Context) {
         _activeImportJobId.value = jobId
         val pDir = pendingDir(jobId).apply { mkdirs() }
         val displayTitle = if (item.artist.isBlank() || item.artist == "未知歌手") item.name else "${item.artist} - ${item.name}"
+        _importingTitle.value = displayTitle
         val apiBase = OnlineMusicService.getApiBaseUrl(context)
         val useCustom = OnlineMusicService.hasCustomApiUrl(context)
 
@@ -551,6 +557,7 @@ class SongLibraryRepository(private val context: Context) {
             pauseRequested = false
             _isPausingImport.value = false
             _activeImportJobId.value = null
+            _importingTitle.value = null
             _isImporting.value = false
         }
     }
@@ -569,6 +576,7 @@ class SongLibraryRepository(private val context: Context) {
         val inferred = customTitle.trim().ifEmpty {
             trimmed.substringBefore('?').substringAfterLast('/').substringBeforeLast('.').ifBlank { "在线音频" }
         }
+        _importingTitle.value = inferred
         val jobId = PendingImportJob.makeDirectJobId(trimmed)
         _activeImportJobId.value = jobId
         val pDir = pendingDir(jobId).apply { mkdirs() }
@@ -663,6 +671,7 @@ class SongLibraryRepository(private val context: Context) {
             pauseRequested = false
             _isPausingImport.value = false
             _activeImportJobId.value = null
+            _importingTitle.value = null
             _isImporting.value = false
         }
     }
@@ -833,6 +842,7 @@ class SongLibraryRepository(private val context: Context) {
             return@withContext
         }
         _isImporting.value = true
+        _importingTitle.value = song.title
         _errorMessage.value = null
         val currentJob = coroutineContext[Job]
         val isCancelCheck: () -> Boolean = { pauseRequested || currentJob?.isActive == false }
@@ -874,6 +884,7 @@ class SongLibraryRepository(private val context: Context) {
         } finally {
             pauseRequested = false
             _isPausingImport.value = false
+            _importingTitle.value = null
             _isImporting.value = false
         }
     }

@@ -63,6 +63,7 @@ fun SongLibraryScreen(
 ) {
     val songs by repo.songs.collectAsState()
     val isImporting by repo.isImporting.collectAsState()
+    val importingTitle by repo.importingTitle.collectAsState()
     val progress by repo.importProgress.collectAsState()
     val errorMsg by repo.errorMessage.collectAsState()
     val refiningSongId by repo.refiningSongId.collectAsState()
@@ -208,10 +209,39 @@ fun SongLibraryScreen(
 
         if (isImporting) {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(progress.stage, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White, modifier = Modifier.weight(1f), maxLines = 2)
-                        Text("${(progress.fraction * 100).toInt()}%", fontSize = 12.sp, color = KTVColors.NeonCyan)
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val titleLabel = importingTitle?.takeIf { it.isNotBlank() }
+                        Text(
+                            if (titleLabel != null) "🎵 正在解析：《$titleLabel》" else "🎵 正在解析歌曲...",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${(progress.fraction * 100).toInt()}%",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KTVColors.NeonCyan,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                    if (progress.stage.isNotBlank()) {
+                        Text(
+                            progress.stage,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White.copy(alpha = 0.82f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     LinearProgressIndicator(
                         progress = { progress.fraction.coerceIn(0f, 1f) },

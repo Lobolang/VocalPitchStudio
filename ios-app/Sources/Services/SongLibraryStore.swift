@@ -94,6 +94,7 @@ public final class SongLibraryStore {
     public var reports: [VocalReport] = []
     public var pendingImports: [PendingImportJob] = []
     public var activeImportJobId: String? = nil
+    public var importingTitle: String? = nil
     public var isPausingImport: Bool = false
     public var isImporting: Bool = false {
         didSet { updateImportScreenAwake() }
@@ -427,6 +428,7 @@ public final class SongLibraryStore {
         let songId = UUID().uuidString
         let destDir = songDirectory(for: songId)
         let title = securityScopedURL.deletingPathExtension().lastPathComponent
+        importingTitle = title
 
         do {
             try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
@@ -505,6 +507,7 @@ public final class SongLibraryStore {
             errorMessage = "歌曲导入失败：\(error.localizedDescription)"
         }
 
+        importingTitle = nil
         isImporting = false
     }
 
@@ -536,6 +539,7 @@ public final class SongLibraryStore {
         let displayTitle = item.artist.isEmpty || item.artist == "未知歌手"
             ? item.name
             : "\(item.artist) - \(item.name)"
+        importingTitle = displayTitle
 
         var job = pendingImports.first(where: { $0.id == jobId }) ?? PendingImportJob(
             id: jobId,
@@ -653,6 +657,7 @@ public final class SongLibraryStore {
         isPausingImport = false
         activeImportJobId = nil
         activeImportTask = nil
+        importingTitle = nil
         isImporting = false
     }
 
@@ -690,6 +695,7 @@ public final class SongLibraryStore {
             ? (url.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? "在线音频")
             : customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = inferredTitle.isEmpty ? "在线音频" : inferredTitle
+        importingTitle = finalTitle
 
         let jobId = PendingImportJob.makeDirectJobId(urlString: trimmed)
         activeImportJobId = jobId
@@ -777,6 +783,7 @@ public final class SongLibraryStore {
         isPausingImport = false
         activeImportJobId = nil
         activeImportTask = nil
+        importingTitle = nil
         isImporting = false
     }
 
@@ -1035,6 +1042,7 @@ public final class SongLibraryStore {
         }
 
         isImporting = true
+        importingTitle = song.title
         errorMessage = nil
         importProgress = SeparationProgress(stage: "准备 AI 神经网络重分离...", fraction: 0.05)
 
@@ -1077,6 +1085,7 @@ public final class SongLibraryStore {
         } catch {
             errorMessage = "AI 重分离失败：\(error.localizedDescription)"
         }
+        importingTitle = nil
         isImporting = false
     }
 

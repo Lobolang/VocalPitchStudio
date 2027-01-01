@@ -24,17 +24,28 @@ struct SongLibraryView: View {
 
                     if library.isImporting {
                         GlassCard {
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
                                     ProgressView()
                                         .tint(KTVTheme.neonCyan)
-                                    Text(library.importProgress.stage)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(2)
+                                    Text(
+                                        (library.importingTitle?.isEmpty == false)
+                                            ? "🎵 正在解析：《\(library.importingTitle!)》"
+                                            : "🎵 正在解析歌曲..."
+                                    )
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
                                     Spacer()
                                     Text("\(Int(library.importProgress.fraction * 100))%")
-                                        .font(.caption.monospacedDigit())
+                                        .font(.caption.bold().monospacedDigit())
                                         .foregroundStyle(KTVTheme.neonCyan)
+                                }
+                                if !library.importProgress.stage.isEmpty {
+                                    Text(library.importProgress.stage)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.white.opacity(0.82))
+                                        .lineLimit(2)
                                 }
                                 ProgressView(value: library.importProgress.fraction)
                                     .tint(KTVTheme.neonPink)

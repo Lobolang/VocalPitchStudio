@@ -75,6 +75,7 @@ fun AIExtensionsHubScreen(
 
     val liveItems by liveRepo.items.collectAsState()
     val isAnalyzing by liveRepo.isAnalyzing.collectAsState()
+    val analyzingTitle by liveRepo.analyzingTitle.collectAsState()
     val analyzeProgress by liveRepo.progress.collectAsState()
     val analyzeError by liveRepo.errorMessage.collectAsState()
     val scope = rememberCoroutineScope()
@@ -251,13 +252,23 @@ fun AIExtensionsHubScreen(
 
                 if (isAnalyzing) {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color.White.copy(alpha = 0.06f))
                             .padding(10.dp)
                     ) {
+                        analyzingTitle?.takeIf { it.isNotBlank() }?.let { t ->
+                            Text(
+                                "🎬 正在解析：《$t》",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,

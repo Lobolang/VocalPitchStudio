@@ -171,6 +171,9 @@ class LiveAnalysisRepository(private val context: Context) {
     private val _isAnalyzing = MutableStateFlow(false)
     val isAnalyzing: StateFlow<Boolean> = _isAnalyzing.asStateFlow()
 
+    private val _analyzingTitle = MutableStateFlow<String?>(null)
+    val analyzingTitle: StateFlow<String?> = _analyzingTitle.asStateFlow()
+
     private val _progress = MutableStateFlow(SeparationProgress("", 0f))
     val progress: StateFlow<SeparationProgress> = _progress.asStateFlow()
 
@@ -219,6 +222,7 @@ class LiveAnalysisRepository(private val context: Context) {
         currentJob?.cancel()
         currentJob = null
         _isAnalyzing.value = false
+        _analyzingTitle.value = null
         _progress.value = SeparationProgress("", 0f)
         _errorMessage.value = "已取消解析"
     }
@@ -236,6 +240,7 @@ class LiveAnalysisRepository(private val context: Context) {
             it.endsWith(".mp4") || it.endsWith(".mov") || it.endsWith(".mkv") || it.endsWith(".3gp")
         }
         val title = displayName.substringBeforeLast('.').ifBlank { if (isVideo) "Live现场视频" else "音频扒唱" }
+        _analyzingTitle.value = title
         _progress.value = SeparationProgress(if (isVideo) "正在打开视频音轨..." else "正在读取音频文件...", 0.04f)
 
         val id = UUID.randomUUID().toString()
@@ -335,6 +340,7 @@ class LiveAnalysisRepository(private val context: Context) {
         } finally {
             runCatching { staging.delete() }
             currentJob = null
+            _analyzingTitle.value = null
             _isAnalyzing.value = false
         }
     }

@@ -233,6 +233,7 @@ public final class LiveAnalysisStore {
     public var isAnalyzing: Bool = false {
         didSet { ScreenAwakeKeeper.setActive(isAnalyzing, reason: "live_analysis") }
     }
+    public var analyzingTitle: String? = nil
     public var progress: SeparationProgress = SeparationProgress(stage: "", fraction: 0)
     public var errorMessage: String?
 
@@ -302,6 +303,7 @@ public final class LiveAnalysisStore {
         activeTask?.cancel()
         activeTask = nil
         isAnalyzing = false
+        analyzingTitle = nil
         progress = SeparationProgress(stage: "", fraction: 0)
         errorMessage = "已取消解析"
     }
@@ -314,6 +316,7 @@ public final class LiveAnalysisStore {
     ) {
         guard !isAnalyzing else { return }
         isAnalyzing = true
+        analyzingTitle = "相册现场视频"
         errorMessage = nil
         progress = SeparationProgress(stage: "正在从相册加载视频（大视频可能需要几秒）...", fraction: 0.02)
 
@@ -340,8 +343,10 @@ public final class LiveAnalysisStore {
                     onCompleted(created)
                 }
             } catch is CancellationError {
+                self.analyzingTitle = nil
                 self.isAnalyzing = false
             } catch {
+                self.analyzingTitle = nil
                 self.isAnalyzing = false
                 self.errorMessage = "无法读取所选相册视频（\(error.localizedDescription)），请重试或从「文件」导入"
             }
@@ -358,6 +363,7 @@ public final class LiveAnalysisStore {
         let ext = url.pathExtension.lowercased()
         let isVid = ["mp4", "mov", "m4v", "3gp", "avi", "mkv"].contains(ext)
         isAnalyzing = true
+        analyzingTitle = url.deletingPathExtension().lastPathComponent
         errorMessage = nil
         progress = SeparationProgress(stage: isVid ? "正在准备读取视频文件..." : "正在准备读取音频文件...", fraction: 0.03)
 
@@ -460,7 +466,10 @@ public final class LiveAnalysisStore {
         progressOffset: Double,
         aiModelURL: URL?
     ) async -> LiveAnalysisItem? {
-        defer { isAnalyzing = false }
+        defer {
+            analyzingTitle = nil
+            isAnalyzing = false
+        }
 
         let id = UUID().uuidString
         let dir = itemDir(for: id)
@@ -468,6 +477,7 @@ public final class LiveAnalysisStore {
 
         let rawName = suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (rawName?.isEmpty == false ? rawName! : sourceURL.deletingPathExtension().lastPathComponent)
+        analyzingTitle = title
 
         let settings = AIExtensionSettings.currentSnapshot
         let service = separationService
