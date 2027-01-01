@@ -259,7 +259,7 @@ public final class AIModelManager {
         statusMessage = "已清理本地 AI 模型缓存"
     }
 
-    public static func formatMB(_ bytes: Int64) -> String {
+    public nonisolated static func formatMB(_ bytes: Int64) -> String {
         let mb = Double(max(0, bytes)) / 1_048_576.0
         return mb >= 0.1 ? String(format: "%.1fMB", mb) : "\(max(1, bytes / 1024))KB"
     }
