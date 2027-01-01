@@ -480,7 +480,7 @@ public enum OnlineMusicService {
                     try? FileManager.default.removeItem(at: tmpDest)
                     try? FileManager.default.removeItem(at: partURL)
                 }
-            } catch is CancellationError {
+            } catch let err where err is CancellationError || (err as? URLError)?.code == .cancelled || Task.isCancelled {
                 // 取消/暂停时完整保留 partURL 以便断点续传！
                 throw CancellationError()
             } catch {
@@ -493,6 +493,8 @@ public enum OnlineMusicService {
                 lastError = error
             }
         }
+
+        try Task.checkCancellation()
 
         // 网易云若国内节点都未命中完整版，再尝试一次 GDStudio 作为最后兜底
         if fallbackSmallFile == nil && item.source == "netease" {

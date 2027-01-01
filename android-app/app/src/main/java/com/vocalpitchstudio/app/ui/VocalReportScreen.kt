@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -530,12 +532,16 @@ fun VocalReportScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(KTVColors.BackgroundBrush)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         // 顶部返回 + 紧凑总分摘要 + 评分公式入口
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp)
         ) {
@@ -544,7 +550,11 @@ fun VocalReportScreen(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 color = KTVColors.NeonCyan,
-                modifier = Modifier.clickable { onBack() }
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(KTVColors.NeonCyan.copy(alpha = 0.14f))
+                    .clickable { onBack() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             )
             Column(modifier = Modifier.weight(1f)) {
                 val deltaPts = activeReport.totalScore1000 - report.totalScore1000

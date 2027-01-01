@@ -44,15 +44,16 @@ struct SongLibraryView: View {
                                         .foregroundStyle(.secondary)
                                     Spacer()
                                     if library.activeImportJobId != nil {
-                                        Button("暂停保留") {
+                                        Button(library.isPausingImport ? "暂停中..." : "暂停保留") {
                                             library.pauseCurrentImport()
                                         }
                                         .font(.caption2.bold())
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 4)
-                                        .background(KTVTheme.neonAmber.opacity(0.20), in: Capsule())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(KTVTheme.neonAmber.opacity(0.22), in: Capsule())
                                         .foregroundStyle(KTVTheme.neonAmber)
                                         .buttonStyle(.plain)
+                                        .disabled(library.isPausingImport)
                                     }
                                 }
                             }

@@ -3,18 +3,39 @@ package com.vocalpitchstudio.app.ui
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.util.WeakHashMap
 
 private val screenAwakeReasonsByView = WeakHashMap<View, MutableSet<String>>()
@@ -93,5 +114,88 @@ fun GlassCard(
             .border(1.dp, KTVColors.CardBorder, shape)
             .padding(14.dp),
         content = content
+    )
+}
+
+/**
+ * 统一双向滑动删除容器（同时支持右滑 StartToEnd 与左滑 EndToStart 删除，防误触 40% 滑动阈值）。
+ * 适用于曲库歌曲、历史唱功报告、AI 扒唱记录与断点缓存卡片。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SwipeToDeleteItem(
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 16.dp,
+    deleteLabel: String = "删除",
+    content: @Composable () -> Unit
+) {
+    var hasTriggered by remember { mutableStateOf(false) }
+    val dismissState = rememberSwipeToDismissBoxState(
+        positionalThreshold = { totalDistance -> totalDistance * 0.40f },
+        confirmValueChange = { value ->
+            if (value == SwipeToDismissBoxValue.StartToEnd || value == SwipeToDismissBoxValue.EndToStart) {
+                hasTriggered = true
+                true
+            } else {
+                false
+            }
+        }
+    )
+
+    LaunchedEffect(hasTriggered) {
+        if (hasTriggered) {
+            onDelete()
+        }
+    }
+
+    SwipeToDismissBox(
+        state = dismissState,
+        modifier = modifier,
+        enableDismissFromStartToEnd = true,
+        enableDismissFromEndToStart = true,
+        backgroundContent = {
+            val dir = dismissState.dismissDirection
+            val swipingRight = (dir == SwipeToDismissBoxValue.StartToEnd)
+            val swipingLeft = (dir == SwipeToDismissBoxValue.EndToStart)
+            val active = swipingRight || swipingLeft
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(cornerRadius))
+                    .background(if (active) KTVColors.NeonRed.copy(alpha = 0.86f) else Color.Transparent)
+                    .padding(horizontal = 20.dp),
+                contentAlignment = if (swipingRight) Alignment.CenterStart else Alignment.CenterEnd
+            ) {
+                if (active) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = deleteLabel,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "松手$deleteLabel",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        },
+        content = {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(cornerRadius))
+                    .background(Color(0xFF131630))
+            ) {
+                content()
+            }
+        }
     )
 }

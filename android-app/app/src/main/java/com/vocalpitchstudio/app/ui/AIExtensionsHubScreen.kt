@@ -35,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -333,48 +334,56 @@ fun AIExtensionsHubScreen(
 
                 if (liveItems.isNotEmpty()) {
                     HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
-                    Text("已扒唱记录（${liveItems.size}）", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.TextSecondary)
+                    Text("已扒唱记录（${liveItems.size} · 左右滑可删）", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KTVColors.TextSecondary)
                     liveItems.forEach { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color.White.copy(alpha = 0.05f))
-                                .padding(9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(if (item.sourceType == "video") "🎬" else "🎵", fontSize = 15.sp)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(item.title, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    "${item.profile.lowestNote}–${item.profile.highestNote} · 假声 ${item.profile.falsettoRatioPercent}% · 颤音 ${item.profile.vibratoCount}次",
-                                    fontSize = 10.sp,
-                                    color = KTVColors.TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                        key(item.id) {
+                            SwipeToDeleteItem(
+                                onDelete = { liveRepo.deleteItem(item) },
+                                cornerRadius = 10.dp,
+                                deleteLabel = "删除记录"
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color.White.copy(alpha = 0.05f))
+                                        .padding(9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(if (item.sourceType == "video") "🎬" else "🎵", fontSize = 15.sp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(item.title, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${item.profile.lowestNote}–${item.profile.highestNote} · 假声 ${item.profile.falsettoRatioPercent}% · 颤音 ${item.profile.vibratoCount}次",
+                                            fontSize = 10.sp,
+                                            color = KTVColors.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        "查看",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KTVColors.NeonCyan,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(KTVColors.NeonCyan.copy(alpha = 0.22f))
+                                            .clickable { onOpenLiveItem(item) }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                    Text(
+                                        "删",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KTVColors.NeonRed,
+                                        modifier = Modifier
+                                            .clickable { liveRepo.deleteItem(item) }
+                                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
-                            Text(
-                                "查看",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KTVColors.NeonCyan,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(KTVColors.NeonCyan.copy(alpha = 0.22f))
-                                    .clickable { onOpenLiveItem(item) }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                            Text(
-                                "删",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KTVColors.NeonRed,
-                                modifier = Modifier
-                                    .clickable { liveRepo.deleteItem(item) }
-                                    .padding(horizontal = 4.dp, vertical = 4.dp)
-                            )
                         }
                     }
                 }

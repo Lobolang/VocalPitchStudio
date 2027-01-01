@@ -3,6 +3,7 @@ package com.vocalpitchstudio.app.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,11 +15,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -120,6 +128,8 @@ fun SingStudioScreen(
     var showLyricJumpDialog by remember { mutableStateOf(false) }
     var showPartialChoiceDialog by remember { mutableStateOf(false) }
     var pendingSungRange by remember { mutableStateOf<VocalScoringEngine.SungRangeInfo?>(null) }
+    var showFineMixer by remember { mutableStateOf(false) }
+    var showABFineSliders by remember { mutableStateOf(false) }
 
     val totalDur = if (songDuration > 0) songDuration else song.duration.coerceAtLeast(1.0)
 
@@ -312,31 +322,43 @@ fun SingStudioScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(KTVColors.BackgroundBrush)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // 1. 顶部信息 + 导入LRC + 收音模式切换
+        // 1. 顶部信息 + 40dp 易点关闭按钮 + 导入LRC + 收音模式切换（避让状态栏）
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                "✕",
-                fontSize = 20.sp,
-                color = Color.White.copy(alpha = 0.8f),
+            Box(
                 modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.12f))
+                    .border(0.8.dp, Color.White.copy(alpha = 0.18f), CircleShape)
                     .clickable {
                         audio.stop()
                         repo.deleteTemporaryReviewFile(tempReviewFile)
                         onClose()
-                    }
-                    .padding(4.dp)
-            )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "✕",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(song.title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val noteStr = if (currentFrame.isVoiced) "当前 ${PitchMath.midiToNoteName(currentFrame.midi)}" else "等待发声"
-                Text("${song.estimatedKey} · $noteStr", fontSize = 11.sp, color = KTVColors.NeonCyan)
+                Text("${song.estimatedKey} · $noteStr", fontSize = 11.sp, color = KTVColors.NeonCyan, maxLines = 1)
             }
             Text(
                 if (lyrics == null) "🔍 搜词" else "换LRC",
@@ -362,7 +384,7 @@ fun SingStudioScreen(
                             lrcPicker.launch(arrayOf("*/*"))
                         }
                     }
-                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             )
             Text(
                 if (routingMode == AndroidRoutingMode.SPEAKER_AEC) "🔊 防串音" else "🎧 耳机",
@@ -377,7 +399,7 @@ fun SingStudioScreen(
                         val next = if (routingMode == AndroidRoutingMode.HEADPHONE) AndroidRoutingMode.SPEAKER_AEC else AndroidRoutingMode.HEADPHONE
                         audio.setRoutingMode(next)
                     }
-                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             )
         }
 
@@ -433,15 +455,19 @@ fun SingStudioScreen(
             }
         }
 
-        // 2. 紧凑居中双行歌词卡（上行当前唱+词级假声/柔唱/强推/气口标注，下行居中半透明下一句，高度不变）
-        GlassCard(
+        // 2. 紧凑居中双行歌词卡（轻内边距不挤占画布，点击跳句）
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(KTVColors.CardBg)
+                .border(1.dp, KTVColors.CardBorder, RoundedCornerShape(14.dp))
                 .clickable {
                     if (lyrics?.lines?.isNotEmpty() == true || analysis?.phrases?.isNotEmpty() == true) {
                         showLyricJumpDialog = true
                     }
                 }
+                .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
             CompactCenteredLyrics(
                 now = if (isDraggingProgress) dragProgressTime else currentTime,
@@ -455,9 +481,14 @@ fun SingStudioScreen(
             )
         }
 
-        // 3. KTV 实时音高卷帘（高亮当前 Key + 自动追音 + 左右滑进度 + 一键全屏）
+        // 3. KTV 实时音高卷帘（留足呼吸空间 + 自动追音 + 左右滑进度 + 一键全屏）
         val shownTime = if (isDraggingProgress) dragProgressTime else currentTime
-        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .heightIn(min = 156.dp)
+        ) {
             PitchRollCanvas(
                 notes = analysis?.phrases?.flatMap { it.notes }.orEmpty(),
                 userFrames = history,
@@ -507,90 +538,124 @@ fun SingStudioScreen(
             }
         }
 
-        // 4. 可拖动交互进度条 + ±10s 微调
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    "-10s",
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .clickable { performSeek(shownTime - 10.0) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+        // 4. 紧凑单行交互进度条（时间戳 + -10s + 滑块 + +10s + 总时长）
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                fmtSec(if (isDraggingProgress) dragProgressTime else shownTime),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isDraggingProgress) KTVColors.NeonAmber else KTVColors.TextSecondary,
+                modifier = Modifier.widthIn(min = 30.dp)
+            )
+            Text(
+                "-10s",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.10f))
+                    .clickable { performSeek(shownTime - 10.0) }
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            )
+            Slider(
+                value = shownTime.toFloat().coerceIn(0f, totalDur.toFloat()),
+                onValueChange = { v ->
+                    if (!isDraggingProgress) {
+                        isDraggingProgress = true
+                        beginKtvScrub()
+                    }
+                    dragProgressTime = v.toDouble()
+                },
+                onValueChangeFinished = {
+                    isDraggingProgress = false
+                    finishKtvScrub(dragProgressTime)
+                },
+                valueRange = 0f..totalDur.toFloat(),
+                modifier = Modifier.weight(1f).height(24.dp),
+                colors = SliderDefaults.colors(
+                    thumbColor = KTVColors.NeonPink,
+                    activeTrackColor = KTVColors.NeonPink,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.16f)
                 )
-                Slider(
-                    value = shownTime.toFloat().coerceIn(0f, totalDur.toFloat()),
-                    onValueChange = { v ->
-                        if (!isDraggingProgress) {
-                            isDraggingProgress = true
-                            beginKtvScrub()
-                        }
-                        dragProgressTime = v.toDouble()
-                    },
-                    onValueChangeFinished = {
-                        isDraggingProgress = false
-                        finishKtvScrub(dragProgressTime)
-                    },
-                    valueRange = 0f..totalDur.toFloat(),
-                    modifier = Modifier.weight(1f).height(26.dp),
-                    colors = SliderDefaults.colors(
-                        thumbColor = KTVColors.NeonPink,
-                        activeTrackColor = KTVColors.NeonPink,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.16f)
-                    )
-                )
-                Text(
-                    "+10s",
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .clickable { performSeek(shownTime + 10.0) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(fmtSec(shownTime), fontSize = 10.sp, color = KTVColors.TextSecondary)
-                if (isDraggingProgress) {
-                    Text(fmtSec(dragProgressTime), fontSize = 10.sp, color = KTVColors.NeonAmber)
-                }
-                Text(fmtSec(totalDur), fontSize = 10.sp, color = KTVColors.TextSecondary)
-            }
+            )
+            Text(
+                "+10s",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.10f))
+                    .clickable { performSeek(shownTime + 10.0) }
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            )
+            Text(
+                fmtSec(totalDur),
+                fontSize = 10.sp,
+                color = KTVColors.TextSecondary,
+                modifier = Modifier.widthIn(min = 30.dp),
+                textAlign = TextAlign.End
+            )
         }
 
-        // 5. 扒唱 A-B 控制台 或 正常调音台
+        // 5. 紧凑扒唱 A-B 控制台 或 可折叠调音台（默认精简清爽，点「调音」展开细调滑块）
         if (isStudyMode) {
             val emeraldA = Color(0xFF34D399)
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("🔁 A–B 区间 ${fmtSecDeci(pointA)} → ${fmtSecDeci(pointB)}", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(KTVColors.CardBg)
+                    .border(1.dp, KTVColors.CardBorder, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 10.dp, vertical = 9.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            "第 $loopCount 遍",
-                            fontSize = 10.sp,
+                            "🔁 A–B ${fmtSecDeci(pointA)} → ${fmtSecDeci(pointB)}",
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = emeraldA,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(emeraldA.copy(alpha = 0.2f))
-                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                            color = Color.White
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "第 $loopCount 遍",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = emeraldA,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(emeraldA.copy(alpha = 0.2f))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                            Text(
+                                if (showABFineSliders) "收起微调 ▴" else "微调A/B ▾",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KTVColors.NeonCyan,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(KTVColors.NeonCyan.copy(alpha = 0.16f))
+                                    .clickable { showABFineSliders = !showABFineSliders }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         StudyMiniPill("🎙 纯原唱", studyAudioPreset == "vocal", KTVColors.NeonPink, Modifier.weight(1f)) { applyStudyAudioPreset("vocal") }
-                        StudyMiniPill("🎵 原唱+轻伴", studyAudioPreset == "mix", KTVColors.NeonPink, Modifier.weight(1f)) { applyStudyAudioPreset("mix") }
+                        StudyMiniPill("🎵 原唱+伴", studyAudioPreset == "mix", KTVColors.NeonPink, Modifier.weight(1f)) { applyStudyAudioPreset("mix") }
                         StudyMiniPill("🎹 纯伴奏", studyAudioPreset == "bgm", KTVColors.NeonPink, Modifier.weight(1f)) { applyStudyAudioPreset("bgm") }
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         listOf(0.65f, 0.75f, 0.85f, 1.0f).forEach { sp ->
                             StudyMiniPill(
                                 String.format("%.2gx", sp),
@@ -600,129 +665,204 @@ fun SingStudioScreen(
                             ) { audio.setPlaybackRate(sp) }
                         }
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        StudyMiniPill("📍 设A", false, emeraldA, Modifier.weight(1f)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        StudyMiniPill("📍设A", false, emeraldA, Modifier.weight(1f)) {
                             pointA = currentTime.coerceIn(0.0, kotlin.math.max(0.0, pointB - 0.8))
                             syncABToEngine(true)
                         }
-                        StudyMiniPill("📍 设B", false, KTVColors.NeonPink, Modifier.weight(1f)) {
+                        StudyMiniPill("📍设B", false, KTVColors.NeonPink, Modifier.weight(1f)) {
                             pointB = currentTime.coerceIn(pointA + 0.8, totalDur)
                             syncABToEngine(true)
                         }
-                        StudyMiniPill("🎯 锁当前句", false, KTVColors.NeonCyan, Modifier.weight(1f)) { lockCurrentPhraseForAB(true) }
-                        StudyMiniPill("↺ 重听A", false, KTVColors.NeonAmber, Modifier.weight(1f)) { performSeek(pointA, resetAudioTake = true) }
+                        StudyMiniPill("🎯锁本句", false, KTVColors.NeonCyan, Modifier.weight(1f)) { lockCurrentPhraseForAB(true) }
+                        StudyMiniPill("↺重听A", false, KTVColors.NeonAmber, Modifier.weight(1f)) { performSeek(pointA, resetAudioTake = true) }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("A", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = emeraldA)
-                        Slider(
-                            value = pointA.toFloat().coerceIn(0f, (totalDur - 0.8).coerceAtLeast(0.1).toFloat()),
-                            onValueChange = { v ->
-                                pointA = v.toDouble().coerceAtMost(pointB - 0.8)
-                                syncABToEngine(true)
-                            },
-                            valueRange = 0f..(totalDur - 0.8).coerceAtLeast(0.1).toFloat(),
-                            modifier = Modifier.weight(1f).height(24.dp),
-                            colors = SliderDefaults.colors(thumbColor = emeraldA, activeTrackColor = emeraldA)
-                        )
-                        Text("B", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonPink)
-                        Slider(
-                            value = pointB.toFloat().coerceIn(0.8f.coerceAtMost(totalDur.toFloat()), totalDur.toFloat()),
-                            onValueChange = { v ->
-                                pointB = v.toDouble().coerceAtLeast(pointA + 0.8)
-                                syncABToEngine(true)
-                            },
-                            valueRange = 0.8f.coerceAtMost(totalDur.toFloat())..totalDur.toFloat(),
-                            modifier = Modifier.weight(1f).height(24.dp),
-                            colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)
-                        )
+                    AnimatedVisibility(visible = showABFineSliders) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("A", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = emeraldA)
+                            Slider(
+                                value = pointA.toFloat().coerceIn(0f, (totalDur - 0.8).coerceAtLeast(0.1).toFloat()),
+                                onValueChange = { v ->
+                                    pointA = v.toDouble().coerceAtMost(pointB - 0.8)
+                                    syncABToEngine(true)
+                                },
+                                valueRange = 0f..(totalDur - 0.8).coerceAtLeast(0.1).toFloat(),
+                                modifier = Modifier.weight(1f).height(24.dp),
+                                colors = SliderDefaults.colors(thumbColor = emeraldA, activeTrackColor = emeraldA)
+                            )
+                            Text("B", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonPink)
+                            Slider(
+                                value = pointB.toFloat().coerceIn(0.8f.coerceAtMost(totalDur.toFloat()), totalDur.toFloat()),
+                                onValueChange = { v ->
+                                    pointB = v.toDouble().coerceAtLeast(pointA + 0.8)
+                                    syncABToEngine(true)
+                                },
+                                valueRange = 0.8f.coerceAtMost(totalDur.toFloat())..totalDur.toFloat(),
+                                modifier = Modifier.weight(1f).height(24.dp),
+                                colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)
+                            )
+                        }
                     }
                 }
             }
         } else {
-        GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ToggleChip(
-                        text = if (isBgmOn) "🎵 背景音乐：开" else "🔇 背景音乐：关",
-                        active = isBgmOn,
-                        activeColor = KTVColors.NeonGreen,
-                        modifier = Modifier.weight(1f),
-                        onClick = { audio.toggleAccompaniment() }
-                    )
-                    ToggleChip(
-                        text = if (isGuideOn) "🎤 原唱引导：开" else "🎤 原唱引导：关",
-                        active = isGuideOn,
-                        activeColor = KTVColors.NeonPink,
-                        modifier = Modifier.weight(1f),
-                        onClick = { audio.toggleGuideVocal() }
-                    )
-                }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(KTVColors.CardBg)
+                    .border(1.dp, KTVColors.CardBorder, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 10.dp, vertical = 9.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ToggleChip(
+                            text = if (isBgmOn) "🎵 伴奏：开" else "🔇 伴奏：关",
+                            active = isBgmOn,
+                            activeColor = KTVColors.NeonGreen,
+                            modifier = Modifier.weight(1f),
+                            onClick = { audio.toggleAccompaniment() }
+                        )
+                        ToggleChip(
+                            text = if (isGuideOn) "🎤 原唱：开" else "🎤 原唱：关",
+                            active = isGuideOn,
+                            activeColor = KTVColors.NeonPink,
+                            modifier = Modifier.weight(1f),
+                            onClick = { audio.toggleGuideVocal() }
+                        )
+                    }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("伴奏量", fontSize = 11.sp, color = KTVColors.TextSecondary)
-                    Slider(
-                        value = if (isBgmOn) bgmVolume else 0f,
-                        onValueChange = { audio.setAccompanimentVolume(it) },
-                        valueRange = 0f..1f,
-                        modifier = Modifier.weight(1f).height(26.dp),
-                        colors = SliderDefaults.colors(thumbColor = KTVColors.NeonGreen, activeTrackColor = KTVColors.NeonGreen)
-                    )
-                    Text("${((if (isBgmOn) bgmVolume else 0f) * 100).toInt()}%", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        // 快捷升降调微调（不用展开也能一键升降半音）
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("升降调", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                            Text(
+                                "－",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .clickable { audio.setPitchShift((pitchShift - 1f).coerceAtLeast(-6f)) }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                            Text(
+                                if (pitchShift == 0f) "原调" else String.format("%+.0f", pitchShift),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (pitchShift == 0f) Color.White else KTVColors.NeonCyan,
+                                modifier = Modifier.widthIn(min = 24.dp),
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                "＋",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .clickable { audio.setPitchShift((pitchShift + 1f).coerceAtMost(6f)) }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("原唱量", fontSize = 11.sp, color = KTVColors.TextSecondary)
-                    Slider(
-                        value = if (isGuideOn) guideVolume else 0f,
-                        onValueChange = { audio.setGuideVocalVolume(it) },
-                        valueRange = 0f..1f,
-                        modifier = Modifier.weight(1f).height(26.dp),
-                        colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)
-                    )
-                    Text(
-                        "${((if (isGuideOn) guideVolume else 0f) * 100).toInt()}%",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isGuideOn) KTVColors.NeonPink else KTVColors.TextSecondary
-                    )
-                }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (allowOctaveShift) "八度适配" else "原调挑战",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (allowOctaveShift) KTVColors.NeonCyan else Color.White,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (allowOctaveShift) KTVColors.NeonCyan.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.10f))
+                                    .clickable { allowOctaveShift = !allowOctaveShift }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                            val rateBadge = if (kotlin.math.abs(playbackRate - 1.0f) > 0.02f) " ${String.format("%.2fx", playbackRate)}" else ""
+                            Text(
+                                if (showFineMixer) "收起 ▴" else "🎛 细调$rateBadge ▾",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (showFineMixer) KTVColors.NeonAmber else Color.White.copy(alpha = 0.9f),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (showFineMixer) KTVColors.NeonAmber.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.12f))
+                                    .clickable { showFineMixer = !showFineMixer }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("升降调", fontSize = 11.sp, color = KTVColors.TextSecondary)
-                    Slider(
-                        value = pitchShift,
-                        onValueChange = { audio.setPitchShift(it) },
-                        valueRange = -6f..6f,
-                        steps = 11,
-                        modifier = Modifier.weight(1f).height(28.dp),
-                        colors = SliderDefaults.colors(thumbColor = KTVColors.NeonCyan, activeTrackColor = KTVColors.NeonCyan)
-                    )
-                    Text(String.format("%+.0f", pitchShift), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("语速 ${String.format("%.2fx", playbackRate)}", fontSize = 11.sp, color = KTVColors.TextSecondary)
-                    Slider(
-                        value = playbackRate,
-                        onValueChange = { audio.setPlaybackRate(it) },
-                        valueRange = 0.75f..1.25f,
-                        modifier = Modifier.weight(1f).height(28.dp),
-                        colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)
-                    )
-                    Text(
-                        if (allowOctaveShift) "八度适配:开" else "原调挑战",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (allowOctaveShift) KTVColors.NeonCyan else Color.White,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (allowOctaveShift) KTVColors.NeonCyan.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.1f))
-                            .clickable { allowOctaveShift = !allowOctaveShift }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                    AnimatedVisibility(visible = showFineMixer) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 160.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("伴奏量", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                Slider(
+                                    value = if (isBgmOn) bgmVolume else 0f,
+                                    onValueChange = { audio.setAccompanimentVolume(it) },
+                                    valueRange = 0f..1f,
+                                    modifier = Modifier.weight(1f).height(24.dp),
+                                    colors = SliderDefaults.colors(thumbColor = KTVColors.NeonGreen, activeTrackColor = KTVColors.NeonGreen)
+                                )
+                                Text("${((if (isBgmOn) bgmVolume else 0f) * 100).toInt()}%", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("原唱量", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                Slider(
+                                    value = if (isGuideOn) guideVolume else 0f,
+                                    onValueChange = { audio.setGuideVocalVolume(it) },
+                                    valueRange = 0f..1f,
+                                    modifier = Modifier.weight(1f).height(24.dp),
+                                    colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)
+                                )
+                                Text(
+                                    "${((if (isGuideOn) guideVolume else 0f) * 100).toInt()}%",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isGuideOn) KTVColors.NeonPink else KTVColors.TextSecondary
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("升降调", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                Slider(
+                                    value = pitchShift,
+                                    onValueChange = { audio.setPitchShift(it) },
+                                    valueRange = -6f..6f,
+                                    steps = 11,
+                                    modifier = Modifier.weight(1f).height(24.dp),
+                                    colors = SliderDefaults.colors(thumbColor = KTVColors.NeonCyan, activeTrackColor = KTVColors.NeonCyan)
+                                )
+                                Text(String.format("%+.0f", pitchShift), fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("语速 ${String.format("%.2fx", playbackRate)}", fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                Slider(
+                                    value = playbackRate,
+                                    onValueChange = { audio.setPlaybackRate(it) },
+                                    valueRange = 0.75f..1.25f,
+                                    modifier = Modifier.weight(1f).height(24.dp),
+                                    colors = SliderDefaults.colors(thumbColor = KTVColors.NeonPink, activeTrackColor = KTVColors.NeonPink)
+                                )
+                            }
+                        }
+                    }
                 }
             }
-        }
         }
 
         // 6. 底部主操作按钮（开始 / ⏸暂停继续 + ✨分析 A-B 段或完成打分）
@@ -864,11 +1004,13 @@ fun SingStudioScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(KTVColors.BackgroundBrush)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {

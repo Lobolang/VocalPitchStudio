@@ -106,84 +106,89 @@ fun HistoryScreen(
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(reports, key = { it.id }) { rep ->
-                    GlassCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenReport(rep) }
+                    SwipeToDeleteItem(
+                        onDelete = { repo.deleteReport(rep) },
+                        deleteLabel = "删除报告"
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(
-                                rep.grade,
-                                fontSize = 28.sp,
-                                fontWeight = FontWeight.Black,
-                                color = KTVColors.colorForGrade(rep.grade),
-                                modifier = Modifier.width(56.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(rep.title, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        GlassCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenReport(rep) }
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
-                                    "总分 ${rep.totalScore1000} / 1000 · 音准 ${rep.dimensions.pitch.toInt()} · 节奏 ${rep.dimensions.rhythm.toInt()} · 吐字 ${rep.dimensions.effectiveArticulation.toInt()}",
-                                    fontSize = 11.5.sp,
-                                    color = KTVColors.TextSecondary
+                                    rep.grade,
+                                    fontSize = 28.sp,
+                                    fontWeight = FontWeight.Black,
+                                    color = KTVColors.colorForGrade(rep.grade),
+                                    modifier = Modifier.width(56.dp)
                                 )
-                                val sizeLbl = remember(audioVer, rep.id) { repo.reportAudioSizeLabel(rep.id) }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(dateFmt.format(Date(rep.recordedAtMs)), fontSize = 10.5.sp, color = KTVColors.TextSecondary)
-                                    if (rep.isSegmentReport) {
-                                        Text(
-                                            "🔁 片段",
-                                            fontSize = 9.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = KTVColors.NeonCyan,
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(KTVColors.NeonCyan.copy(alpha = 0.18f))
-                                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                                        )
-                                    }
-                                    if (sizeLbl != null) {
-                                        Text(
-                                            "🎙 含干声 $sizeLbl",
-                                            fontSize = 9.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = KTVColors.NeonGreen,
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(KTVColors.NeonGreen.copy(alpha = 0.16f))
-                                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                                        )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(rep.title, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        "总分 ${rep.totalScore1000} / 1000 · 音准 ${rep.dimensions.pitch.toInt()} · 节奏 ${rep.dimensions.rhythm.toInt()} · 吐字 ${rep.dimensions.effectiveArticulation.toInt()}",
+                                        fontSize = 11.5.sp,
+                                        color = KTVColors.TextSecondary
+                                    )
+                                    val sizeLbl = remember(audioVer, rep.id) { repo.reportAudioSizeLabel(rep.id) }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(dateFmt.format(Date(rep.recordedAtMs)), fontSize = 10.5.sp, color = KTVColors.TextSecondary)
+                                        if (rep.isSegmentReport) {
+                                            Text(
+                                                "🔁 片段",
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = KTVColors.NeonCyan,
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(KTVColors.NeonCyan.copy(alpha = 0.18f))
+                                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                        if (sizeLbl != null) {
+                                            Text(
+                                                "🎙 含干声 $sizeLbl",
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = KTVColors.NeonGreen,
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(KTVColors.NeonGreen.copy(alpha = 0.16f))
+                                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
                                     }
                                 }
-                            }
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(5.dp),
-                                horizontalAlignment = Alignment.End
-                            ) {
-                                val hasAudio = remember(audioVer, rep.id) { repo.hasReportAudio(rep.id) }
-                                if (hasAudio) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    horizontalAlignment = Alignment.End
+                                ) {
+                                    val hasAudio = remember(audioVer, rep.id) { repo.hasReportAudio(rep.id) }
+                                    if (hasAudio) {
+                                        Text(
+                                            "删干声",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = KTVColors.NeonAmber,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(KTVColors.NeonAmber.copy(alpha = 0.16f))
+                                                .clickable { repo.deleteReportAudio(rep.id) }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
                                     Text(
-                                        "删干声",
-                                        fontSize = 10.5.sp,
+                                        "删除",
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = KTVColors.NeonAmber,
+                                        color = KTVColors.NeonRed,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
-                                            .background(KTVColors.NeonAmber.copy(alpha = 0.16f))
-                                            .clickable { repo.deleteReportAudio(rep.id) }
-                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                            .background(KTVColors.NeonRed.copy(alpha = 0.16f))
+                                            .clickable { repo.deleteReport(rep) }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
                                     )
                                 }
-                                Text(
-                                    "删除",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = KTVColors.NeonRed,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(KTVColors.NeonRed.copy(alpha = 0.16f))
-                                        .clickable { repo.deleteReport(rep) }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
                             }
                         }
                     }

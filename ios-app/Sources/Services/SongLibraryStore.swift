@@ -94,6 +94,7 @@ public final class SongLibraryStore {
     public var reports: [VocalReport] = []
     public var pendingImports: [PendingImportJob] = []
     public var activeImportJobId: String? = nil
+    public var isPausingImport: Bool = false
     public var isImporting: Bool = false {
         didSet { updateImportScreenAwake() }
     }
@@ -314,7 +315,22 @@ public final class SongLibraryStore {
 
     public func pauseCurrentImport() {
         guard isImporting else { return }
+        isPausingImport = true
+        importProgress = SeparationProgress(stage: "正在暂停并保留断点数据...", fraction: importProgress.fraction)
         activeImportTask?.cancel()
+    }
+
+    /// 兼容任务取消传播的后台高耗时执行器（父 Task 取消时立刻转发取消到 detached 工作线程）
+    private func runCancellableDetached<T: Sendable>(
+        priority: TaskPriority = .userInitiated,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let worker = Task.detached(priority: priority, operation: operation)
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     /// 在应用级 Task 中启动在线歌曲下载与分离（关闭搜歌弹窗、切换页面均不中断，支持断点续传）
@@ -323,6 +339,7 @@ public final class SongLibraryStore {
             statusMessage = "当前有歌曲正在下载/分离，请等待完成或先点「暂停保留」"
             return
         }
+        isPausingImport = false
         activeImportTask?.cancel()
         activeImportTask = Task { [weak self] in
             await self?.importOnlineSong(item)
@@ -334,6 +351,7 @@ public final class SongLibraryStore {
             statusMessage = "当前有歌曲正在下载/分离，请等待完成或先点「暂停保留」"
             return
         }
+        isPausingImport = false
         activeImportTask?.cancel()
         activeImportTask = Task { [weak self] in
             await self?.importFromDirectURL(urlString, customTitle: customTitle)
@@ -618,10 +636,10 @@ public final class SongLibraryStore {
             try? fm.removeItem(at: pendingDir)
             pendingImports.removeAll { $0.id == jobId }
             statusMessage = "✓ 已完成「\(displayTitle)」下载与离线分离"
-        } catch is CancellationError {
+        } catch let err where err is CancellationError || (err as? URLError)?.code == .cancelled || Task.isCancelled {
             try? fm.removeItem(at: destDir)
             loadPendingImports()
-            statusMessage = "已暂停「\(item.name)」，已下载数据已完整保留，随时点「继续」接着下"
+            statusMessage = "已暂停「\(item.name)」，已下载数据已完整保留，随时点「继续」恢复"
         } catch {
             try? fm.removeItem(at: destDir)
             loadPendingImports()
@@ -632,6 +650,7 @@ public final class SongLibraryStore {
             }
         }
 
+        isPausingImport = false
         activeImportJobId = nil
         activeImportTask = nil
         isImporting = false
@@ -745,16 +764,17 @@ public final class SongLibraryStore {
             try? fm.removeItem(at: pendingDir)
             pendingImports.removeAll { $0.id == jobId }
             statusMessage = "✓ 已完成「\(finalTitle)」下载与离线分离"
-        } catch is CancellationError {
+        } catch let err where err is CancellationError || (err as? URLError)?.code == .cancelled || Task.isCancelled {
             try? fm.removeItem(at: destDir)
             loadPendingImports()
-            statusMessage = "已暂停「\(finalTitle)」，已下载数据已完整保留"
+            statusMessage = "已暂停「\(finalTitle)」，已下载数据已完整保留，随时点「继续」恢复"
         } catch {
             try? fm.removeItem(at: destDir)
             loadPendingImports()
             errorMessage = "直链导入失败（已保留断点缓存）：\(error.localizedDescription)"
         }
 
+        isPausingImport = false
         activeImportJobId = nil
         activeImportTask = nil
         isImporting = false
@@ -773,7 +793,7 @@ public final class SongLibraryStore {
 
         let service = separationService
         let activeAiURL = aiModelManager.activeModelURL()
-        var analysis = try await Task.detached(priority: .userInitiated) { [weak self] in
+        var analysis = try await runCancellableDetached(priority: .userInitiated) { [weak self] in
             let owner = self
             return try await service.processImportedSong(
                 sourceURL: localCopy,
@@ -784,13 +804,15 @@ public final class SongLibraryStore {
                 aiModelURL: activeAiURL
             ) { prog in
                 Task { @MainActor in
-                    owner?.importProgress = SeparationProgress(
+                    guard let owner, !owner.isPausingImport else { return }
+                    owner.importProgress = SeparationProgress(
                         stage: prog.stage,
                         fraction: 0.25 + prog.fraction * 0.72
                     )
                 }
             }
-        }.value
+        }
+        try Task.checkCancellation()
 
         var finalLrc = initialLrc
         if finalLrc == nil || finalLrc?.lines.isEmpty == true {

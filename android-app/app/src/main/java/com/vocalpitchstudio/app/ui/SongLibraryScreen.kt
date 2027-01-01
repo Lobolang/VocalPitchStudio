@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -74,6 +76,7 @@ fun SongLibraryScreen(
     val aiStatus by repo.aiModelManager.statusMessage.collectAsState()
     val pendingImports by repo.pendingImports.collectAsState()
     val activeImportJobId by repo.activeImportJobId.collectAsState()
+    val isPausingImport by repo.isPausingImport.collectAsState()
     val scope = rememberCoroutineScope()
 
     var lrcTargetSong by remember { mutableStateOf<SongPackage?>(null) }
@@ -221,20 +224,27 @@ fun SongLibraryScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("切页或退出自动保留断点数据，随时续传。", fontSize = 11.sp, color = KTVColors.TextSecondary)
-                        if (activeImportJobId != null) {
-                            Text(
-                                "暂停保留",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KTVColors.NeonAmber,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(KTVColors.NeonAmber.copy(alpha = 0.20f))
-                                    .clickable { repo.pauseCurrentImport() }
-                                    .padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
-                        }
+                        Text(
+                            if (activeImportJobId != null) "切页或退出自动保留断点数据，随时续传。" else "可随时取消当前离线处理任务。",
+                            fontSize = 11.sp,
+                            color = KTVColors.TextSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            when {
+                                isPausingImport -> "暂停中..."
+                                activeImportJobId != null -> "暂停保留"
+                                else -> "取消"
+                            },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isPausingImport) KTVColors.TextSecondary else KTVColors.NeonAmber,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(KTVColors.NeonAmber.copy(alpha = if (isPausingImport) 0.10f else 0.22f))
+                                .clickable(enabled = !isPausingImport) { repo.pauseCurrentImport() }
+                                .padding(horizontal = 11.dp, vertical = 5.dp)
+                        )
                     }
                 }
             }
@@ -361,111 +371,116 @@ fun SongLibraryScreen(
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(songs, key = { it.id }) { song ->
-                    GlassCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
+                    SwipeToDeleteItem(
+                        onDelete = { repo.deleteSong(song) },
+                        deleteLabel = "删除歌曲"
+                    ) {
+                        GlassCard(modifier = Modifier.fillMaxWidth()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            song.title,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val sec = song.duration.toInt().coerceAtLeast(0)
+                                        Text(
+                                            "${sec / 60}:${String.format("%02d", sec % 60)} · ${song.estimatedKey} · ${song.estimatedBpm.toInt()} BPM",
+                                            fontSize = 12.sp,
+                                            color = KTVColors.TextSecondary
+                                        )
+                                    }
                                     Text(
-                                        song.title,
-                                        fontSize = 16.sp,
+                                        "🎤 去唱",
+                                        fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    val sec = song.duration.toInt().coerceAtLeast(0)
-                                    Text(
-                                        "${sec / 60}:${String.format("%02d", sec % 60)} · ${song.estimatedKey} · ${song.estimatedBpm.toInt()} BPM",
-                                        fontSize = 12.sp,
-                                        color = KTVColors.TextSecondary
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(KTVColors.AccentBrush)
+                                            .clickable { onOpenSingStudio(song) }
+                                            .padding(horizontal = 16.dp, vertical = 8.dp)
                                     )
                                 }
-                                Text(
-                                    "🎤 去唱",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(KTVColors.AccentBrush)
-                                        .clickable { onOpenSingStudio(song) }
-                                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                                )
-                            }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    SmallTag(
-                                        if (song.hasLyrics) "✓ 同步歌词就绪" else "无内嵌歌词",
-                                        if (song.hasLyrics) KTVColors.NeonCyan else KTVColors.TextSecondary
-                                    )
-                                    SmallTag(
-                                        if (song.separationMode == "ai_mdx") "🧠 AI无痕伴奏" else "DSP伴奏",
-                                        if (song.separationMode == "ai_mdx") KTVColors.NeonGreen else KTVColors.NeonAmber
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    if (aiReady && song.separationMode != "ai_mdx" && !isImporting) {
-                                        Text(
-                                            "AI重分离",
-                                            fontSize = 12.sp,
-                                            color = KTVColors.NeonPink,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.clickable {
-                                                repo.startReseparateWithAi(song)
-                                            }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        SmallTag(
+                                            if (song.hasLyrics) "✓ 同步歌词就绪" else "无内嵌歌词",
+                                            if (song.hasLyrics) KTVColors.NeonCyan else KTVColors.TextSecondary
                                         )
-                                    } else if (song.separationMode == "ai_mdx" && !isImporting) {
-                                        val isRefiningThis = (refiningSongId == song.id)
-                                        Text(
-                                            if (isRefiningThis) "精修中…" else "精修制谱",
-                                            fontSize = 12.sp,
-                                            color = KTVColors.NeonAmber,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(KTVColors.NeonAmber.copy(alpha = 0.14f))
-                                                .clickable(enabled = refiningSongId == null) {
-                                                    repo.startReanalyzeSongFromSeparatedStems(song, showUserFeedback = true)
-                                                }
-                                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        SmallTag(
+                                            if (song.separationMode == "ai_mdx") "🧠 AI无痕伴奏" else "DSP伴奏",
+                                            if (song.separationMode == "ai_mdx") KTVColors.NeonGreen else KTVColors.NeonAmber
                                         )
                                     }
-                                    if (!song.hasLyrics) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        if (aiReady && song.separationMode != "ai_mdx" && !isImporting) {
+                                            Text(
+                                                "AI重分离",
+                                                fontSize = 12.sp,
+                                                color = KTVColors.NeonPink,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.clickable {
+                                                    repo.startReseparateWithAi(song)
+                                                }
+                                            )
+                                        } else if (song.separationMode == "ai_mdx" && !isImporting) {
+                                            val isRefiningThis = (refiningSongId == song.id)
+                                            Text(
+                                                if (isRefiningThis) "精修中…" else "精修制谱",
+                                                fontSize = 12.sp,
+                                                color = KTVColors.NeonAmber,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(KTVColors.NeonAmber.copy(alpha = 0.14f))
+                                                    .clickable(enabled = refiningSongId == null) {
+                                                        repo.startReanalyzeSongFromSeparatedStems(song, showUserFeedback = true)
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                        if (!song.hasLyrics) {
+                                            Text(
+                                                "搜歌词",
+                                                fontSize = 12.sp,
+                                                color = KTVColors.NeonGreen,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.clickable {
+                                                    scope.launch { repo.searchOnlineLyrics(song) }
+                                                }
+                                            )
+                                        }
                                         Text(
-                                            "搜歌词",
+                                            if (song.hasLyrics) "更换 LRC" else "导入 LRC",
                                             fontSize = 12.sp,
-                                            color = KTVColors.NeonGreen,
+                                            color = KTVColors.NeonCyan,
                                             fontWeight = FontWeight.SemiBold,
                                             modifier = Modifier.clickable {
-                                                scope.launch { repo.searchOnlineLyrics(song) }
+                                                lrcTargetSong = song
+                                                lrcPicker.launch(arrayOf("*/*"))
                                             }
                                         )
+                                        Text(
+                                            "删除",
+                                            fontSize = 12.sp,
+                                            color = KTVColors.NeonRed,
+                                            modifier = Modifier.clickable { repo.deleteSong(song) }
+                                        )
                                     }
-                                    Text(
-                                        if (song.hasLyrics) "更换 LRC" else "导入 LRC",
-                                        fontSize = 12.sp,
-                                        color = KTVColors.NeonCyan,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.clickable {
-                                            lrcTargetSong = song
-                                            lrcPicker.launch(arrayOf("*/*"))
-                                        }
-                                    )
-                                    Text(
-                                        "删除",
-                                        fontSize = 12.sp,
-                                        color = KTVColors.NeonRed,
-                                        modifier = Modifier.clickable { repo.deleteSong(song) }
-                                    )
                                 }
                             }
                         }
@@ -587,11 +602,15 @@ private fun OnlineSongSearchDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(KTVColors.BackgroundBrush)
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -601,7 +620,11 @@ private fun OnlineSongSearchDialog(
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     color = KTVColors.NeonCyan,
-                    modifier = Modifier.clickable { onDismiss() }.padding(4.dp)
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(KTVColors.NeonCyan.copy(alpha = 0.16f))
+                        .clickable { onDismiss() }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
 

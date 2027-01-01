@@ -243,6 +243,8 @@ class LiveAnalysisRepository(private val context: Context) {
         val ext = displayName.substringAfterLast('.', if (isVideo) "mp4" else "m4a")
         val staging = File(context.cacheDir, "live_in_$id.$ext")
 
+        val activeJob = coroutineContext[Job]
+        val isCancelCheck: () -> Boolean = { activeJob?.isActive == false }
         try {
             val settings = AIExtensionSettings.current
             var pairResult: Pair<ReferenceAnalysis, LiveVocalProfile>? = null
@@ -251,7 +253,7 @@ class LiveAnalysisRepository(private val context: Context) {
             if (isVideo) {
                 val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
                 if (pfd != null) {
-                    pairResult = runCatching {
+                    pairResult = try {
                         pfd.use { descriptor ->
                             SongSeparationService.analyzeLiveMediaForExtension(
                                 sourceFile = null,
@@ -262,12 +264,18 @@ class LiveAnalysisRepository(private val context: Context) {
                                 vocalsOutWav = vocalsFile(id),
                                 accOutWav = accompanimentFile(id),
                                 aiModelFile = aiModelFile,
-                                useNeuralF0 = settings.enableNeuralF0
+                                useNeuralF0 = settings.enableNeuralF0,
+                                isCancelled = isCancelCheck
                             ) { p ->
                                 _progress.value = SeparationProgress(p.stage, 0.04f + p.fraction * 0.94f)
                             }
                         }
-                    }.getOrNull()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        if (isCancelCheck()) throw CancellationException("Live analysis cancelled")
+                        null
+                    }
                 }
             }
 
@@ -295,7 +303,8 @@ class LiveAnalysisRepository(private val context: Context) {
                     vocalsOutWav = vocalsFile(id),
                     accOutWav = accompanimentFile(id),
                     aiModelFile = aiModelFile,
-                    useNeuralF0 = settings.enableNeuralF0
+                    useNeuralF0 = settings.enableNeuralF0,
+                    isCancelled = isCancelCheck
                 ) { p ->
                     _progress.value = SeparationProgress(p.stage, 0.18f + p.fraction * 0.80f)
                 }

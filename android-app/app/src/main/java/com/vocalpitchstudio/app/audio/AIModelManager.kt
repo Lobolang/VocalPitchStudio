@@ -28,6 +28,8 @@ class AIModelManager(context: Context) {
     val partFile: File = File(modelsDir, "Kim_Vocal_2_fp16.onnx.part")
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var activeJob: Job? = null
+    @Volatile private var activeConn: HttpURLConnection? = null
+    @Volatile private var pauseRequested: Boolean = false
 
     private val downloadUrls = listOf(
         "https://github.com/Lobolang/VocalPitchStudio/releases/download/ai-models-v1/Kim_Vocal_2_fp16.onnx",
@@ -84,14 +86,22 @@ class AIModelManager(context: Context) {
     /** 应用级启动/续传下载（切换 Tab 或离开曲库页不中断！） */
     fun startDownload() {
         if (_isDownloading.value) return
+        pauseRequested = false
         activeJob?.cancel()
         activeJob = appScope.launch { downloadModel() }
     }
 
-    /** 手动暂停下载（保留 `.part` 断点字节） */
+    /** 手动暂停下载（立即断开阻塞 socket 并完整保留 `.part` 断点字节） */
     fun pauseDownload() {
         if (!_isDownloading.value) return
+        pauseRequested = true
+        _statusMessage.value = "正在暂停并保留已下载数据..."
         activeJob?.cancel()
+        val conn = activeConn
+        activeConn = null
+        if (conn != null) {
+            Thread { runCatching { conn.disconnect() } }.start()
+        }
     }
 
     suspend fun downloadModel() = withContext(Dispatchers.IO) {
@@ -111,6 +121,8 @@ class AIModelManager(context: Context) {
                 val existing = if (partFile.exists()) partFile.length() else 0L
                 val (opened, statusCode) = openFollowingRedirects(urlStr, rangeStart = existing)
                 conn = opened
+                activeConn = opened
+                if (pauseRequested) throw CancellationException("paused by user")
 
                 if (statusCode == 416 && existing > 20L * 1024L * 1024L) {
                     conn.disconnect()
@@ -168,6 +180,7 @@ class AIModelManager(context: Context) {
                     }
                 }
                 conn.disconnect()
+                if (activeConn === conn) activeConn = null
                 conn = null
 
                 if (partFile.length() > 20L * 1024L * 1024L) {
@@ -184,6 +197,7 @@ class AIModelManager(context: Context) {
                     lastError = "模型文件不完整，请重试"
                 }
             } catch (e: CancellationException) {
+                if (activeConn === conn) activeConn = null
                 runCatching { conn?.disconnect() }
                 val saved = if (partFile.exists()) partFile.length() else 0L
                 _partialDownloadedBytes.value = saved
@@ -192,7 +206,16 @@ class AIModelManager(context: Context) {
                 _isDownloading.value = false
                 throw e
             } catch (e: Throwable) {
+                if (activeConn === conn) activeConn = null
                 runCatching { conn?.disconnect() }
+                if (pauseRequested) {
+                    val saved = if (partFile.exists()) partFile.length() else 0L
+                    _partialDownloadedBytes.value = saved
+                    _downloadProgress.value = if (saved > 0L) (saved.toFloat() / expectedTotalBytes.toFloat()).coerceIn(0f, 0.96f) else 0f
+                    _statusMessage.value = if (saved > 0L) "已暂停（已保留 ${formatMB(saved)}，点「继续下载」接着下）" else "已暂停下载"
+                    _isDownloading.value = false
+                    throw CancellationException("paused by user")
+                }
                 lastError = e.message ?: "网络连接失败"
                 // 绝不删 partFile，保留已下载进度供断点续传！
             }
@@ -211,7 +234,11 @@ class AIModelManager(context: Context) {
     }
 
     fun deleteModel() {
+        pauseRequested = true
         activeJob?.cancel()
+        activeConn?.let { c -> Thread { runCatching { c.disconnect() } }.start() }
+        activeConn = null
+        MdxNetSeparator.releaseCachedSession()
         runCatching { modelFile.delete() }
         runCatching { partFile.delete() }
         _partialDownloadedBytes.value = 0L

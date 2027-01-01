@@ -11,6 +11,7 @@ import com.vocalpitchstudio.app.model.PitchMath
 import com.vocalpitchstudio.app.model.ReferenceAnalysis
 import com.vocalpitchstudio.app.model.SeparationProgress
 import com.vocalpitchstudio.app.model.VocalPhrase
+import kotlinx.coroutines.CancellationException
 import org.jflac.FLACDecoder
 import org.jflac.PCMProcessor
 import org.jflac.metadata.StreamInfo
@@ -172,8 +173,10 @@ object SongSeparationService {
         outputDir: File,
         preEmbeddedLrc: LRCLyrics? = null,
         aiModelFile: File? = null,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (SeparationProgress) -> Unit
     ): Pair<ReferenceAnalysis, LRCLyrics?> {
+        if (isCancelled()) throw CancellationException("Import cancelled")
         outputDir.mkdirs()
 
         val tempDecodedPcm = File(outputDir, ".tmp_decoded.pcm")
@@ -182,14 +185,15 @@ object SongSeparationService {
 
         try {
             onProgress(SeparationProgress("正在流式解码音频 (支持 MP3/FLAC/WAV)...", 0.06f))
-            val (sampleRate, totalFrames) = decodeToStereoPcm16File(sourceFile, tempDecodedPcm) { p ->
+            val (sampleRate, totalFrames) = decodeToStereoPcm16File(sourceFile, tempDecodedPcm, isCancelled) { p ->
                 onProgress(SeparationProgress("正在流式解码音频...", 0.06f + p * 0.14f))
             }
+            if (isCancelled()) throw CancellationException("Import cancelled")
             require(totalFrames > N_FFT) { "音频时长过短或解码失败" }
 
             var usedAi = false
             val stats = if (aiModelFile != null && aiModelFile.exists()) {
-                onProgress(SeparationProgress("AI 神经网络离线人声分离中 (Kim_Vocal_2)...", 0.22f))
+                onProgress(SeparationProgress("AI 神经网络离线人声分离中 (准备硬件加速)...", 0.22f))
                 try {
                     val aiStats = MdxNetSeparator.separateStreaming(
                         modelFile = aiModelFile,
@@ -197,35 +201,42 @@ object SongSeparationService {
                         outVocPcm = tempVocRaw,
                         outAccPcm = tempAccRaw,
                         sampleRate = sampleRate,
-                        totalFrames = totalFrames
-                    ) { p ->
-                        onProgress(SeparationProgress("AI 神经网络离线人声分离中 (Kim_Vocal_2)...", 0.22f + p * 0.44f))
-                    }
+                        totalFrames = totalFrames,
+                        isCancelled = isCancelled,
+                        onStageProgress = { p, stage ->
+                            onProgress(SeparationProgress(stage, 0.22f + p * 0.44f))
+                        }
+                    )
                     usedAi = true
                     aiStats
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Throwable) {
+                    if (isCancelled()) throw CancellationException("Import cancelled")
                     onProgress(SeparationProgress("AI 分离回退至快速 DSP 分离...", 0.24f))
-                    separateStreamingSTFT(tempDecodedPcm, tempVocRaw, tempAccRaw, sampleRate, totalFrames) { p ->
+                    separateStreamingSTFT(tempDecodedPcm, tempVocRaw, tempAccRaw, sampleRate, totalFrames, isCancelled) { p ->
                         onProgress(SeparationProgress("正在强力过滤背景音乐分离人声...", 0.24f + p * 0.42f))
                     }
                 }
             } else {
                 onProgress(SeparationProgress("正在强力过滤背景音乐分离人声...", 0.24f))
-                separateStreamingSTFT(tempDecodedPcm, tempVocRaw, tempAccRaw, sampleRate, totalFrames) { p ->
+                separateStreamingSTFT(tempDecodedPcm, tempVocRaw, tempAccRaw, sampleRate, totalFrames, isCancelled) { p ->
                     onProgress(SeparationProgress("正在强力过滤背景音乐分离人声...", 0.24f + p * 0.42f))
                 }
             }
             tempDecodedPcm.delete()
+            if (isCancelled()) throw CancellationException("Import cancelled")
 
             onProgress(SeparationProgress("正在归一化音量并生成纯伴奏/原唱轨...", 0.68f))
             val vocGain = computeNormGain(stats.vocRms, targetRms = 0.24f, maxGain = 4.5f)
             val accGain = computeNormGain(stats.accRms, targetRms = 0.25f, maxGain = 4.5f)
             val vocalsWav = File(outputDir, "vocals.wav")
             val accWav = File(outputDir, "accompaniment.wav")
-            writeNormalizedWavFromRaw(tempVocRaw, vocalsWav, sampleRate, totalFrames, vocGain)
-            writeNormalizedWavFromRaw(tempAccRaw, accWav, sampleRate, totalFrames, accGain)
+            writeNormalizedWavFromRaw(tempVocRaw, vocalsWav, sampleRate, totalFrames, vocGain, isCancelled)
+            writeNormalizedWavFromRaw(tempAccRaw, accWav, sampleRate, totalFrames, accGain, isCancelled)
             tempVocRaw.delete()
             tempAccRaw.delete()
+            if (isCancelled()) throw CancellationException("Import cancelled")
 
             onProgress(SeparationProgress("正在通过 AI-VAD 提取原唱音高与转音音符...", 0.78f))
             val duration = totalFrames.toDouble() / sampleRate.toDouble()
@@ -242,8 +253,10 @@ object SongSeparationService {
                 envBlockSec = 0.04,
                 duration = duration,
                 lrc = preEmbeddedLrc,
-                isAiSeparated = usedAi
+                isAiSeparated = usedAi,
+                isCancelled = isCancelled
             )
+            if (isCancelled()) throw CancellationException("Import cancelled")
 
             onProgress(SeparationProgress("正在切分乐句并匹配同步歌词...", 0.92f))
             val rawPhrases = segmentPhrases(rawFrames, f0HopSec, lrc = preEmbeddedLrc)
@@ -305,8 +318,10 @@ object SongSeparationService {
         accOutWav: File,
         originalOutWav: File? = null,
         aiModelFile: File? = null,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (SeparationProgress) -> Unit
     ): ExtensionStemResult {
+        if (isCancelled()) throw CancellationException("Separation cancelled")
         vocalsOutWav.parentFile?.mkdirs()
         val workDir = vocalsOutWav.parentFile ?: sourceFile?.parentFile!!
         val tempDecoded = File(workDir, ".tmp_ext_dec_${System.nanoTime()}.pcm")
@@ -316,25 +331,26 @@ object SongSeparationService {
         try {
             onProgress(SeparationProgress("正在抽取并解码媒体音轨...", 0.06f))
             val (sampleRate, totalFrames) = if (sourceFd != null) {
-                decodeWithMediaExtractorFd(sourceFd, tempDecoded) { p ->
+                decodeWithMediaExtractorFd(sourceFd, tempDecoded, isCancelled) { p ->
                     onProgress(SeparationProgress("正在抽取视频音轨 (${(p * 100).toInt()}%)...", 0.06f + p * 0.16f))
                 }
             } else {
                 val sf = requireNotNull(sourceFile) { "未提供媒体源文件" }
-                decodeToStereoPcm16File(sf, tempDecoded) { p ->
+                decodeToStereoPcm16File(sf, tempDecoded, isCancelled) { p ->
                     onProgress(SeparationProgress("正在解码媒体音轨 (${(p * 100).toInt()}%)...", 0.06f + p * 0.16f))
                 }
             }
+            if (isCancelled()) throw CancellationException("Separation cancelled")
             require(totalFrames > N_FFT) { "媒体时长过短或无有效音轨" }
 
             if (originalOutWav != null) {
                 onProgress(SeparationProgress("正在保存原混音音轨...", 0.23f))
-                writeNormalizedWavFromRaw(tempDecoded, originalOutWav, sampleRate, totalFrames, 1.0f)
+                writeNormalizedWavFromRaw(tempDecoded, originalOutWav, sampleRate, totalFrames, 1.0f, isCancelled)
             }
 
             var usedAi = false
             val stats = if (aiModelFile != null && aiModelFile.exists()) {
-                onProgress(SeparationProgress("Kim_Vocal_2 ONNX 分离人声中...", 0.25f))
+                onProgress(SeparationProgress("Kim_Vocal_2 AI 加速分离人声中...", 0.25f))
                 try {
                     val s = MdxNetSeparator.separateStreaming(
                         modelFile = aiModelFile,
@@ -342,29 +358,35 @@ object SongSeparationService {
                         outVocPcm = tempVoc,
                         outAccPcm = tempAcc,
                         sampleRate = sampleRate,
-                        totalFrames = totalFrames
-                    ) { p ->
-                        onProgress(SeparationProgress("Kim_Vocal_2 ONNX 分离人声 (${(p * 100).toInt()}%)...", 0.25f + p * 0.56f))
-                    }
+                        totalFrames = totalFrames,
+                        isCancelled = isCancelled,
+                        onStageProgress = { p, stage ->
+                            onProgress(SeparationProgress(stage, 0.25f + p * 0.56f))
+                        }
+                    )
                     usedAi = true
                     s
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Throwable) {
-                    separateStreamingSTFT(tempDecoded, tempVoc, tempAcc, sampleRate, totalFrames) { p ->
+                    if (isCancelled()) throw CancellationException("Separation cancelled")
+                    separateStreamingSTFT(tempDecoded, tempVoc, tempAcc, sampleRate, totalFrames, isCancelled) { p ->
                         onProgress(SeparationProgress("DSP 频域分离人声 (${(p * 100).toInt()}%)...", 0.25f + p * 0.56f))
                     }
                 }
             } else {
                 onProgress(SeparationProgress("DSP 频域分离人声中...", 0.25f))
-                separateStreamingSTFT(tempDecoded, tempVoc, tempAcc, sampleRate, totalFrames) { p ->
+                separateStreamingSTFT(tempDecoded, tempVoc, tempAcc, sampleRate, totalFrames, isCancelled) { p ->
                     onProgress(SeparationProgress("DSP 频域分离人声 (${(p * 100).toInt()}%)...", 0.25f + p * 0.56f))
                 }
             }
+            if (isCancelled()) throw CancellationException("Separation cancelled")
 
             onProgress(SeparationProgress("正在写入提纯人声与伴奏音轨...", 0.86f))
             val vocGain = computeNormGain(stats.vocRms, targetRms = 0.24f, maxGain = 4.5f)
             val accGain = computeNormGain(stats.accRms, targetRms = 0.25f, maxGain = 4.5f)
-            writeNormalizedWavFromRaw(tempVoc, vocalsOutWav, sampleRate, totalFrames, vocGain)
-            writeNormalizedWavFromRaw(tempAcc, accOutWav, sampleRate, totalFrames, accGain)
+            writeNormalizedWavFromRaw(tempVoc, vocalsOutWav, sampleRate, totalFrames, vocGain, isCancelled)
+            writeNormalizedWavFromRaw(tempAcc, accOutWav, sampleRate, totalFrames, accGain, isCancelled)
 
             val (adaptiveRms, vocalP95Db) = computeThresholdAndP95FromEnv(stats.vocBlockDbs, vocGain, isAiSeparated = usedAi)
             val vocE = max(1e-12, (stats.vocRms * stats.vocRms).toDouble())
@@ -453,6 +475,7 @@ object SongSeparationService {
         accOutWav: File,
         aiModelFile: File?,
         useNeuralF0: Boolean,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (SeparationProgress) -> Unit
     ): Pair<ReferenceAnalysis, LiveVocalProfile> {
         val stem = separateAudioForExtension(
@@ -461,10 +484,12 @@ object SongSeparationService {
             vocalsOutWav = vocalsOutWav,
             accOutWav = accOutWav,
             originalOutWav = originalOutWav,
-            aiModelFile = aiModelFile
+            aiModelFile = aiModelFile,
+            isCancelled = isCancelled
         ) { p ->
             onProgress(SeparationProgress(p.stage, p.fraction * 0.74f))
         }
+        if (isCancelled()) throw CancellationException("Live analysis cancelled")
 
         val duration = stem.totalFrames.toDouble() / stem.sampleRate.toDouble()
         val f0Hop = max(1, (stem.sampleRate * 0.01).roundToInt())
@@ -569,22 +594,30 @@ object SongSeparationService {
     private fun decodeToStereoPcm16File(
         file: File,
         outPcmFile: File,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (Float) -> Unit
     ): Pair<Int, Int> {
+        if (isCancelled()) throw CancellationException("Decode cancelled")
         val flacOffset = findFlacMagicOffset(file)
         if (flacOffset >= 0) {
             // 先试系统硬解（跳过前缀 ID3v2 偏移），失败则 100% 走纯 Java jFLAC 流式软解
-            val nativeRes = runCatching {
-                decodeWithMediaExtractor(file, outPcmFile, startOffset = flacOffset.toLong(), onProgress = onProgress)
-            }.getOrNull()
+            val nativeRes = try {
+                decodeWithMediaExtractor(file, outPcmFile, startOffset = flacOffset.toLong(), isCancelled = isCancelled, onProgress = onProgress)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
             if (nativeRes != null && nativeRes.second > N_FFT) {
                 return nativeRes
             }
-            return decodeFlacWithJFlac(file, flacOffset.toLong(), outPcmFile, onProgress)
+            return decodeFlacWithJFlac(file, flacOffset.toLong(), outPcmFile, isCancelled, onProgress)
         }
 
         return try {
-            decodeWithMediaExtractor(file, outPcmFile, startOffset = 0L, onProgress = onProgress)
+            decodeWithMediaExtractor(file, outPcmFile, startOffset = 0L, isCancelled = isCancelled, onProgress = onProgress)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Throwable) {
             throw IllegalStateException("无法解码该音频文件（若为 QQ/网易云加密音频请先转为标准 FLAC 或 MP3）：${e.message}", e)
         }
@@ -622,6 +655,7 @@ object SongSeparationService {
         file: File,
         startOffset: Long,
         outPcmFile: File,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (Float) -> Unit
     ): Pair<Int, Int> {
         var sampleRate = 44_100
@@ -653,6 +687,7 @@ object SongSeparationService {
                     }
 
                     override fun processPCM(pcm: ByteData) {
+                        if (isCancelled()) throw CancellationException("Decode cancelled")
                         val raw = pcm.data
                         val len = pcm.len
                         if (len <= 0) return
@@ -713,17 +748,19 @@ object SongSeparationService {
     private fun decodeWithMediaExtractorFd(
         fd: java.io.FileDescriptor,
         outPcmFile: File,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (Float) -> Unit
     ): Pair<Int, Int> {
         val extractor = MediaExtractor()
         extractor.setDataSource(fd)
-        return runMediaExtractorLoop(extractor, outPcmFile, onProgress)
+        return runMediaExtractorLoop(extractor, outPcmFile, isCancelled, onProgress)
     }
 
     private fun decodeWithMediaExtractor(
         file: File,
         outPcmFile: File,
         startOffset: Long,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (Float) -> Unit
     ): Pair<Int, Int> {
         val extractor = MediaExtractor()
@@ -734,7 +771,7 @@ object SongSeparationService {
             } else {
                 extractor.setDataSource(fis.fd)
             }
-            return runMediaExtractorLoop(extractor, outPcmFile, onProgress)
+            return runMediaExtractorLoop(extractor, outPcmFile, isCancelled, onProgress)
         } finally {
             runCatching { fis.close() }
         }
@@ -743,6 +780,7 @@ object SongSeparationService {
     private fun runMediaExtractorLoop(
         extractor: MediaExtractor,
         outPcmFile: File,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (Float) -> Unit
     ): Pair<Int, Int> {
         var trackIndex = -1
@@ -784,7 +822,7 @@ object SongSeparationService {
             val outChunk = ByteArray(16384)
             try {
                 while (!sawOutputEOS) {
-                    if (Thread.currentThread().isInterrupted) throw InterruptedException("已取消解析")
+                    if (isCancelled() || Thread.currentThread().isInterrupted) throw CancellationException("已取消解析")
                     if (!sawInputEOS) {
                         val inIdx = codec.dequeueInputBuffer(10_000)
                         if (inIdx >= 0) {
@@ -905,6 +943,7 @@ object SongSeparationService {
         outAccPcm: File,
         sampleRate: Int,
         totalFrames: Int,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: (Float) -> Unit
     ): StreamingStats {
         val halfN = N_FFT / 2
@@ -1009,6 +1048,9 @@ object SongSeparationService {
                     repeat(N_FFT / HOP_SIZE) { readNextHopIntoTail() }
 
                     while (emittedSamples < totalFrames) {
+                        if ((stftFramesDone and 31) == 0 && isCancelled()) {
+                            throw CancellationException("DSP separation cancelled")
+                        }
                         for (i in 0 until N_FFT) {
                             val w = window[i]
                             reL[i] = inL[i] * w; imL[i] = 0.0
@@ -1166,7 +1208,8 @@ object SongSeparationService {
         wavFile: File,
         sampleRate: Int,
         totalFrames: Int,
-        gain: Float
+        gain: Float,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted }
     ) {
         val dataBytes = totalFrames * 4
         BufferedInputStream(FileInputStream(rawPcm), 65536).use { ins ->
@@ -1175,6 +1218,7 @@ object SongSeparationService {
                 val buf = ByteArray(16384)
                 var remaining = dataBytes
                 while (remaining > 0) {
+                    if (isCancelled()) throw CancellationException("WAV write cancelled")
                     val toRead = min(buf.size, remaining)
                     val r = ins.read(buf, 0, toRead)
                     if (r <= 0) break
@@ -1205,8 +1249,10 @@ object SongSeparationService {
         envBlockSec: Double,
         duration: Double,
         lrc: LRCLyrics?,
-        isAiSeparated: Boolean = false
+        isAiSeparated: Boolean = false,
+        isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted }
     ): List<PitchFrame> {
+        if (isCancelled()) throw CancellationException("F0 extraction cancelled")
         val extCfg = AIExtensionSettings.current
         val neuralFrames = if (extCfg.enableNeuralF0 && extCfg.useNeuralF0ForReference) {
             SwiftF0OnnxEngine.extractTrackFromWav(
@@ -1246,6 +1292,7 @@ object SongSeparationService {
                 }
 
                 while (true) {
+                    if (isCancelled()) throw CancellationException("F0 extraction cancelled")
                     val r = ins.read(readBuf)
                     if (r <= 0) break
                     val stereoFrames = r / 4

@@ -164,9 +164,11 @@ public final class CoreMLSeparationService: Sendable {
         onProgress: (@Sendable (SeparationProgress) -> Void)? = nil
     ) async throws -> ReferenceAnalysis {
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        try Task.checkCancellation()
 
         onProgress?(SeparationProgress(stage: "正在解码本地音频...", fraction: 0.08))
         let (left, right, sampleRate) = try decodeAudioToStereoFloat(url: sourceURL)
+        try Task.checkCancellation()
 
         // 加载离线 AI CoreML 模型（优先外部传入的 Kim_Vocal_2.mlmodelc，其次检查 Bundle / Documents/Models）
         let mdxModel = loadMdxCoreMLModel(explicitURL: aiModelURL)
@@ -179,7 +181,7 @@ public final class CoreMLSeparationService: Sendable {
 
         if let model = mdxModel {
             onProgress?(SeparationProgress(stage: "AI 神经网络离线人声分离中 (Kim_Vocal_2 ANE)...", fraction: 0.20))
-            if let aiResult = separateWithMdxCoreML(
+            let aiResult = separateWithMdxCoreML(
                 left: left,
                 right: right,
                 model: model,
@@ -189,7 +191,9 @@ public final class CoreMLSeparationService: Sendable {
                         fraction: 0.20 + frac * 0.45
                     ))
                 }
-            ) {
+            )
+            try Task.checkCancellation()
+            if let aiResult {
                 (vocalL, vocalR, accL, accR) = aiResult
                 separationMode = "ai_mdx"
             } else {
@@ -214,12 +218,15 @@ public final class CoreMLSeparationService: Sendable {
                 ))
             }
         }
+        try Task.checkCancellation()
 
         onProgress?(SeparationProgress(stage: "正在保存纯人声与纯伴奏音轨...", fraction: 0.68))
         let vocalsURL = outputDirectory.appendingPathComponent("vocals.m4a")
         let accURL = outputDirectory.appendingPathComponent("accompaniment.m4a")
         try writeStereoM4A(left: vocalL, right: vocalR, sampleRate: sampleRate, to: vocalsURL)
+        try Task.checkCancellation()
         try writeStereoM4A(left: accL, right: accR, sampleRate: sampleRate, to: accURL)
+        try Task.checkCancellation()
 
         onProgress?(SeparationProgress(stage: "正在通过 AI-VAD 提取原唱音高与转音音符...", fraction: 0.78))
         var monoVocal = [Float](repeating: 0, count: vocalL.count)

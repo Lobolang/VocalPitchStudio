@@ -259,6 +259,18 @@ object OnlineMusicService {
         }
     }
 
+    @Volatile
+    private var activeConnection: HttpURLConnection? = null
+
+    /** 立即断开正在进行的下载 HTTP 连接，确保点击「暂停保留」毫秒级生效不卡死 */
+    fun abortActiveDownloads() {
+        val conn = activeConnection
+        activeConnection = null
+        if (conn != null) {
+            Thread { runCatching { conn.disconnect() } }.start()
+        }
+    }
+
     /** 多节点容灾下载高清完整音频（支持 HTTP Range 断点续传与字节进度；取消/断网时绝不删 `.part` 缓存！） */
     fun downloadBestAudio(
         apiBase: String,
@@ -318,16 +330,27 @@ object OnlineMusicService {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Throwable) {
+                if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
                 if (part.exists() && part.length() < 65_536L) part.delete()
                 tmp.delete()
             }
         }
 
+        if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
+
         if (fallbackSmall == null && item.source == "netease") {
             resolveGDStudioUrl(GDSTUDIO_API_URL, item)?.let { (u, ext) ->
+                if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
                 val part = File(dir, "cand_gd.$ext.part")
                 val tmp = File(dir, "cand_gd.$ext")
-                val res = runCatching { downloadSingleAudioResumable(u, tmp, part, isCancelled, onProgress) }.getOrNull()
+                val res = try {
+                    downloadSingleAudioResumable(u, tmp, part, isCancelled, onProgress)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
+                    null
+                }
                 if (res != null && res.second && res.first >= 80_000L) {
                     val finalFile = File(dir, "original.$ext")
                     if (finalFile.exists()) finalFile.delete()
@@ -423,6 +446,7 @@ object OnlineMusicService {
         isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
         onProgress: ((Long, Long?) -> Unit)? = null
     ): Pair<Long, Boolean> {
+        if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
         val existing = if (partFile.exists()) partFile.length() else 0L
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = true
@@ -433,8 +457,10 @@ object OnlineMusicService {
                 setRequestProperty("Range", "bytes=$existing-")
             }
         }
+        activeConnection = conn
         return try {
             val code = conn.responseCode
+            if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
             val alreadyDone = (code == 416 && existing >= 16_384L)
             if (!alreadyDone) {
                 if (code != 200 && code != 206) return 0L to false
@@ -491,8 +517,14 @@ object OnlineMusicService {
                 partFile.delete()
             }
             size to true
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            if (isCancelled()) throw kotlinx.coroutines.CancellationException("download cancelled")
+            throw e
         } finally {
-            conn.disconnect()
+            if (activeConnection === conn) activeConnection = null
+            runCatching { conn.disconnect() }
         }
     }
 

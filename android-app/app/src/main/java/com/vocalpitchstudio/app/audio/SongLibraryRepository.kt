@@ -85,6 +85,10 @@ class SongLibraryRepository(private val context: Context) {
     val aiModelManager = AIModelManager(context)
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var activeImportJob: Job? = null
+    @Volatile private var pauseRequested: Boolean = false
+
+    private val _isPausingImport = MutableStateFlow(false)
+    val isPausingImport: StateFlow<Boolean> = _isPausingImport.asStateFlow()
 
     private val songsRoot = File(context.filesDir, "songs").apply { mkdirs() }
     private val reportsRoot = File(context.filesDir, "reports").apply { mkdirs() }
@@ -276,12 +280,18 @@ class SongLibraryRepository(private val context: Context) {
 
     fun pauseCurrentImport() {
         if (!_isImporting.value) return
+        pauseRequested = true
+        _isPausingImport.value = true
+        _importProgress.value = SeparationProgress("正在暂停并保留断点数据...", _importProgress.value.fraction)
         activeImportJob?.cancel()
+        OnlineMusicService.abortActiveDownloads()
     }
 
     /** 应用级启动下载与分离任务（切换底部 Tab 绝不取消！） */
     fun startImportSong(uri: Uri) {
         if (_isImporting.value) return
+        pauseRequested = false
+        _isPausingImport.value = false
         activeImportJob = repoScope.launch { importSong(uri) }
     }
 
@@ -290,6 +300,8 @@ class SongLibraryRepository(private val context: Context) {
             _statusMessage.value = "当前有歌曲正在下载/分离，请等待完成或先点「暂停保留」"
             return
         }
+        pauseRequested = false
+        _isPausingImport.value = false
         activeImportJob = repoScope.launch { importOnlineSong(item) }
     }
 
@@ -298,11 +310,15 @@ class SongLibraryRepository(private val context: Context) {
             _statusMessage.value = "当前有歌曲正在下载/分离，请等待完成或先点「暂停保留」"
             return
         }
+        pauseRequested = false
+        _isPausingImport.value = false
         activeImportJob = repoScope.launch { importFromDirectUrl(urlStr, customTitle) }
     }
 
     fun startReseparateWithAi(song: SongPackage) {
         if (_isImporting.value) return
+        pauseRequested = false
+        _isPausingImport.value = false
         activeImportJob = repoScope.launch { reseparateWithAi(song) }
     }
 
@@ -342,6 +358,9 @@ class SongLibraryRepository(private val context: Context) {
         val ext = displayName.substringAfterLast('.', "mp3")
         val localCopy = File(dir, "original.$ext")
 
+        val currentJob = coroutineContext[Job]
+        val isCancelCheck: () -> Boolean = { pauseRequested || currentJob?.isActive == false }
+
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 localCopy.outputStream().use { output -> input.copyTo(output) }
@@ -354,7 +373,8 @@ class SongLibraryRepository(private val context: Context) {
                 title = title,
                 outputDir = dir,
                 preEmbeddedLrc = preEmbedded,
-                aiModelFile = aiModelManager.activeModelFileOrNull()
+                aiModelFile = aiModelManager.activeModelFileOrNull(),
+                isCancelled = isCancelCheck
             ) { prog ->
                 _importProgress.value = prog
             }
@@ -380,10 +400,20 @@ class SongLibraryRepository(private val context: Context) {
             )
             File(dir, "meta.json").writeText(gson.toJson(pkg))
             reloadAll()
+        } catch (ce: CancellationException) {
+            dir.deleteRecursively()
+            _statusMessage.value = "已取消导入「$title」"
+            throw ce
         } catch (e: Throwable) {
             dir.deleteRecursively()
-            _errorMessage.value = "歌曲导入失败：${e.message ?: e::class.java.simpleName}"
+            if (pauseRequested) {
+                _statusMessage.value = "已取消导入「$title」"
+            } else {
+                _errorMessage.value = "歌曲导入失败：${e.message ?: e::class.java.simpleName}"
+            }
         } finally {
+            pauseRequested = false
+            _isPausingImport.value = false
             _isImporting.value = false
         }
     }
@@ -414,6 +444,8 @@ class SongLibraryRepository(private val context: Context) {
 
         val songId = UUID.randomUUID().toString()
         val dir = songDir(songId)
+        val currentJob = coroutineContext[Job]
+        val isCancelCheck: () -> Boolean = { pauseRequested || currentJob?.isActive == false }
 
         try {
             val cachedAudioFile: File = if (!job.downloadedAudioFilename.isNullOrBlank() && File(pDir, job.downloadedAudioFilename!!).exists()) {
@@ -427,13 +459,12 @@ class SongLibraryRepository(private val context: Context) {
                 }
                 _importProgress.value = SeparationProgress(hint, 0.06f)
                 var lastSaved = job.downloadedBytes
-                val currentJob = coroutineContext[Job]
                 val downloaded = OnlineMusicService.downloadBestAudio(
                     apiBase = apiBase,
                     useCustomApi = useCustom,
                     item = item,
                     dir = pDir,
-                    isCancelled = { currentJob?.isActive == false },
+                    isCancelled = isCancelCheck,
                     onProgress = { dlBytes, totBytes ->
                         val frac = if (totBytes != null && totBytes > 0L) {
                             (0.06f + (dlBytes.toFloat() / totBytes.toFloat()) * 0.16f).coerceIn(0.06f, 0.22f)
@@ -445,8 +476,10 @@ class SongLibraryRepository(private val context: Context) {
                         } else {
                             "正在下载 ${item.name} (${AIModelManager.formatMB(dlBytes)})..."
                         }
-                        _importProgress.value = SeparationProgress(msg, frac)
-                        if (dlBytes - lastSaved >= 262_144L) {
+                        if (!pauseRequested) {
+                            _importProgress.value = SeparationProgress(msg, frac)
+                        }
+                        if (dlBytes - lastSaved >= 131_072L) {
                             lastSaved = dlBytes
                             job = job.copy(
                                 downloadedBytes = dlBytes,
@@ -469,6 +502,7 @@ class SongLibraryRepository(private val context: Context) {
                 downloaded
             }
 
+            if (isCancelCheck()) throw CancellationException("paused by user")
             coroutineContext.ensureActive()
 
             val pendingLrcFile = File(pDir, "lyrics.lrc")
@@ -483,13 +517,14 @@ class SongLibraryRepository(private val context: Context) {
                 remote
             }
 
+            if (isCancelCheck()) throw CancellationException("paused by user")
             coroutineContext.ensureActive()
 
             dir.mkdirs()
             val localCopy = File(dir, cachedAudioFile.name)
             cachedAudioFile.copyTo(localCopy, overwrite = true)
 
-            runSeparationAndSave(localCopy, songId, displayTitle, item.artist, dir, fetchedLrc)
+            runSeparationAndSave(localCopy, songId, displayTitle, item.artist, dir, fetchedLrc, isCancelCheck)
 
             pDir.deleteRecursively()
             _pendingImports.value = _pendingImports.value.filterNot { it.id == jobId }
@@ -497,18 +532,24 @@ class SongLibraryRepository(private val context: Context) {
         } catch (e: CancellationException) {
             dir.deleteRecursively()
             loadPendingImports()
-            _statusMessage.value = "已暂停「${item.name}」，已下载数据已完整保留，随时点「继续」接着下"
+            _statusMessage.value = "已暂停「${item.name}」，已下载数据已完整保留，随时点「继续」恢复"
             throw e
         } catch (e: Throwable) {
             dir.deleteRecursively()
             loadPendingImports()
-            val cur = _pendingImports.value.firstOrNull { it.id == jobId }
-            _errorMessage.value = if (cur != null && (cur.downloadedBytes > 0L || cur.isAudioReady)) {
-                "导入中断（已保留断点数据，可点下方「继续」恢复）：${e.message ?: e::class.java.simpleName}"
+            if (pauseRequested) {
+                _statusMessage.value = "已暂停「${item.name}」，已下载数据已完整保留，随时点「继续」恢复"
             } else {
-                "在线导入失败：${e.message ?: e::class.java.simpleName}"
+                val cur = _pendingImports.value.firstOrNull { it.id == jobId }
+                _errorMessage.value = if (cur != null && (cur.downloadedBytes > 0L || cur.isAudioReady)) {
+                    "导入中断（已保留断点数据，可点下方「继续」恢复）：${e.message ?: e::class.java.simpleName}"
+                } else {
+                    "在线导入失败：${e.message ?: e::class.java.simpleName}"
+                }
             }
         } finally {
+            pauseRequested = false
+            _isPausingImport.value = false
             _activeImportJobId.value = null
             _isImporting.value = false
         }
@@ -545,6 +586,8 @@ class SongLibraryRepository(private val context: Context) {
 
         val songId = UUID.randomUUID().toString()
         val dir = songDir(songId)
+        val currentJob = coroutineContext[Job]
+        val isCancelCheck: () -> Boolean = { pauseRequested || currentJob?.isActive == false }
 
         try {
             val cachedAudioFile: File = if (!job.downloadedAudioFilename.isNullOrBlank() && File(pDir, job.downloadedAudioFilename!!).exists()) {
@@ -554,19 +597,30 @@ class SongLibraryRepository(private val context: Context) {
                 _importProgress.value = SeparationProgress("正在下载音频直链...", 0.08f)
                 val targetFile = File(pDir, "original.$ext")
                 val partFile = File(pDir, "original.$ext.part")
-                val currentJob = coroutineContext[Job]
+                var lastSaved = job.downloadedBytes
                 OnlineMusicService.downloadFile(
                     urlStr = trimmed,
                     destFile = targetFile,
                     partFile = partFile,
-                    isCancelled = { currentJob?.isActive == false },
+                    isCancelled = isCancelCheck,
                     onProgress = { dlBytes, totBytes ->
                         val frac = if (totBytes != null && totBytes > 0L) {
                             (0.06f + (dlBytes.toFloat() / totBytes.toFloat()) * 0.16f).coerceIn(0.06f, 0.22f)
                         } else {
                             (0.06f + (dlBytes.toFloat() / 8_000_000f) * 0.14f).coerceIn(0.06f, 0.20f)
                         }
-                        _importProgress.value = SeparationProgress("正在下载直链 (${AIModelManager.formatMB(dlBytes)})...", frac)
+                        if (!pauseRequested) {
+                            _importProgress.value = SeparationProgress("正在下载直链 (${AIModelManager.formatMB(dlBytes)})...", frac)
+                        }
+                        if (dlBytes - lastSaved >= 131_072L) {
+                            lastSaved = dlBytes
+                            job = job.copy(
+                                downloadedBytes = dlBytes,
+                                expectedBytes = maxOf(job.expectedBytes, totBytes ?: 0L),
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                            savePendingJob(job)
+                        }
                     }
                 )
                 val finalSz = targetFile.length()
@@ -581,12 +635,13 @@ class SongLibraryRepository(private val context: Context) {
                 targetFile
             }
 
+            if (isCancelCheck()) throw CancellationException("paused by user")
             coroutineContext.ensureActive()
             dir.mkdirs()
             val localCopy = File(dir, cachedAudioFile.name)
             cachedAudioFile.copyTo(localCopy, overwrite = true)
 
-            runSeparationAndSave(localCopy, songId, inferred, "在线直链", dir, null)
+            runSeparationAndSave(localCopy, songId, inferred, "在线直链", dir, null, isCancelCheck)
 
             pDir.deleteRecursively()
             _pendingImports.value = _pendingImports.value.filterNot { it.id == jobId }
@@ -594,13 +649,19 @@ class SongLibraryRepository(private val context: Context) {
         } catch (e: CancellationException) {
             dir.deleteRecursively()
             loadPendingImports()
-            _statusMessage.value = "已暂停「$inferred」，已下载数据已完整保留"
+            _statusMessage.value = "已暂停「$inferred」，已下载数据已完整保留，随时点「继续」恢复"
             throw e
         } catch (e: Throwable) {
             dir.deleteRecursively()
             loadPendingImports()
-            _errorMessage.value = "直链导入失败（已保留断点缓存）：${e.message ?: e::class.java.simpleName}"
+            if (pauseRequested) {
+                _statusMessage.value = "已暂停「$inferred」，已下载数据已完整保留，随时点「继续」恢复"
+            } else {
+                _errorMessage.value = "直链导入失败（已保留断点缓存）：${e.message ?: e::class.java.simpleName}"
+            }
         } finally {
+            pauseRequested = false
+            _isPausingImport.value = false
             _activeImportJobId.value = null
             _isImporting.value = false
         }
@@ -612,7 +673,8 @@ class SongLibraryRepository(private val context: Context) {
         title: String,
         defaultArtist: String,
         dir: File,
-        preFetchedLrc: LRCLyrics?
+        preFetchedLrc: LRCLyrics?,
+        isCancelled: () -> Boolean
     ) {
         val embedded = LRCParser.extractEmbeddedLyrics(localCopy)
         val initialLrc = if (preFetchedLrc != null && preFetchedLrc.lines.isNotEmpty()) preFetchedLrc else embedded
@@ -622,9 +684,12 @@ class SongLibraryRepository(private val context: Context) {
             title = title,
             outputDir = dir,
             preEmbeddedLrc = initialLrc,
-            aiModelFile = aiModelManager.activeModelFileOrNull()
+            aiModelFile = aiModelManager.activeModelFileOrNull(),
+            isCancelled = isCancelled
         ) { prog ->
-            _importProgress.value = SeparationProgress(prog.stage, 0.25f + prog.fraction * 0.73f)
+            if (!pauseRequested) {
+                _importProgress.value = SeparationProgress(prog.stage, 0.25f + prog.fraction * 0.73f)
+            }
         }
 
         File(dir, "reference_analysis.json").writeText(gson.toJson(analysis))
@@ -769,6 +834,8 @@ class SongLibraryRepository(private val context: Context) {
         }
         _isImporting.value = true
         _errorMessage.value = null
+        val currentJob = coroutineContext[Job]
+        val isCancelCheck: () -> Boolean = { pauseRequested || currentJob?.isActive == false }
         try {
             val existingLrc = loadLyrics(song.id)
             val (analysis, lrc) = SongSeparationService.processImportedSong(
@@ -777,7 +844,8 @@ class SongLibraryRepository(private val context: Context) {
                 title = song.title,
                 outputDir = dir,
                 preEmbeddedLrc = existingLrc,
-                aiModelFile = aiFile
+                aiModelFile = aiFile,
+                isCancelled = isCancelCheck
             ) { prog -> _importProgress.value = prog }
 
             File(dir, "reference_analysis.json").writeText(gson.toJson(analysis))
@@ -794,9 +862,18 @@ class SongLibraryRepository(private val context: Context) {
             )
             File(dir, "meta.json").writeText(gson.toJson(updated))
             reloadAll()
+        } catch (ce: CancellationException) {
+            _statusMessage.value = "已取消「${song.title}」AI 重分离"
+            throw ce
         } catch (e: Throwable) {
-            _errorMessage.value = "AI 重分离失败：${e.message}"
+            if (pauseRequested) {
+                _statusMessage.value = "已取消「${song.title}」AI 重分离"
+            } else {
+                _errorMessage.value = "AI 重分离失败：${e.message}"
+            }
         } finally {
+            pauseRequested = false
+            _isPausingImport.value = false
             _isImporting.value = false
         }
     }

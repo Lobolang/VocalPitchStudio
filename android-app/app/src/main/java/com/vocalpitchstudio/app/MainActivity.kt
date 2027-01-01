@@ -2,10 +2,13 @@ package com.vocalpitchstudio.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -37,6 +40,7 @@ import com.vocalpitchstudio.app.audio.AIExtensionSettings
 import com.vocalpitchstudio.app.audio.AudioEngineController
 import com.vocalpitchstudio.app.audio.LiveAnalysisItem
 import com.vocalpitchstudio.app.audio.LiveAnalysisRepository
+import com.vocalpitchstudio.app.audio.MdxNetSeparator
 import com.vocalpitchstudio.app.audio.SongLibraryRepository
 import com.vocalpitchstudio.app.audio.SwiftF0OnnxEngine
 import com.vocalpitchstudio.app.model.ReferenceAnalysis
@@ -60,8 +64,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
         AIExtensionSettings.init(applicationContext)
         SwiftF0OnnxEngine.init(applicationContext)
+        MdxNetSeparator.init(applicationContext)
         setContent {
             VocalAssistantApp(audioController, libraryRepo, liveRepo)
         }

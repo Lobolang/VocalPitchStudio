@@ -227,7 +227,7 @@ public final class AIModelManager {
             } else {
                 throw NSError(domain: "AIModelManager", code: -2, userInfo: [NSLocalizedDescriptionKey: "模型解压不完整，请重试"])
             }
-        } catch is CancellationError {
+        } catch let err where err is CancellationError || (err as? URLError)?.code == .cancelled || Task.isCancelled {
             let saved = currentPartialSize()
             partialDownloadedBytes = saved
             downloadProgress = saved > 0 ? min(0.92, Double(saved) / Double(max(1, expectedTotalBytes)) * 0.92) : 0
