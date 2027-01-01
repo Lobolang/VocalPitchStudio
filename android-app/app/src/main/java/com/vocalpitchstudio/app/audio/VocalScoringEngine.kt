@@ -1164,7 +1164,7 @@ object VocalScoringEngine {
             val absTrend = movingAverage(valsU, min(vibCancelWin, max(5, valsU.size / 2)))
             val absStd = stdDev(absTrend) * 100.0
             val absSpan = ((absTrend.maxOrNull() ?: 0.0) - (absTrend.minOrNull() ?: 0.0)) * 100.0
-            val absDrift = max(absStd * 1.45, absSpan * 0.42)
+            val absDrift = max(absStd * 1.65, absSpan * 0.55)
 
             val pairedRes = cleanIdx.mapNotNull { idx ->
                 if (refV[idx] && refM[idx] > 0.0) octaveAwareDiffSemitones(usrM[idx] - refM[idx], allowOctaveShift) else null
@@ -1173,7 +1173,7 @@ object VocalScoringEngine {
                 val relTrend = movingAverage(pairedRes, min(vibCancelWin, max(5, pairedRes.size / 2)))
                 val relStd = stdDev(relTrend) * 100.0
                 val relSpan = ((relTrend.maxOrNull() ?: 0.0) - (relTrend.minOrNull() ?: 0.0)) * 100.0
-                min(absDrift, max(relStd * 1.45, relSpan * 0.42))
+                min(absDrift, max(relStd * 1.65, relSpan * 0.55))
             } else {
                 absDrift
             }
@@ -1197,7 +1197,7 @@ object VocalScoringEngine {
             val uDbStd = stdDev(uNoteDbs)
             val rNoteDbs = cleanIdx.mapNotNull { if (refV[it]) refDb[it] else null }
             val rDbStd = if (rNoteDbs.size >= 4) stdDev(rNoteDbs) else 2.0
-            val excessDbStd = max(0.0, uDbStd - max(2.2, rDbStd * 1.15))
+            val excessDbStd = max(0.0, uDbStd - max(1.5, rDbStd * 1.10))
             var tailSustainFactor = 1.0
             if (noteDur >= 0.45) {
                 val tailCutStart = note.startTime + noteDur * 0.70
@@ -1213,7 +1213,7 @@ object VocalScoringEngine {
                     tailSustainFactor = min(1.0, 0.45 + 0.55 * (tCov / 0.70))
                 }
             }
-            val ampScore = (100.0 - excessDbStd * 11.0).coerceIn(25.0, 100.0) * tailSustainFactor
+            val ampScore = (100.0 - excessDbStd * 16.0).coerceIn(25.0, 100.0) * tailSustainFactor
             stabs.add(0.45 * midScore + 0.30 * tailSupportScore + 0.25 * ampScore)
         }
         val stabScore = when {

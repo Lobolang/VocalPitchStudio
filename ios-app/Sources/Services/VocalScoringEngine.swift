@@ -1336,7 +1336,7 @@ public enum VocalScoringEngine {
             let absTrend = movingAverage(valsU, window: min(vibCancelWin, max(5, valsU.count / 2)))
             let absStd = stdDev(absTrend) * 100.0
             let absSpan = ((absTrend.max() ?? 0) - (absTrend.min() ?? 0)) * 100.0
-            let absDrift = max(absStd * 1.45, absSpan * 0.42)
+            let absDrift = max(absStd * 1.65, absSpan * 0.55)
 
             let pairedResiduals = cleanIdx.compactMap { idx -> Double? in
                 guard refVoiced[idx] && refMidi[idx] > 0 else { return nil }
@@ -1347,7 +1347,7 @@ public enum VocalScoringEngine {
                 let relTrend = movingAverage(pairedResiduals, window: min(vibCancelWin, max(5, pairedResiduals.count / 2)))
                 let relStd = stdDev(relTrend) * 100.0
                 let relSpan = ((relTrend.max() ?? 0) - (relTrend.min() ?? 0)) * 100.0
-                effectiveDrift = min(absDrift, max(relStd * 1.45, relSpan * 0.42))
+                effectiveDrift = min(absDrift, max(relStd * 1.65, relSpan * 0.55))
             } else {
                 effectiveDrift = absDrift
             }
@@ -1377,7 +1377,7 @@ public enum VocalScoringEngine {
             let uDbStd = stdDev(uNoteDbs)
             let rNoteDbs = cleanIdx.compactMap { refVoiced[$0] ? refDb[$0] : nil }
             let rDbStd = rNoteDbs.count >= 4 ? stdDev(rNoteDbs) : 2.0
-            let excessDbStd = max(0.0, uDbStd - max(2.2, rDbStd * 1.15))
+            let excessDbStd = max(0.0, uDbStd - max(1.5, rDbStd * 1.10))
             var tailSustainFactor = 1.0
             if noteDur >= 0.45 {
                 let tailCutStart = note.startTime + noteDur * 0.70
@@ -1393,7 +1393,7 @@ public enum VocalScoringEngine {
                     tailSustainFactor = min(1.0, 0.45 + 0.55 * (tCov / 0.70))
                 }
             }
-            let ampScore = max(25.0, min(100.0, 100.0 - excessDbStd * 11.0)) * tailSustainFactor
+            let ampScore = max(25.0, min(100.0, 100.0 - excessDbStd * 16.0)) * tailSustainFactor
 
             let sNote = 0.45 * midScore + 0.30 * tailSupportScore + 0.25 * ampScore
             noteStabilities.append(sNote)
