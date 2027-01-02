@@ -123,6 +123,12 @@ public final class AudioEngineManager {
     @ObservationIgnored private var hasInputTap = false
     @ObservationIgnored private var hasSpeakerTap = false
     @ObservationIgnored private var routeChangeObserver: NSObjectProtocol?
+    @ObservationIgnored private var engineConfigObserver: NSObjectProtocol?
+    @ObservationIgnored private var interruptionObserver: NSObjectProtocol?
+    @ObservationIgnored private var routeRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var isConfiguringSession = false
+    @ObservationIgnored private var activeAccompanimentURL: URL?
+    @ObservationIgnored private var activeVocalGuideURL: URL?
 
     @ObservationIgnored private var accompanimentFile: AVAudioFile?
     @ObservationIgnored private var vocalGuideFile: AVAudioFile?
@@ -176,11 +182,189 @@ public final class AudioEngineManager {
             forName: AVAudioSession.routeChangeNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let rawReason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) ?? 0
+            let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) ?? .unknown
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.refreshAutoRoutingMode()
-                self.refreshDynamicMicGate()
+                self.handleAudioRouteChange(reason: reason)
+            }
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let typeVal = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+            let optVal = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.handleAudioInterruption(typeRaw: typeVal, optionsRaw: optVal)
+            }
+        }
+    }
+
+    deinit {
+        if let obs = routeChangeObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = engineConfigObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = interruptionObserver { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    private func handleAudioRouteChange(reason: AVAudioSession.RouteChangeReason) {
+        refreshAutoRoutingMode()
+        refreshDynamicMicGate()
+        guard isRunning, !isConfiguringSession else { return }
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .override, .wakeFromSleep, .noSuitableRouteForCategory, .routeConfigurationChange:
+            scheduleRouteRecovery()
+        default:
+            if !engine.isRunning {
+                scheduleRouteRecovery()
+            }
+        }
+    }
+
+    private func handleAudioInterruption(typeRaw: UInt, optionsRaw: UInt) {
+        guard let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+        switch type {
+        case .began:
+            if isPlayingSong && !isPaused {
+                pauseSingAlong()
+            }
+        case .ended:
+            let opts = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            if isRunning && opts.contains(.shouldResume) {
+                if isPlayingSong && isPaused {
+                    resumeSingAlong()
+                }
+                scheduleRouteRecovery()
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func scheduleRouteRecovery() {
+        routeRecoveryTask?.cancel()
+        routeRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard let self, !Task.isCancelled, self.isRunning else { return }
+            self.recoverActiveSessionAfterRouteChange()
+        }
+    }
+
+    /// 演唱/练声期间热插拔有线/蓝牙耳机时，无感重建 AVAudioEngine 并从当前毫秒续播续录（不断音、不丢进度与干声）
+    private func recoverActiveSessionAfterRouteChange() {
+        guard isRunning, !isConfiguringSession else { return }
+        if isPlayingSong {
+            guard let accURL = activeAccompanimentURL else { return }
+            let resumeTime = max(0.0, min(max(0.0, songDuration - 0.15), currentTime))
+            let wasPaused = isPaused
+
+            pauseFlag.set(true)
+            isConfiguringSession = true
+            defer { isConfiguringSession = false }
+
+            do {
+                let accFile = try AVAudioFile(forReading: accURL)
+                self.accompanimentFile = accFile
+                if let vURL = activeVocalGuideURL, FileManager.default.fileExists(atPath: vURL.path) {
+                    self.vocalGuideFile = try AVAudioFile(forReading: vURL)
+                } else {
+                    self.vocalGuideFile = nil
+                }
+
+                let existingWriter = tempReviewWriter
+                do {
+                    try bootSingAlongGraph(
+                        accFile: accFile,
+                        vocalFile: vocalGuideFile,
+                        tempRecordingURL: activeTakeAudioURL,
+                        reuseWriter: existingWriter,
+                        sessionOptions: [.allowBluetoothA2DP, .defaultToSpeaker]
+                    )
+                } catch {
+                    do {
+                        try bootSingAlongGraph(
+                            accFile: accFile,
+                            vocalFile: vocalGuideFile,
+                            tempRecordingURL: activeTakeAudioURL,
+                            reuseWriter: existingWriter,
+                            sessionOptions: [.allowBluetooth, .defaultToSpeaker]
+                        )
+                    } catch {
+                        try bootSingAlongGraph(
+                            accFile: accFile,
+                            vocalFile: vocalGuideFile,
+                            tempRecordingURL: activeTakeAudioURL,
+                            reuseWriter: existingWriter,
+                            sessionOptions: [.defaultToSpeaker]
+                        )
+                    }
+                }
+
+                accompanimentPlayer.stop()
+                vocalGuidePlayer.stop()
+                let accRate = accFile.processingFormat.sampleRate
+                let accStartFrame = AVAudioFramePosition(max(0.0, resumeTime * accRate))
+                if accStartFrame < accFile.length {
+                    let accRem = max(1, accFile.length - accStartFrame)
+                    accompanimentPlayer.scheduleSegment(accFile, startingFrame: accStartFrame, frameCount: AVAudioFrameCount(accRem), at: nil, completionHandler: nil)
+                }
+                if let vFile = vocalGuideFile {
+                    let vRate = vFile.processingFormat.sampleRate
+                    let vStartFrame = AVAudioFramePosition(max(0.0, resumeTime * vRate))
+                    if vStartFrame < vFile.length {
+                        let vRem = max(1, vFile.length - vStartFrame)
+                        vocalGuidePlayer.scheduleSegment(vFile, startingFrame: vStartFrame, frameCount: AVAudioFrameCount(vRem), at: nil, completionHandler: nil)
+                    }
+                }
+
+                seekOffsetSec = resumeTime
+                currentTime = resumeTime
+                playbackWallStart = Date()
+                pausedAccumulatedSec = 0
+                pauseBeganDate = wasPaused ? Date() : nil
+                pitchTracker.resetState()
+                ringBuffer.removeAll(keepingCapacity: true)
+                ringHead = 0
+                lastFrameTimestamp = resumeTime - 0.01
+
+                if !wasPaused {
+                    accompanimentPlayer.play()
+                    if vocalGuideFile != nil {
+                        vocalGuidePlayer.play()
+                    }
+                    pauseFlag.set(false)
+                }
+                lastErrorMessage = nil
+            } catch {
+                lastErrorMessage = "音频路由切换恢复失败：\(error.localizedDescription)"
+            }
+        } else {
+            // 练声仪模式热切换耳机：保留已有音高曲线与临时录音，重建引擎继续收音
+            pauseFlag.set(true)
+            isConfiguringSession = true
+            defer { isConfiguringSession = false }
+
+            let existingWriter = tempReviewWriter
+            do {
+                do {
+                    try bootLiveTunerGraph(reuseWriter: existingWriter, sessionOptions: [.allowBluetoothA2DP, .defaultToSpeaker])
+                } catch {
+                    do {
+                        try bootLiveTunerGraph(reuseWriter: existingWriter, sessionOptions: [.allowBluetooth, .defaultToSpeaker])
+                    } catch {
+                        try bootLiveTunerGraph(reuseWriter: existingWriter, sessionOptions: [.defaultToSpeaker])
+                    }
+                }
+                pitchTracker.resetState()
+                ringBuffer.removeAll(keepingCapacity: true)
+                ringHead = 0
+                pauseFlag.set(false)
+                lastErrorMessage = nil
+            } catch {
+                lastErrorMessage = "耳机切换恢复收音失败：\(error.localizedDescription)"
             }
         }
     }
@@ -204,7 +388,21 @@ public final class AudioEngineManager {
             engine.stop()
         }
 
+        if let obs = engineConfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+            engineConfigObserver = nil
+        }
         engine = AVAudioEngine()
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, !self.isConfiguringSession else { return }
+                self.scheduleRouteRecovery()
+            }
+        }
         accompanimentPlayer = AVAudioPlayerNode()
         vocalGuidePlayer = AVAudioPlayerNode()
         accompanimentTimePitch = AVAudioUnitTimePitch()
@@ -349,10 +547,13 @@ public final class AudioEngineManager {
         }
     }
 
-    private func bootLiveTunerGraph(sessionOptions: AVAudioSession.CategoryOptions) throws {
+    private func bootLiveTunerGraph(
+        reuseWriter: AtomicAudioFileWriter? = nil,
+        sessionOptions: AVAudioSession.CategoryOptions
+    ) throws {
         try configureAudioSession(forPlayback: false, sessionOptions: sessionOptions)
         rebuildFreshEngine(attachPlaybackNodes: false)
-        installMicrophoneTap(tempRecordingURL: liveTempRecordingURL)
+        installMicrophoneTap(tempRecordingURL: liveTempRecordingURL, reuseWriter: reuseWriter)
         engine.prepare()
         try engine.start()
     }
@@ -377,6 +578,8 @@ public final class AudioEngineManager {
             livePlaybackTime = nil
             liveRecordingDuration = 0.0
 
+            isConfiguringSession = true
+            defer { isConfiguringSession = false }
             do {
                 try bootLiveTunerGraph(sessionOptions: [.allowBluetoothA2DP, .defaultToSpeaker])
             } catch {
@@ -496,6 +699,7 @@ public final class AudioEngineManager {
         accFile: AVAudioFile,
         vocalFile: AVAudioFile?,
         tempRecordingURL: URL?,
+        reuseWriter: AtomicAudioFileWriter? = nil,
         sessionOptions: AVAudioSession.CategoryOptions
     ) throws {
         try configureAudioSession(forPlayback: true, sessionOptions: sessionOptions)
@@ -514,7 +718,7 @@ public final class AudioEngineManager {
         playbackMixer.outputVolume = 1.0
         engine.mainMixerNode.outputVolume = 1.0
 
-        installMicrophoneTap(tempRecordingURL: tempRecordingURL)
+        installMicrophoneTap(tempRecordingURL: tempRecordingURL, reuseWriter: reuseWriter)
         updateVolumes()
         updateTimePitchNodes()
 
@@ -545,6 +749,8 @@ public final class AudioEngineManager {
 
         do {
             let accFile = try AVAudioFile(forReading: accompanimentURL)
+            self.activeAccompanimentURL = accompanimentURL
+            self.activeVocalGuideURL = vocalGuideURL
             self.accompanimentFile = accFile
             self.songDuration = Double(accFile.length) / accFile.processingFormat.sampleRate
 
@@ -572,6 +778,7 @@ public final class AudioEngineManager {
             currentTakePlaybackRate = Double(playbackRate)
 
             totalCapturedSamples = 0
+            loopIterationCount = 1
             currentTime = clampedStart
             seekOffsetSec = clampedStart
             pausedAccumulatedSec = 0
@@ -581,6 +788,8 @@ public final class AudioEngineManager {
             onPitchFrameCallback = onFrame
 
             // 第 1 优先级：高保真立体声蓝牙 A2DP + 本机麦；若极少数蓝牙固件报 -10868 则自动无缝降级重试！
+            isConfiguringSession = true
+            defer { isConfiguringSession = false }
             do {
                 try bootSingAlongGraph(
                     accFile: accFile,
@@ -745,8 +954,12 @@ public final class AudioEngineManager {
     @discardableResult
     public func stop() -> [PitchFrame] {
         let wasLiveTuner = isRunning && !isPlayingSong
+        routeRecoveryTask?.cancel()
+        routeRecoveryTask = nil
         progressTimer?.invalidate()
         progressTimer = nil
+        activeAccompanimentURL = nil
+        activeVocalGuideURL = nil
 
         if hasInputTap {
             engine.inputNode.removeTap(onBus: 0)
@@ -851,19 +1064,46 @@ public final class AudioEngineManager {
         )
     }
 
+    /// 切换「正常跟唱 ↔ 扒唱精练」时彻底隔离并清空会话状态、音高轨与播放游标（绝不串进度或误触发打分）
+    public func resetForModeSwitch(toTime: Double = 0.0) {
+        _ = stop()
+        if let alt = altReviewAudioURL {
+            try? FileManager.default.removeItem(at: alt)
+        }
+        primaryReviewAudioURL = nil
+        altReviewAudioURL = nil
+        lastCompletedABFrames.removeAll(keepingCapacity: false)
+        lastCompletedABAudioURL = nil
+        livePitchHistory.removeAll(keepingCapacity: false)
+        recordedFrames.removeAll(keepingCapacity: false)
+        currentPitchFrame = PitchFrame(time: 0, frequency: 0, midi: 0, confidence: 0, rmsDb: -90, isVoiced: false)
+        ringBuffer.removeAll(keepingCapacity: true)
+        ringHead = 0
+        totalCapturedSamples = 0
+        loopIterationCount = 1
+        let clamped = max(0.0, songDuration > 0 ? min(songDuration, toTime) : toTime)
+        currentTime = clamped
+        seekOffsetSec = clamped
+        lastFrameTimestamp = clamped - 0.01
+    }
+
     public func clearPitchHistory() {
         deleteLiveTempRecording()
         livePitchHistory.removeAll(keepingCapacity: false)
         recordedFrames.removeAll(keepingCapacity: false)
     }
 
-    private func installMicrophoneTap(tempRecordingURL: URL?) {
+    private func installMicrophoneTap(tempRecordingURL: URL?, reuseWriter: AtomicAudioFileWriter? = nil) {
         let inputNode = engine.inputNode
         let sessionRate = AVAudioSession.sharedInstance().sampleRate
         let fallbackRate = sessionRate > 8000 ? sessionRate : 48_000
 
-        tempReviewWriter?.close()
-        tempReviewWriter = tempRecordingURL.map { AtomicAudioFileWriter(url: $0) }
+        if let existing = reuseWriter {
+            tempReviewWriter = existing
+        } else {
+            tempReviewWriter?.close()
+            tempReviewWriter = tempRecordingURL.map { AtomicAudioFileWriter(url: $0) }
+        }
         let writer = tempReviewWriter
         let pauseState = pauseFlag
         let sessionLatency = AVAudioSession.sharedInstance().inputLatency
@@ -1081,11 +1321,13 @@ private final class AtomicPauseFlag: @unchecked Sendable {
     }
 }
 
-/// 按首帧真实硬件 PCM 格式懒创建临时 AAC 干声文件（完美适配蓝牙 16kHz / 44.1kHz / 本机 48kHz，支持 A–B 遍间无锁感切换）
+/// 按首帧真实硬件 PCM 格式懒创建临时 AAC 干声文件（完美适配蓝牙 16kHz / 44.1kHz / 本机 48kHz，支持 A–B 遍间无感切换与耳机热插拔实时重采样续录）
 private final class AtomicAudioFileWriter: @unchecked Sendable {
     private let lock = NSLock()
     private var url: URL
     private var file: AVAudioFile?
+    private var converter: AVAudioConverter?
+    private var lastInputFormat: AVAudioFormat?
     private var failed = false
 
     init(url: URL) {
@@ -1096,6 +1338,8 @@ private final class AtomicAudioFileWriter: @unchecked Sendable {
     func rotate(to newURL: URL) {
         lock.lock()
         file = nil
+        converter = nil
+        lastInputFormat = nil
         url = newURL
         failed = false
         try? FileManager.default.removeItem(at: newURL)
@@ -1128,12 +1372,45 @@ private final class AtomicAudioFileWriter: @unchecked Sendable {
                 return
             }
         }
-        try? file?.write(from: buffer)
+        guard let targetFile = file else { return }
+        let targetFmt = targetFile.processingFormat
+        if buffer.format.sampleRate == targetFmt.sampleRate &&
+            buffer.format.channelCount == targetFmt.channelCount &&
+            buffer.format.commonFormat == targetFmt.commonFormat &&
+            buffer.format.isInterleaved == targetFmt.isInterleaved {
+            try? targetFile.write(from: buffer)
+            return
+        }
+        // 耳机热插拔若导致输入采样率/声道数变化（例如 48kHz 本机麦 -> 16kHz 蓝牙麦），自动实时转码续写不断录
+        if converter == nil || lastInputFormat != buffer.format {
+            converter = AVAudioConverter(from: buffer.format, to: targetFmt)
+            lastInputFormat = buffer.format
+        }
+        guard let conv = converter else { return }
+        let ratio = targetFmt.sampleRate / max(1.0, buffer.format.sampleRate)
+        let outCap = AVAudioFrameCount(max(64, ceil(Double(buffer.frameLength) * ratio) + 64))
+        guard let converted = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap) else { return }
+        var consumed = false
+        var err: NSError?
+        conv.convert(to: converted, error: &err) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        if err == nil && converted.frameLength > 0 {
+            try? targetFile.write(from: converted)
+        }
     }
 
     func close() {
         lock.lock()
         file = nil
+        converter = nil
+        lastInputFormat = nil
         lock.unlock()
     }
 }

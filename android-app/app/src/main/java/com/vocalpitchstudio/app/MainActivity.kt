@@ -54,7 +54,7 @@ import com.vocalpitchstudio.app.ui.VocalReportScreen
 import java.io.File
 
 class MainActivity : ComponentActivity() {
-    private val audioController by lazy { AudioEngineController(applicationContext.cacheDir) }
+    private val audioController by lazy { AudioEngineController(applicationContext.cacheDir, applicationContext) }
     private val libraryRepo by lazy { SongLibraryRepository(applicationContext) }
     private val liveRepo by lazy { LiveAnalysisRepository(applicationContext) }
 
@@ -74,8 +74,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        audioController.stop()
-        audioController.deleteLiveTempRecording()
+        audioController.release()
     }
 }
 

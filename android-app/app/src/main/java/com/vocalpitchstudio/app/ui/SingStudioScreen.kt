@@ -179,9 +179,9 @@ fun SingStudioScreen(
         }
     }
 
-    fun lockCurrentPhraseForAB(autoSeek: Boolean = true) {
+    fun lockCurrentPhraseForAB(autoSeek: Boolean = true, anchorTime: Double = currentTime) {
         val phrases = analysis?.phrases.orEmpty()
-        val cur = currentTime
+        val cur = anchorTime
         if (phrases.isNotEmpty()) {
             val target = phrases.firstOrNull { cur in (it.startTime - 0.4)..(it.endTime + 0.4) }
                 ?: phrases.firstOrNull { it.startTime >= cur }
@@ -203,7 +203,105 @@ fun SingStudioScreen(
         }
     }
 
+    fun initDefaultABRange() {
+        val first = analysis?.phrases?.firstOrNull()
+        if (first != null) {
+            pointA = kotlin.math.max(0.0, first.startTime - 0.25)
+            pointB = kotlin.math.min(totalDur, kotlin.math.max(pointA + 2.0, first.endTime + 0.25))
+        } else {
+            pointA = 0.0
+            pointB = kotlin.math.min(totalDur, 8.0)
+        }
+    }
+
+    fun switchToNormalMode() {
+        if (!isStudyMode) return
+        // 彻底隔离扒唱与正常跟唱：先切状态并停止清空扒唱会话/音高轨/临时干声，归零到 0:00 绝不带入进度或误触发打分
+        isStudyMode = false
+        showPartialChoiceDialog = false
+        pendingSungRange = null
+        audio.clearABLoop()
+        audio.resetForModeSwitch(toTime = 0.0)
+        repo.deleteTemporaryReviewFile(tempReviewFile)
+        tempReviewFile = null
+        lastScoredPhrase = -1
+        liveRating = null
+        liveScore = 0.0
+        combo = 0
+        isDraggingProgress = false
+        dragProgressTime = 0.0
+
+        audio.setPlaybackRate(1.0f)
+        audio.setAccompanimentVolume(1.0f)
+        audio.setGuideVocalVolume(0f)
+    }
+
+    fun switchToStudyMode() {
+        if (isStudyMode) return
+        val hintTime = currentTime
+        if (hintTime > 0.2) {
+            lockCurrentPhraseForAB(autoSeek = false, anchorTime = hintTime)
+        } else {
+            initDefaultABRange()
+        }
+        isStudyMode = true
+        showPartialChoiceDialog = false
+        pendingSungRange = null
+        audio.resetForModeSwitch(toTime = pointA)
+        repo.deleteTemporaryReviewFile(tempReviewFile)
+        tempReviewFile = null
+        lastScoredPhrase = -1
+        liveRating = null
+        liveScore = 0.0
+        combo = 0
+        isDraggingProgress = false
+        dragProgressTime = pointA
+
+        applyStudyAudioPreset(studyAudioPreset)
+        if (kotlin.math.abs(playbackRate - 1.0f) < 0.02f) audio.setPlaybackRate(0.75f)
+        syncABToEngine(true)
+    }
+
+    fun launchSingAlong(forceFromStart: Boolean = false) {
+        onRequestMicAndRun {
+            lastScoredPhrase = -1
+            liveRating = null
+            liveScore = 0.0
+            combo = 0
+            isDraggingProgress = false
+            showPartialChoiceDialog = false
+            pendingSungRange = null
+            repo.deleteTemporaryReviewFile(tempReviewFile)
+            val tmp = repo.temporaryReviewFile(UUID.randomUUID().toString())
+            tempReviewFile = tmp
+            val startAt = when {
+                isStudyMode -> {
+                    syncABToEngine(true)
+                    pointA
+                }
+                !forceFromStart && currentTime > 0.5 && currentTime < totalDur - 2.0 -> currentTime
+                else -> 0.0
+            }
+            dragProgressTime = startAt
+            audio.startSingAlong(
+                accompanimentFile = repo.accompanimentFile(song.id),
+                vocalGuideFile = repo.vocalsFile(song.id),
+                tempReviewWavFile = tmp,
+                initialStartTime = startAt
+            )
+        }
+    }
+
     LaunchedEffect(song.id) {
+        audio.clearABLoop()
+        audio.resetForModeSwitch(toTime = 0.0)
+        audio.refreshAutoRoutingMode()
+        audio.setPitchShift(0f)
+        audio.setPlaybackRate(1.0f)
+        audio.setAccompanimentVolume(1.0f)
+        audio.setGuideVocalVolume(0f)
+        dragProgressTime = 0.0
+
         val cur = analysis
         if (cur != null && cur.analysisVersion < com.vocalpitchstudio.app.audio.SongSeparationService.CURRENT_ANALYSIS_VERSION) {
             repo.reanalyzeSongFromSeparatedStems(song)?.let { upgraded ->
@@ -213,11 +311,7 @@ fun SingStudioScreen(
     }
 
     LaunchedEffect(analysis) {
-        val first = analysis?.phrases?.firstOrNull()
-        if (first != null) {
-            pointA = kotlin.math.max(0.0, first.startTime - 0.25)
-            pointB = kotlin.math.min(totalDur, kotlin.math.max(pointA + 2.0, first.endTime + 0.25))
-        }
+        initDefaultABRange()
     }
 
     val lrcPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -289,9 +383,9 @@ fun SingStudioScreen(
         finishFullScore()
     }
 
-    LaunchedEffect(currentTime, isPaused, isStudyMode, isABLoopEnabled) {
+    LaunchedEffect(currentTime, isRunning, isPlayingSong, isPaused, isStudyMode, isABLoopEnabled) {
         if (!isDraggingProgress) dragProgressTime = currentTime
-        if (isPaused) return@LaunchedEffect
+        if (!isRunning || !isPlayingSong || isPaused) return@LaunchedEffect
         if (!isStudyMode) {
             val phrases = analysis?.phrases ?: return@LaunchedEffect
             val done = phrases.lastOrNull { it.endTime <= currentTime - 0.1 && it.index > lastScoredPhrase }
@@ -305,7 +399,7 @@ fun SingStudioScreen(
                 combo = if (rt == "Perfect" || rt == "Great" || rt == "Good") combo + 1 else 0
             }
         }
-        if (!isABLoopEnabled && isPlayingSong && songDuration > 1.0 && currentTime >= songDuration - 0.15) {
+        if (!isStudyMode && !isABLoopEnabled && songDuration > 1.0 && currentTime >= songDuration - 0.15) {
             finishFullScore()
         }
     }
@@ -418,13 +512,7 @@ fun SingStudioScreen(
                     .weight(1f)
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (!isStudyMode) KTVColors.AccentBrush else androidx.compose.ui.graphics.SolidColor(Color.Transparent))
-                    .clickable {
-                        isStudyMode = false
-                        audio.clearABLoop()
-                        audio.setPlaybackRate(1.0f)
-                        audio.setAccompanimentVolume(1.0f)
-                        audio.setGuideVocalVolume(0f)
-                    }
+                    .clickable { switchToNormalMode() }
                     .padding(vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -435,19 +523,7 @@ fun SingStudioScreen(
                     .weight(1f)
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (isStudyMode) KTVColors.AccentBrush else androidx.compose.ui.graphics.SolidColor(Color.Transparent))
-                    .clickable {
-                        isStudyMode = true
-                        lockCurrentPhraseForAB(autoSeek = false)
-                        applyStudyAudioPreset(studyAudioPreset)
-                        if (kotlin.math.abs(playbackRate - 1.0f) < 0.02f) audio.setPlaybackRate(0.75f)
-                        syncABToEngine(true)
-                        if (isPlayingSong) {
-                            performSeek(pointA, resetAudioTake = true)
-                        } else {
-                            dragProgressTime = pointA
-                            audio.seekSingAlong(pointA, resetAudioTake = false)
-                        }
-                    }
+                    .clickable { switchToStudyMode() }
                     .padding(vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -865,38 +941,15 @@ fun SingStudioScreen(
             }
         }
 
-        // 6. 底部主操作按钮（开始 / ⏸暂停继续 + ✨分析 A-B 段或完成打分）
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        // 6. 底部主操作按钮（开始 / ↺重唱 + ⏸暂停继续 + ✨分析 A-B 段或完成打分）
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (!isRunning) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
                         .background(KTVColors.AccentBrush)
-                        .clickable {
-                            onRequestMicAndRun {
-                                lastScoredPhrase = -1
-                                liveRating = null
-                                combo = 0
-                                repo.deleteTemporaryReviewFile(tempReviewFile)
-                                val tmp = repo.temporaryReviewFile(UUID.randomUUID().toString())
-                                tempReviewFile = tmp
-                                val startAt = when {
-                                    isStudyMode -> {
-                                        syncABToEngine(true)
-                                        pointA
-                                    }
-                                    currentTime > 0.5 && currentTime < totalDur - 2.0 -> currentTime
-                                    else -> 0.0
-                                }
-                                audio.startSingAlong(
-                                    accompanimentFile = repo.accompanimentFile(song.id),
-                                    vocalGuideFile = repo.vocalsFile(song.id),
-                                    tempReviewWavFile = tmp,
-                                    initialStartTime = startAt
-                                )
-                            }
-                        }
+                        .clickable { launchSingAlong(forceFromStart = false) }
                         .padding(vertical = 14.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -908,10 +961,23 @@ fun SingStudioScreen(
                     )
                 }
             } else {
+                Box(
+                    modifier = Modifier
+                        .weight(0.68f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(KTVColors.NeonCyan.copy(alpha = 0.18f))
+                        .border(1.2.dp, KTVColors.NeonCyan.copy(alpha = 0.75f), RoundedCornerShape(16.dp))
+                        .clickable { launchSingAlong(forceFromStart = true) }
+                        .padding(vertical = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("↺ 重唱", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = KTVColors.NeonCyan, maxLines = 1)
+                }
+
                 val pauseColor = if (isPaused) KTVColors.NeonGreen else KTVColors.NeonAmber
                 Box(
                     modifier = Modifier
-                        .weight(0.85f)
+                        .weight(0.76f)
                         .clip(RoundedCornerShape(16.dp))
                         .background(pauseColor.copy(alpha = 0.22f))
                         .border(1.2.dp, pauseColor, RoundedCornerShape(16.dp))
@@ -921,12 +987,12 @@ fun SingStudioScreen(
                         .padding(vertical = 14.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(if (isPaused) "▶ 继续" else "⏸ 暂停", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = pauseColor)
+                    Text(if (isPaused) "▶ 继续" else "⏸ 暂停", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = pauseColor, maxLines = 1)
                 }
 
                 Box(
                     modifier = Modifier
-                        .weight(1.25f)
+                        .weight(1.22f)
                         .clip(RoundedCornerShape(16.dp))
                         .background(KTVColors.AccentBrush)
                         .clickable { handleFinishTap() }
@@ -935,9 +1001,10 @@ fun SingStudioScreen(
                 ) {
                     Text(
                         if (isStudyMode) "✨ 分析 A-B 段" else "✨ 完成打分",
-                        fontSize = 15.sp,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = Color.White,
+                        maxLines = 1
                     )
                 }
             }
@@ -1132,6 +1199,17 @@ fun SingStudioScreen(
                     )
                     Text(fmtSec(totalDur), fontSize = 11.sp, color = KTVColors.TextSecondary)
                     if (isRunning) {
+                        Text(
+                            "↺ 重唱",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KTVColors.NeonCyan,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(KTVColors.NeonCyan.copy(alpha = 0.20f))
+                                .clickable { launchSingAlong(forceFromStart = true) }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
                         Text(
                             if (isPaused) "▶ 继续" else "⏸ 暂停",
                             fontSize = 12.sp,

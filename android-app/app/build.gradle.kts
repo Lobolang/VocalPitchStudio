@@ -12,8 +12,8 @@ android {
         applicationId = "com.vocalpitchstudio.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 35
-        versionName = "2.4.9"
+        versionCode = 36
+        versionName = "2.5.0"
 
         ndk {
             // 仅保留现代 64 位安卓手机架构，剔除 x86/x86_64 模拟器与老旧 32 位原生库（立省 ~52MB）

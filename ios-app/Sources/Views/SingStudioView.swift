@@ -144,6 +144,8 @@ struct SingStudioView: View {
                 analysis = library.loadAnalysis(for: song.id)
                 cueSheet = VocalCueAnalyzer.analyze(reference: analysis)
                 lyrics = library.loadLyrics(for: song.id)
+                audio.clearABLoop()
+                audio.resetForModeSwitch(toTime: 0.0)
                 audio.refreshAutoRoutingMode()
                 audio.pitchShiftSemitones = 0
                 audio.playbackRate = 1.0
@@ -151,8 +153,8 @@ struct SingStudioView: View {
                 audio.isGuideVocalEnabled = false
                 audio.accompanimentVolume = 1.0
                 audio.guideVocalVolume = 0.65
-                audio.clearABLoop()
                 audio.updateVolumes()
+                sliderTime = 0.0
                 initDefaultABRange()
 
                 // 旧版导入的歌曲自动用已分离的 AI 音轨在 1.5s 内静默升级为 v2.1 AI-VAD + 多段转音精修谱！
@@ -185,11 +187,11 @@ struct SingStudioView: View {
                 if !isDraggingSlider {
                     sliderTime = newTime
                 }
-                guard !audio.isPaused else { return }
+                guard audio.isRunning && audio.isPlayingSong && !audio.isPaused else { return }
                 if !isStudyMode {
                     checkPhraseCompletion(at: newTime)
                 }
-                if !audio.isABLoopEnabled && audio.isPlayingSong && audio.songDuration > 1.0 && newTime >= audio.songDuration - 0.15 {
+                if !isStudyMode && !audio.isABLoopEnabled && audio.songDuration > 1.0 && newTime >= audio.songDuration - 0.15 {
                     finishAndGenerateFullReport()
                 }
             }
@@ -762,8 +764,22 @@ struct SingStudioView: View {
     }
 
     private func switchToNormalMode() {
+        guard isStudyMode else { return }
+        // 彻底隔离扒唱与正常跟唱：先切标记并停止/清空扒唱会话、音高轨与临时干声，归零到 0:00 绝不带入扒唱进度或误触发打分
         isStudyMode = false
+        showPartialChoiceAlert = false
+        pendingSungRange = nil
         audio.clearABLoop()
+        audio.resetForModeSwitch(toTime: 0.0)
+        library.deleteTemporaryReviewFile(at: tempReviewAudioURL)
+        tempReviewAudioURL = nil
+        lastScoredPhraseIndex = -1
+        livePhraseRating = nil
+        livePhraseScore = 0
+        comboCount = 0
+        isDraggingSlider = false
+        sliderTime = 0.0
+
         audio.playbackRate = 1.0
         audio.isAccompanimentEnabled = true
         audio.accompanimentVolume = 1.0
@@ -772,19 +788,32 @@ struct SingStudioView: View {
     }
 
     private func switchToStudyMode() {
+        guard !isStudyMode else { return }
+        // 切入扒唱精练前先按当前游标锁定目标句，再彻底隔离并清空正常跟唱会话与音高轨
+        let hintTime = audio.currentTime
+        if hintTime > 0.2 {
+            lockCurrentPhraseForAB(autoSeek: false, anchorTime: hintTime)
+        } else {
+            initDefaultABRange()
+        }
         isStudyMode = true
-        lockCurrentPhraseForAB(autoSeek: false)
+        showPartialChoiceAlert = false
+        pendingSungRange = nil
+        audio.resetForModeSwitch(toTime: pointA)
+        library.deleteTemporaryReviewFile(at: tempReviewAudioURL)
+        tempReviewAudioURL = nil
+        lastScoredPhraseIndex = -1
+        livePhraseRating = nil
+        livePhraseScore = 0
+        comboCount = 0
+        isDraggingSlider = false
+        sliderTime = pointA
+
         applyStudyAudioPreset(studyAudioPreset)
         if abs(audio.playbackRate - 1.0) < 0.02 {
             audio.playbackRate = 0.75
         }
         syncABLoopToEngine()
-        if !audio.isPlayingSong {
-            sliderTime = pointA
-            audio.currentTime = pointA
-        } else {
-            performSeek(to: pointA, resetAudioTake: true)
-        }
     }
 
     private func applyStudyAudioPreset(_ preset: String) {
@@ -807,9 +836,9 @@ struct SingStudioView: View {
         audio.updateVolumes()
     }
 
-    private func lockCurrentPhraseForAB(autoSeek: Bool = true) {
+    private func lockCurrentPhraseForAB(autoSeek: Bool = true, anchorTime: Double? = nil) {
         let totalDur = max(2.0, audio.songDuration > 0 ? audio.songDuration : song.duration)
-        let cur = audio.currentTime
+        let cur = anchorTime ?? audio.currentTime
         if let phrases = analysis?.phrases, !phrases.isEmpty {
             let target = phrases.first(where: { cur >= $0.startTime - 0.4 && cur <= $0.endTime + 0.4 })
                 ?? phrases.first(where: { $0.startTime >= cur })
@@ -988,6 +1017,28 @@ struct SingStudioView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
             } else {
+                // 唱一半可一键原位重唱（无需退出重进，保留当前升降调/音量/A-B区间）
+                Button {
+                    restartSinging()
+                } label: {
+                    Label("重唱", systemImage: "arrow.counterclockwise")
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(KTVTheme.neonCyan.opacity(0.18))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .stroke(KTVTheme.neonCyan.opacity(0.75), lineWidth: 1.2)
+                                )
+                        )
+                        .foregroundStyle(KTVTheme.neonCyan)
+                }
+                .frame(maxWidth: 88)
+
                 // 唱一半可随时暂停 / 继续
                 Button {
                     if audio.isPaused {
@@ -997,7 +1048,9 @@ struct SingStudioView: View {
                     }
                 } label: {
                     Label(audio.isPaused ? "继续" : "暂停", systemImage: audio.isPaused ? "play.fill" : "pause.fill")
-                        .font(.headline)
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                         .background(
@@ -1010,14 +1063,16 @@ struct SingStudioView: View {
                         )
                         .foregroundStyle(audio.isPaused ? KTVTheme.neonGreen : KTVTheme.neonAmber)
                 }
-                .frame(maxWidth: 130)
+                .frame(maxWidth: 96)
 
                 // 完成并生成 6 维唱功报告（扒唱模式直接单独分析 A-B 段；正常模式未唱完可自选仅分析已唱段落）
                 Button {
                     handleFinishButtonTap()
                 } label: {
                     Label(isStudyMode ? "分析 A-B 段" : "完成打分", systemImage: "sparkles")
-                        .font(.headline)
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                         .background(KTVTheme.accentGradient)
@@ -1028,10 +1083,14 @@ struct SingStudioView: View {
         }
     }
 
-    private func startSinging() {
+    private func startSinging(forceFromStart: Bool = false) {
         lastScoredPhraseIndex = -1
         livePhraseRating = nil
+        livePhraseScore = 0
         comboCount = 0
+        isDraggingSlider = false
+        showPartialChoiceAlert = false
+        pendingSungRange = nil
 
         // 清理旧临时缓存并准备本次临时复盘干声路径
         library.deleteTemporaryReviewFile(at: tempReviewAudioURL)
@@ -1045,11 +1104,13 @@ struct SingStudioView: View {
         if isStudyMode {
             startAt = pointA
             syncABLoopToEngine()
-        } else if audio.currentTime > 0.5 && audio.currentTime < totalDur - 2.0 {
+            audio.loopIterationCount = 1
+        } else if !forceFromStart && audio.currentTime > 0.5 && audio.currentTime < totalDur - 2.0 {
             startAt = audio.currentTime
         } else {
             startAt = 0.0
         }
+        sliderTime = startAt
 
         Task {
             await audio.startSingAlong(
@@ -1059,6 +1120,10 @@ struct SingStudioView: View {
                 initialStartTime: startAt
             )
         }
+    }
+
+    private func restartSinging() {
+        startSinging(forceFromStart: true)
     }
 
     private func beginKtvScrub() {

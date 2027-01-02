@@ -1,13 +1,20 @@
 package com.vocalpitchstudio.app.audio
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.PlaybackParams
 import android.media.audiofx.AcousticEchoCanceler
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.vocalpitchstudio.app.model.PitchFrame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,12 +53,14 @@ private class AtomicWavPassWriter(private val sampleRate: Int) {
     private var raf: RandomAccessFile? = null
     private var writtenBytes: Int = 0
     private var currentFile: File? = null
+    private var generation: Long = 0L
 
     @Synchronized
-    fun open(file: File?) {
+    fun open(file: File?): Long {
         closeInternal()
+        generation++
         currentFile = file
-        if (file == null) return
+        if (file == null) return generation
         runCatching {
             file.delete()
             val r = RandomAccessFile(file, "rw")
@@ -61,10 +70,12 @@ private class AtomicWavPassWriter(private val sampleRate: Int) {
         }.onFailure {
             raf = null
         }
+        return generation
     }
 
     @Synchronized
-    fun writeShorts(buf: ShortArray, count: Int) {
+    fun writeShorts(buf: ShortArray, count: Int, ownerGen: Long? = null) {
+        if (ownerGen != null && ownerGen != generation) return
         val r = raf ?: return
         val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until count) bb.putShort(buf[i])
@@ -75,10 +86,12 @@ private class AtomicWavPassWriter(private val sampleRate: Int) {
     }
 
     @Synchronized
-    fun writtenByteCount(): Int = writtenBytes
+    fun writtenByteCount(ownerGen: Long? = null): Int =
+        if (ownerGen != null && ownerGen != generation) 0 else writtenBytes
 
     @Synchronized
-    fun close() {
+    fun close(ownerGen: Long? = null) {
+        if (ownerGen != null && ownerGen != generation) return
         closeInternal()
     }
 
@@ -98,8 +111,19 @@ private class AtomicWavPassWriter(private val sampleRate: Int) {
  * - 练声仪模式：写入 cacheDir 临时文件供「当次即时回放」，同步驱动黄色播放头；清空/新录/退出即自动物理删除，绝不永久保存
  * - KTV 跟唱模式：IO 线程安全起播防止卡顿、USAGE_MEDIA 大音量通道、仅变速/变调时应用 PlaybackParams 防止进度条卡死
  */
-class AudioEngineController(private val cacheDir: File? = null) {
+class AudioEngineController(
+    private val cacheDir: File? = null,
+    appContext: Context? = null
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val audioManager: AudioManager? =
+        appContext?.applicationContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val playerLock = Any()
+    private val routeVersion = AtomicInteger(0)
+    private var routeRecoveryJob: Job? = null
+    @Volatile private var activeAccFile: File? = null
+    @Volatile private var activeVocalFile: File? = null
+    @Volatile private var deviceCallbackRegistered = false
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -211,6 +235,141 @@ class AudioEngineController(private val cacheDir: File? = null) {
     private val liveTempWavFile: File?
         get() = cacheDir?.let { File(it, "vps_live_tuner_session.wav") }
 
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (addedDevices.any { isHeadphoneOutputDevice(it) }) {
+                onHeadphoneRouteChanged()
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (removedDevices.any { isHeadphoneOutputDevice(it) }) {
+                onHeadphoneRouteChanged()
+            }
+        }
+    }
+
+    init {
+        refreshAutoRoutingMode()
+        audioManager?.let { am ->
+            runCatching {
+                am.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper()))
+                deviceCallbackRegistered = true
+            }
+        }
+    }
+
+    fun release() {
+        stop()
+        deleteLiveTempRecording()
+        if (deviceCallbackRegistered) {
+            runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            deviceCallbackRegistered = false
+        }
+    }
+
+    private fun isHeadphoneOutputDevice(info: AudioDeviceInfo): Boolean {
+        if (!info.isSink) return false
+        val t = info.type
+        if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            t == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            t == AudioDeviceInfo.TYPE_USB_DEVICE
+        ) return true
+        if (Build.VERSION.SDK_INT >= 28 && t == AudioDeviceInfo.TYPE_HEARING_AID) return true
+        if (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET) return true
+        return false
+    }
+
+    fun refreshAutoRoutingMode() {
+        val am = audioManager ?: return
+        val hasHeadphones = runCatching {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { isHeadphoneOutputDevice(it) }
+        }.getOrDefault(false)
+        _routingMode.value = if (hasHeadphones) AndroidRoutingMode.HEADPHONE else AndroidRoutingMode.SPEAKER_AEC
+    }
+
+    /** 演唱/练声中途热插拔有线/蓝牙耳机时自动切换路由并恢复双轨播放与麦克风采集（不断音、不丢进度） */
+    private fun onHeadphoneRouteChanged() {
+        refreshAutoRoutingMode()
+        routeVersion.incrementAndGet()
+        if (!_isPlayingSong.value) return
+
+        routeRecoveryJob?.cancel()
+        routeRecoveryJob = scope.launch(Dispatchers.IO) {
+            delay(360L)
+            if (!_isPlayingSong.value) return@launch
+            recoverSingAlongPlaybackAfterRouteChange()
+        }
+    }
+
+    private fun recoverSingAlongPlaybackAfterRouteChange() {
+        val accFile = activeAccFile ?: return
+        if (!accFile.exists()) return
+        val vocFile = activeVocalFile?.takeIf { it.exists() }
+        val resumeSec = _currentTime.value.coerceIn(0.0, max(0.0, _songDuration.value - 0.15))
+        val wasPaused = pausedFlag.get()
+
+        synchronized(playerLock) {
+            if (!_isPlayingSong.value) return
+            runCatching { audioManager?.mode = AudioManager.MODE_NORMAL }
+            runCatching { accPlayer?.stop(); accPlayer?.release() }
+            runCatching { vocalPlayer?.stop(); vocalPlayer?.release() }
+            accPlayer = null
+            vocalPlayer = null
+            hasAppliedCustomPlaybackParams = false
+
+            runCatching {
+                val acc = MediaPlayer().apply {
+                    setAudioAttributes(mediaAttributes())
+                    setDataSource(accFile.absolutePath)
+                    prepare()
+                }
+                val voc = vocFile?.let { vf ->
+                    MediaPlayer().apply {
+                        setAudioAttributes(mediaAttributes())
+                        setDataSource(vf.absolutePath)
+                        prepare()
+                    }
+                }
+                val targetMs = (resumeSec * 1000.0).toInt().coerceIn(0, max(0, acc.duration - 100))
+                if (targetMs > 50) {
+                    runCatching { acc.seekTo(targetMs) }
+                    runCatching { voc?.seekTo(targetMs) }
+                }
+                accPlayer = acc
+                vocalPlayer = voc
+                applyVolumes()
+                if (!wasPaused) {
+                    acc.start()
+                    voc?.start()
+                    applyPlaybackParams()
+                }
+                seekGeneration.incrementAndGet()
+            }
+        }
+    }
+
+    /** 切换「正常跟唱 ↔ 扒唱精练」时彻底隔离清空状态、音高轨与播放游标（绝不带入旧进度或误触发打分） */
+    fun resetForModeSwitch(toTime: Double = 0.0) {
+        stop()
+        runCatching { altReviewWavFile?.delete() }
+        primaryReviewWavFile = null
+        altReviewWavFile = null
+        synchronized(abTakeLock) {
+            lastCompletedABFrames = emptyList()
+            lastCompletedABAudioFile = null
+        }
+        synchronized(capturedFrames) { capturedFrames.clear() }
+        _pitchHistory.value = emptyList()
+        _currentFrame.value = PitchFrame(0.0, 0.0, 0.0, 0.0, -90.0, false)
+        _loopIterationCount.value = 1
+        val dur = _songDuration.value
+        _currentTime.value = if (dur > 0) toTime.coerceIn(0.0, dur) else toTime.coerceAtLeast(0.0)
+    }
+
     private fun mediaAttributes(): AudioAttributes =
         AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -298,8 +457,10 @@ class AudioEngineController(private val cacheDir: File? = null) {
     private fun applyVolumes() {
         val accVol = if (_isAccompanimentEnabled.value) _accompanimentVolume.value else 0f
         val vocVol = if (_isGuideVocalEnabled.value) _guideVocalVolume.value else 0f
-        runCatching { accPlayer?.setVolume(accVol, accVol) }
-        runCatching { vocalPlayer?.setVolume(vocVol, vocVol) }
+        synchronized(playerLock) {
+            runCatching { accPlayer?.setVolume(accVol, accVol) }
+            runCatching { vocalPlayer?.setVolume(vocVol, vocVol) }
+        }
     }
 
     private fun applyPlaybackParams() {
@@ -307,11 +468,13 @@ class AudioEngineController(private val cacheDir: File? = null) {
         if (!needParams && !hasAppliedCustomPlaybackParams) return
         val pitchFactor = 2.0.pow(_pitchShiftSemitones.value / 12.0).toFloat().coerceIn(0.5f, 2.0f)
         val speedFactor = _playbackRate.value.coerceIn(0.5f, 2.0f)
-        listOfNotNull(accPlayer, vocalPlayer).forEach { mp ->
-            runCatching {
-                if (mp.isPlaying) {
-                    mp.playbackParams = PlaybackParams().setPitch(pitchFactor).setSpeed(speedFactor)
-                    hasAppliedCustomPlaybackParams = needParams
+        synchronized(playerLock) {
+            listOfNotNull(accPlayer, vocalPlayer).forEach { mp ->
+                runCatching {
+                    if (mp.isPlaying) {
+                        mp.playbackParams = PlaybackParams().setPitch(pitchFactor).setSpeed(speedFactor)
+                        hasAppliedCustomPlaybackParams = needParams
+                    }
                 }
             }
         }
@@ -325,6 +488,7 @@ class AudioEngineController(private val cacheDir: File? = null) {
         _errorMessage.value = null
         pausedFlag.set(false)
         _isPaused.value = false
+        _loopIterationCount.value = 1
         _hasLiveRecording.value = false
         _isRunning.value = true
         _isPlayingSong.value = false
@@ -444,9 +608,14 @@ class AudioEngineController(private val cacheDir: File? = null) {
         _errorMessage.value = null
         pausedFlag.set(false)
         _isPaused.value = false
+        _loopIterationCount.value = 1
 
         startJob = scope.launch(Dispatchers.IO) {
             try {
+                refreshAutoRoutingMode()
+                runCatching { audioManager?.mode = AudioManager.MODE_NORMAL }
+                activeAccFile = accompanimentFile
+                activeVocalFile = vocalGuideFile?.takeIf { it.exists() }
                 val acc = MediaPlayer().apply {
                     setAudioAttributes(mediaAttributes())
                     setDataSource(accompanimentFile.absolutePath)
@@ -462,9 +631,11 @@ class AudioEngineController(private val cacheDir: File? = null) {
                     null
                 }
 
-                accPlayer = acc
-                vocalPlayer = voc
-                hasAppliedCustomPlaybackParams = false
+                synchronized(playerLock) {
+                    accPlayer = acc
+                    vocalPlayer = voc
+                    hasAppliedCustomPlaybackParams = false
+                }
                 val dur = acc.duration / 1000.0
                 _songDuration.value = dur
                 val clampedStart = initialStartTime.coerceIn(0.0, max(0.0, dur - 0.25))
@@ -483,13 +654,17 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
                 if (clampedStart > 0.05) {
                     val startMs = (clampedStart * 1000.0).toInt()
-                    runCatching { acc.seekTo(startMs) }
-                    runCatching { voc?.seekTo(startMs) }
+                    synchronized(playerLock) {
+                        runCatching { acc.seekTo(startMs) }
+                        runCatching { voc?.seekTo(startMs) }
+                    }
                 }
 
                 applyVolumes()
-                acc.start()
-                voc?.start()
+                synchronized(playerLock) {
+                    acc.start()
+                    voc?.start()
+                }
                 applyPlaybackParams()
 
                 _isRunning.value = true
@@ -500,22 +675,25 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 timerJob = scope.launch {
                     while (isActive && _isPlayingSong.value) {
                         if (!pausedFlag.get()) {
-                            val posMs = runCatching { accPlayer?.currentPosition ?: -1 }.getOrDefault(-1)
-                            val t = if (posMs >= 0) {
-                                posMs / 1000.0
-                            } else {
-                                clampedStart + min((System.currentTimeMillis() - wallStart) / 1000.0, 0.25)
+                            val posMs = synchronized(playerLock) {
+                                runCatching { accPlayer?.currentPosition ?: -1 }.getOrDefault(-1)
                             }
-                            val clampedT = t.coerceIn(0.0, _songDuration.value)
-                            _currentTime.value = clampedT
+                            if (posMs >= 0) {
+                                val clampedT = (posMs / 1000.0).coerceIn(0.0, _songDuration.value)
+                                _currentTime.value = clampedT
 
-                            // v2.0 扒唱 A–B 区间自动无缝循环回跳（v2.4.2 同步保存本遍完整帧与双缓冲干声）
-                            val b = _loopPointB.value
-                            val a = _loopPointA.value
-                            if (_isABLoopEnabled.value && b > a + 0.6 && clampedT >= b - 0.04) {
-                                captureCompletedABPassAndRotateAudio(a, b)
-                                _loopIterationCount.value = _loopIterationCount.value + 1
-                                seekSingAlong(a, resetAudioTake = false)
+                                // v2.0 扒唱 A–B 区间自动无缝循环回跳（v2.4.2 同步保存本遍完整帧与双缓冲干声）
+                                val b = _loopPointB.value
+                                val a = _loopPointA.value
+                                if (_isABLoopEnabled.value && b > a + 0.6 && clampedT >= b - 0.04) {
+                                    captureCompletedABPassAndRotateAudio(a, b)
+                                    _loopIterationCount.value = _loopIterationCount.value + 1
+                                    seekSingAlong(a, resetAudioTake = false)
+                                }
+                            } else if (_currentTime.value <= 0.01) {
+                                val fallbackT = (clampedStart + min((System.currentTimeMillis() - wallStart) / 1000.0, 0.25))
+                                    .coerceIn(0.0, _songDuration.value)
+                                _currentTime.value = fallbackT
                             }
                         }
                         delay(16L)
@@ -553,16 +731,20 @@ class AudioEngineController(private val cacheDir: File? = null) {
         if (!_isPlayingSong.value || _isPaused.value) return
         pausedFlag.set(true)
         _isPaused.value = true
-        runCatching { accPlayer?.pause() }
-        runCatching { vocalPlayer?.pause() }
+        synchronized(playerLock) {
+            runCatching { accPlayer?.pause() }
+            runCatching { vocalPlayer?.pause() }
+        }
     }
 
     fun resumeSingAlong() {
         if (!_isPlayingSong.value || !_isPaused.value) return
         pausedFlag.set(false)
         _isPaused.value = false
-        runCatching { accPlayer?.start() }
-        runCatching { vocalPlayer?.start() }
+        synchronized(playerLock) {
+            runCatching { accPlayer?.start() }
+            runCatching { vocalPlayer?.start() }
+        }
         applyVolumes()
         applyPlaybackParams()
     }
@@ -580,8 +762,10 @@ class AudioEngineController(private val cacheDir: File? = null) {
             currentTakePlaybackRate = _playbackRate.value.toDouble()
         }
 
-        runCatching { accPlayer?.seekTo(targetMs) }
-        runCatching { vocalPlayer?.seekTo(targetMs) }
+        synchronized(playerLock) {
+            runCatching { accPlayer?.seekTo(targetMs) }
+            runCatching { vocalPlayer?.seekTo(targetMs) }
+        }
         _currentTime.value = clamped
 
         if (clamped < prevTime) {
@@ -643,15 +827,21 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
         startJob?.cancel()
         startJob = null
+        routeRecoveryJob?.cancel()
+        routeRecoveryJob = null
         recordJob?.cancel()
         recordJob = null
         timerJob?.cancel()
         timerJob = null
+        activeAccFile = null
+        activeVocalFile = null
 
-        runCatching { accPlayer?.stop(); accPlayer?.release() }
-        runCatching { vocalPlayer?.stop(); vocalPlayer?.release() }
-        accPlayer = null
-        vocalPlayer = null
+        synchronized(playerLock) {
+            runCatching { accPlayer?.stop(); accPlayer?.release() }
+            runCatching { vocalPlayer?.stop(); vocalPlayer?.release() }
+            accPlayer = null
+            vocalPlayer = null
+        }
         wavPassWriter.close()
 
         if (wasLive) {
@@ -683,23 +873,29 @@ class AudioEngineController(private val cacheDir: File? = null) {
             // v1.9 彻底避开通话级 VOICE_COMMUNICATION / 硬件降噪（通话降噪会把唱稳的长音与准音误判为噪音直接静音！）
             val audioSource = MediaRecorder.AudioSource.MIC
 
-            val recorder = try {
-                AudioRecord(
-                    audioSource,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufSize
-                )
-            } catch (e: Exception) {
-                _errorMessage.value = "无法打开麦克风：${e.message}"
+            fun openFreshRecorder(): AudioRecord? {
+                return try {
+                    AudioRecord(
+                        audioSource,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize
+                    ).also { it.startRecording() }
+                } catch (e: Exception) {
+                    null
+                }
+            }
+
+            var recorder: AudioRecord = openFreshRecorder() ?: run {
+                _errorMessage.value = "无法打开麦克风，请检查系统录音权限"
                 _isRunning.value = false
                 return@launch
             }
 
             val aec: AcousticEchoCanceler? = null
 
-            wavPassWriter.open(tempWavFile)
+            val myWriterGen = wavPassWriter.open(tempWavFile)
 
             fun buildAdaptiveTracker(): RealtimePitchTracker {
                 val outVol = if (_isPlayingSong.value) {
@@ -726,6 +922,8 @@ class AudioEngineController(private val cacheDir: File? = null) {
 
             var tracker = buildAdaptiveTracker()
             var lastVolSig = -1
+            var localRouteVer = routeVersion.get()
+            var badReadStreak = 0
             val readShortBuf = ShortArray(512)
             val ring = FloatArray(frameSize * 4)
             var ringCount = 0
@@ -737,10 +935,35 @@ class AudioEngineController(private val cacheDir: File? = null) {
             var lastUiEmitMs = 0L
 
             try {
-                recorder.startRecording()
                 while (isActive && _isRunning.value) {
+                    // 耳机热插拔或采集句柄失效时无感重建 AudioRecord，继续写入同一份干声与音高轨
+                    val curRouteVer = routeVersion.get()
+                    if (curRouteVer != localRouteVer || badReadStreak >= 8) {
+                        localRouteVer = curRouteVer
+                        badReadStreak = 0
+                        runCatching { recorder.stop() }
+                        runCatching { recorder.release() }
+                        delay(120L)
+                        if (!isActive || !_isRunning.value) break
+                        val rebuilt = openFreshRecorder()
+                        if (rebuilt != null) {
+                            recorder = rebuilt
+                            tracker = buildAdaptiveTracker()
+                            ringCount = 0
+                            lastTs = if (_isPlayingSong.value) _currentTime.value - 0.01 else lastTs
+                        } else {
+                            delay(200L)
+                            continue
+                        }
+                    }
+
                     val read = recorder.read(readShortBuf, 0, readShortBuf.size)
-                    if (read <= 0) continue
+                    if (read <= 0) {
+                        badReadStreak++
+                        delay(15L)
+                        continue
+                    }
+                    badReadStreak = 0
                     if (pausedFlag.get()) continue
 
                     val curSeekGen = seekGeneration.get()
@@ -800,8 +1023,8 @@ class AudioEngineController(private val cacheDir: File? = null) {
                 runCatching { recorder.stop() }
                 runCatching { recorder.release() }
                 runCatching { aec?.release() }
-                val writtenBytes = wavPassWriter.writtenByteCount()
-                wavPassWriter.close()
+                val writtenBytes = wavPassWriter.writtenByteCount(myWriterGen)
+                wavPassWriter.close(myWriterGen)
                 if (tempWavFile != null && tempWavFile == liveTempWavFile && writtenBytes > 0) {
                     _hasLiveRecording.value = true
                     _liveRecordingDuration.value = max(writtenBytes.toDouble() / (sampleRate * 2.0), _pitchHistory.value.lastOrNull()?.time ?: 0.0)
