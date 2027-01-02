@@ -12,8 +12,13 @@ android {
         applicationId = "com.vocalpitchstudio.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 34
-        versionName = "2.4.8"
+        versionCode = 35
+        versionName = "2.4.9"
+
+        ndk {
+            // 仅保留现代 64 位安卓手机架构，剔除 x86/x86_64 模拟器与老旧 32 位原生库（立省 ~52MB）
+            abiFilters += "arm64-v8a"
+        }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -42,6 +47,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // 对 libonnxruntime.so 启用 DEFLATE 压缩，再省 ~11MB 安装包下载体积
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -57,9 +66,7 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.jflac:jflac-codec:1.5.2")

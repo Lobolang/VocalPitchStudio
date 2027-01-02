@@ -14,17 +14,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Assessment
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.ui.res.painterResource
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -195,28 +191,28 @@ private fun VocalAssistantApp(
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.GraphicEq, contentDescription = "练声仪") },
+                    icon = { Icon(painterResource(R.drawable.ic_tab_tuner), contentDescription = "练声仪") },
                     label = { Text("练声仪") },
                     colors = itemColors
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.Mic, contentDescription = "曲库K歌") },
+                    icon = { Icon(painterResource(R.drawable.ic_tab_mic), contentDescription = "曲库K歌") },
                     label = { Text("曲库K歌") },
                     colors = itemColors
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Assessment, contentDescription = "唱功报告") },
+                    icon = { Icon(painterResource(R.drawable.ic_tab_report), contentDescription = "唱功报告") },
                     label = { Text("唱功报告") },
                     colors = itemColors
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
-                    icon = { Icon(Icons.Default.AutoAwesome, contentDescription = "AI扩展") },
+                    icon = { Icon(painterResource(R.drawable.ic_tab_ai), contentDescription = "AI扩展") },
                     label = { Text("AI扩展") },
                     colors = itemColors
                 )
