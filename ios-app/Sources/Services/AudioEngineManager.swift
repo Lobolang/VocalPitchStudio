@@ -132,13 +132,14 @@ public final class AudioEngineManager {
 
     @ObservationIgnored private var accompanimentFile: AVAudioFile?
     @ObservationIgnored private var vocalGuideFile: AVAudioFile?
-    @ObservationIgnored private var tempReviewWriter: AtomicAudioFileWriter?
+    @ObservationIgnored private var tempReviewWriter: TimelineWavAudioWriter?
     @ObservationIgnored private let pauseFlag = AtomicPauseFlag()
+    @ObservationIgnored private let songClock = AtomicSongClock()
     @ObservationIgnored private let speakerLevelMonitor = AtomicSpeakerLevel()
 
     // 练声仪临时回放播放器（仅存 tmp 目录，退出或新录自动物理删除）
     private var liveTempRecordingURL: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("vps_live_tuner_session.m4a")
+        FileManager.default.temporaryDirectory.appendingPathComponent("vps_live_tuner_session.wav")
     }
     private var livePlaybackPlayer: AVAudioPlayer?
     private var livePlaybackTimer: Timer?
@@ -335,6 +336,14 @@ public final class AudioEngineManager {
                     if vocalGuideFile != nil {
                         vocalGuidePlayer.play()
                     }
+                    let sessionLatency = AVAudioSession.sharedInstance().inputLatency
+                        + AVAudioSession.sharedInstance().outputLatency
+                    songClock.anchorAfterSeekOrResume(
+                        songTime: resumeTime,
+                        takeStart: currentTakeStartTime,
+                        rate: currentTakePlaybackRate,
+                        ioLatency: sessionLatency
+                    )
                     pauseFlag.set(false)
                 }
                 lastErrorMessage = nil
@@ -548,7 +557,7 @@ public final class AudioEngineManager {
     }
 
     private func bootLiveTunerGraph(
-        reuseWriter: AtomicAudioFileWriter? = nil,
+        reuseWriter: TimelineWavAudioWriter? = nil,
         sessionOptions: AVAudioSession.CategoryOptions
     ) throws {
         try configureAudioSession(forPlayback: false, sessionOptions: sessionOptions)
@@ -577,6 +586,8 @@ public final class AudioEngineManager {
             hasLiveRecording = false
             livePlaybackTime = nil
             liveRecordingDuration = 0.0
+            songClock.configureLiveTuner()
+            pauseFlag.set(false)
 
             isConfiguringSession = true
             defer { isConfiguringSession = false }
@@ -699,7 +710,7 @@ public final class AudioEngineManager {
         accFile: AVAudioFile,
         vocalFile: AVAudioFile?,
         tempRecordingURL: URL?,
-        reuseWriter: AtomicAudioFileWriter? = nil,
+        reuseWriter: TimelineWavAudioWriter? = nil,
         sessionOptions: AVAudioSession.CategoryOptions
     ) throws {
         try configureAudioSession(forPlayback: true, sessionOptions: sessionOptions)
@@ -770,7 +781,7 @@ public final class AudioEngineManager {
             lastCompletedABAudioURL = nil
             primaryReviewAudioURL = tempRecordingURL
             altReviewAudioURL = tempRecordingURL.map { u in
-                u.deletingPathExtension().appendingPathExtension("alt.m4a")
+                u.deletingPathExtension().appendingPathExtension("alt.wav")
             }
             if let alt = altReviewAudioURL { try? FileManager.default.removeItem(at: alt) }
             activeAudioSlot = 0
@@ -784,7 +795,8 @@ public final class AudioEngineManager {
             pausedAccumulatedSec = 0
             pauseBeganDate = nil
             isPaused = false
-            pauseFlag.set(false)
+            // 启动音轨前先暂停麦写入，待伴奏真正起播并锚定时间轴后再放开，消除启动延迟错位
+            pauseFlag.set(true)
             onPitchFrameCallback = onFrame
 
             // 第 1 优先级：高保真立体声蓝牙 A2DP + 本机麦；若极少数蓝牙固件报 -10868 则自动无缝降级重试！
@@ -844,6 +856,16 @@ public final class AudioEngineManager {
                 vocalGuidePlayer.play()
             }
 
+            let sessionLatency = AVAudioSession.sharedInstance().inputLatency
+                + AVAudioSession.sharedInstance().outputLatency
+            songClock.configureSingAlong(
+                songTime: clampedStart,
+                takeStart: currentTakeStartTime,
+                rate: currentTakePlaybackRate,
+                ioLatency: sessionLatency
+            )
+            pauseFlag.set(false)
+
             playbackWallStart = Date()
             isRunning = true
             isPlayingSong = true
@@ -871,14 +893,23 @@ public final class AudioEngineManager {
             pauseBeganDate = nil
         }
         isPaused = false
-        pauseFlag.set(false)
         accompanimentPlayer.play()
         if vocalGuideFile != nil {
             vocalGuidePlayer.play()
         }
+        let sessionLatency = AVAudioSession.sharedInstance().inputLatency
+            + AVAudioSession.sharedInstance().outputLatency
+        songClock.anchorAfterSeekOrResume(
+            songTime: currentTime,
+            takeStart: currentTakeStartTime,
+            rate: currentTakePlaybackRate,
+            ioLatency: sessionLatency
+        )
+        pauseFlag.set(false)
     }
 
-    /// KTV 跟唱实时拖动进度条 / 音高卷帘横滑跳转（双轨严格同步，回退时自动清理后续音高轨避免折返杂线；支持重开当前遍录音）
+    /// KTV 跟唱实时拖动进度条 / 快进快退 (±10s) / 音高卷帘横滑跳转：
+    /// 双轨与干声 WAV 写入游标严格同步（快进自动补零静音，回退自动截断覆写），彻底杜绝复盘人声与原唱错位！
     public func seekSingAlong(to targetSeconds: Double, resetAudioTake: Bool = false) {
         guard isPlayingSong, let accFile = accompanimentFile else {
             currentTime = max(0, min(songDuration > 0 ? songDuration : max(targetSeconds, 1.0), targetSeconds))
@@ -896,6 +927,22 @@ public final class AudioEngineManager {
             writer.rotate(to: curURL)
             currentTakeStartTime = clamped
             currentTakePlaybackRate = Double(playbackRate)
+        } else if let writer = tempReviewWriter {
+            let safeRate = max(0.5, currentTakePlaybackRate)
+            if clamped < currentTakeStartTime {
+                // 回退到起唱点之前：全部旧帧都将被裁掉，直接把起唱点前移并清空重写
+                currentTakeStartTime = clamped
+                writer.truncate(toSample: 0)
+            } else {
+                let targetSample = Int64(max(0.0, ((clamped - currentTakeStartTime) / safeRate) * writer.targetSampleRate).rounded())
+                if clamped < prevTime {
+                    // 回退 (-10s / 往前拖)：截断旧尾段，新唱从该秒干净覆写
+                    writer.truncate(toSample: targetSample)
+                } else {
+                    // 快进 (+10s / 往后拖)：跳过区间自动填充静音，后续演唱与原唱毫秒级严格对齐
+                    writer.seekOrZeroFill(toSample: targetSample)
+                }
+            }
         }
 
         let accRate = accFile.processingFormat.sampleRate
@@ -941,6 +988,15 @@ public final class AudioEngineManager {
             livePitchHistory.removeAll { $0.time > clamped }
             recordedFrames.removeAll { $0.time > clamped }
         }
+
+        let sessionLatency = AVAudioSession.sharedInstance().inputLatency
+            + AVAudioSession.sharedInstance().outputLatency
+        songClock.anchorAfterSeekOrResume(
+            songTime: clamped,
+            takeStart: currentTakeStartTime,
+            rate: currentTakePlaybackRate,
+            ioLatency: sessionLatency
+        )
 
         if !wasPaused {
             accompanimentPlayer.play()
@@ -1093,7 +1149,7 @@ public final class AudioEngineManager {
         recordedFrames.removeAll(keepingCapacity: false)
     }
 
-    private func installMicrophoneTap(tempRecordingURL: URL?, reuseWriter: AtomicAudioFileWriter? = nil) {
+    private func installMicrophoneTap(tempRecordingURL: URL?, reuseWriter: TimelineWavAudioWriter? = nil) {
         let inputNode = engine.inputNode
         let sessionRate = AVAudioSession.sharedInstance().sampleRate
         let fallbackRate = sessionRate > 8000 ? sessionRate : 48_000
@@ -1102,26 +1158,53 @@ public final class AudioEngineManager {
             tempReviewWriter = existing
         } else {
             tempReviewWriter?.close()
-            tempReviewWriter = tempRecordingURL.map { AtomicAudioFileWriter(url: $0) }
+            tempReviewWriter = tempRecordingURL.map { TimelineWavAudioWriter(url: $0) }
         }
         let writer = tempReviewWriter
         let pauseState = pauseFlag
-        let sessionLatency = AVAudioSession.sharedInstance().inputLatency
-            + AVAudioSession.sharedInstance().outputLatency
+        let clock = songClock
+        let sessionLatency = max(0.0, min(0.25, AVAudioSession.sharedInstance().inputLatency
+            + AVAudioSession.sharedInstance().outputLatency))
 
         if hasInputTap {
             inputNode.removeTap(onBus: 0)
             hasInputTap = false
         }
-        // format: nil 由 AVAudioEngine 自动采用输入节点当前有效总线格式；录音文件按首帧真实格式懒创建，兼容 16k/44.1k/48k！
+        // format: nil 由 AVAudioEngine 自动采用输入节点当前有效总线格式；TimelineWavAudioWriter 实时重采样写入 44.1kHz PCM WAV，兼容 16k/44.1k/48k 与任意进度跳转对齐！
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             if pauseState.get() { return }
-            writer?.write(buffer)
-
-            guard let self, let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }
             let actualRate = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : fallbackRate
+
+            if let w = writer {
+                let clk = clock.snapshot()
+                if clk.isSongMode && clk.needsSync {
+                    let bufDur = Double(frameLength) / actualRate
+                    let bufEndSong = clk.songNow - clk.ioLatency * clk.takeRate
+                    let bufStartSong = bufEndSong - bufDur * clk.takeRate
+                    if bufEndSong > clk.syncFloor {
+                        if bufStartSong < clk.syncFloor {
+                            let skipFrames = Int(((clk.syncFloor - bufStartSong) / clk.takeRate * actualRate).rounded())
+                            let clampedSkip = max(0, min(frameLength, skipFrames))
+                            let targetSample = Int64(max(0.0, ((clk.syncFloor - clk.takeStart) / clk.takeRate) * w.targetSampleRate).rounded())
+                            w.seekOrZeroFill(toSample: targetSample)
+                            if clampedSkip < frameLength {
+                                w.write(buffer, skipInputFrames: clampedSkip)
+                            }
+                        } else {
+                            let targetSample = Int64(max(0.0, ((bufStartSong - clk.takeStart) / clk.takeRate) * w.targetSampleRate).rounded())
+                            w.seekOrZeroFill(toSample: targetSample)
+                            w.write(buffer, skipInputFrames: 0)
+                        }
+                        clock.markSynced()
+                    }
+                } else {
+                    w.write(buffer, skipInputFrames: 0)
+                }
+            }
+
+            guard let self, let channelData = buffer.floatChannelData?[0] else { return }
             let chunk = Array(UnsafeBufferPointer(start: channelData, count: frameLength))
 
             Task { @MainActor [weak self] in
@@ -1232,10 +1315,12 @@ public final class AudioEngineManager {
                     let tpLatency = self.accompanimentTimePitch.bypass ? 0.0 : self.accompanimentTimePitch.latency
                     let t = self.seekOffsetSec + Double(playerTime.sampleTime) / playerTime.sampleRate - tpLatency
                     self.currentTime = max(0, min(self.songDuration, t))
+                    self.songClock.updateRenderAnchor(songTime: self.currentTime, rate: Double(self.playbackRate))
                 } else if let start = self.playbackWallStart {
                     // 音频节点预热兜底时钟，保证进度条绝不会卡死在 0:00
                     let elapsed = self.seekOffsetSec + (Date().timeIntervalSince(start) - self.pausedAccumulatedSec) * Double(self.playbackRate)
                     self.currentTime = max(0, min(self.songDuration, elapsed))
+                    self.songClock.updateRenderAnchor(songTime: self.currentTime, rate: Double(self.playbackRate))
                 }
 
                 // v2.0 扒唱 A–B 区间自动无缝循环回跳（v2.4.2 同步保存本遍完整帧与双缓冲干声）
@@ -1321,96 +1406,355 @@ private final class AtomicPauseFlag: @unchecked Sendable {
     }
 }
 
-/// 按首帧真实硬件 PCM 格式懒创建临时 AAC 干声文件（完美适配蓝牙 16kHz / 44.1kHz / 本机 48kHz，支持 A–B 遍间无感切换与耳机热插拔实时重采样续录）
-private final class AtomicAudioFileWriter: @unchecked Sendable {
+/// 线程安全歌曲时间轴锚点（供音频采集线程毫秒级对齐干声 WAV 写入位置，彻底消除快进/回退/暂停/耳机热插拔错位）
+private final class AtomicSongClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isSongMode: Bool = false
+    private var anchorSongSec: Double = 0.0
+    private var anchorMonoSec: Double = 0.0
+    private var playbackRate: Double = 1.0
+    private var takeStartSec: Double = 0.0
+    private var takeRate: Double = 1.0
+    private var ioLatencySec: Double = 0.0
+    private var needsSync: Bool = false
+    private var syncFloorSongSec: Double = 0.0
+
+    struct SyncSnapshot {
+        let isSongMode: Bool
+        let needsSync: Bool
+        let songNow: Double
+        let takeStart: Double
+        let takeRate: Double
+        let ioLatency: Double
+        let syncFloor: Double
+    }
+
+    func configureLiveTuner() {
+        lock.lock()
+        isSongMode = false
+        needsSync = false
+        lock.unlock()
+    }
+
+    func configureSingAlong(songTime: Double, takeStart: Double, rate: Double, ioLatency: Double) {
+        lock.lock()
+        isSongMode = true
+        anchorSongSec = songTime
+        anchorMonoSec = ProcessInfo.processInfo.systemUptime
+        playbackRate = max(0.5, min(1.5, rate))
+        takeStartSec = takeStart
+        takeRate = max(0.5, min(1.5, rate))
+        ioLatencySec = max(0.0, min(0.25, ioLatency))
+        needsSync = true
+        syncFloorSongSec = songTime
+        lock.unlock()
+    }
+
+    func updateRenderAnchor(songTime: Double, rate: Double) {
+        lock.lock()
+        if isSongMode {
+            anchorSongSec = songTime
+            anchorMonoSec = ProcessInfo.processInfo.systemUptime
+            playbackRate = max(0.5, min(1.5, rate))
+        }
+        lock.unlock()
+    }
+
+    func anchorAfterSeekOrResume(songTime: Double, takeStart: Double, rate: Double, ioLatency: Double) {
+        lock.lock()
+        isSongMode = true
+        anchorSongSec = songTime
+        anchorMonoSec = ProcessInfo.processInfo.systemUptime
+        playbackRate = max(0.5, min(1.5, rate))
+        takeStartSec = takeStart
+        takeRate = max(0.5, min(1.5, rate))
+        ioLatencySec = max(0.0, min(0.25, ioLatency))
+        needsSync = true
+        syncFloorSongSec = songTime
+        lock.unlock()
+    }
+
+    func snapshot() -> SyncSnapshot {
+        lock.lock()
+        let now = ProcessInfo.processInfo.systemUptime
+        let est = anchorSongSec + max(0.0, now - anchorMonoSec) * playbackRate
+        let snap = SyncSnapshot(
+            isSongMode: isSongMode,
+            needsSync: needsSync,
+            songNow: est,
+            takeStart: takeStartSec,
+            takeRate: takeRate,
+            ioLatency: ioLatencySec,
+            syncFloor: syncFloorSongSec
+        )
+        lock.unlock()
+        return snap
+    }
+
+    func markSynced() {
+        lock.lock()
+        needsSync = false
+        lock.unlock()
+    }
+}
+
+/// 可随机定位、与歌曲时间轴严格对齐的 44.1kHz 单声道 16-bit PCM WAV 写入器：
+/// - 跟唱快进 (+10s / 拖动) 自动补零静音，回退 (-10s) 自动截断覆写，复盘人声与原唱始终毫秒级同步；
+/// - 实时连续线性重采样兼容蓝牙 16kHz / 44.1kHz / 本机 48kHz 麦克风无缝热切换，零漂移零爆音。
+public final class TimelineWavAudioWriter: @unchecked Sendable {
+    public let targetSampleRate: Double
     private let lock = NSLock()
     private var url: URL
-    private var file: AVAudioFile?
-    private var converter: AVAudioConverter?
-    private var lastInputFormat: AVAudioFormat?
+    private var handle: FileHandle?
+    private var cursorSamples: Int64 = 0
+    private var maxWrittenSamples: Int64 = 0
     private var failed = false
 
-    init(url: URL) {
+    private var lastInputRate: Double = 0
+    private var prevSample: Float = 0
+    private var hasPrevSample: Bool = false
+    private var fracPos: Double = 0
+    private let zeroChunk = Data(count: 16_384)
+    private var maxAllowedSamples: Int64 { Int64(targetSampleRate * 1200.0) }
+
+    public init(url: URL, targetSampleRate: Double = 44_100.0) {
         self.url = url
-        try? FileManager.default.removeItem(at: url)
+        self.targetSampleRate = targetSampleRate
+        openLocked(url)
     }
 
-    func rotate(to newURL: URL) {
-        lock.lock()
-        file = nil
-        converter = nil
-        lastInputFormat = nil
-        url = newURL
-        failed = false
-        try? FileManager.default.removeItem(at: newURL)
-        lock.unlock()
-    }
-
-    func write(_ buffer: AVAudioPCMBuffer) {
+    public func rotate(to newURL: URL) {
         lock.lock()
         defer { lock.unlock() }
-        if failed { return }
-        if file == nil {
-            let fmt = buffer.format
-            let sr = fmt.sampleRate > 8000 ? fmt.sampleRate : 48_000
-            let ch = max(1, min(2, Int(fmt.channelCount)))
-            let settings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: sr,
-                AVNumberOfChannelsKey: ch,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-            ]
+        closeLocked()
+        openLocked(newURL)
+    }
+
+    public func seekOrZeroFill(toSample target: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed, let fh = handle else { return }
+        let clamped = max(0, min(maxAllowedSamples, target))
+        resetResamplerLocked()
+        if clamped > maxWrittenSamples {
+            let gapSamples = clamped - maxWrittenSamples
             do {
-                file = try AVAudioFile(
-                    forWriting: url,
-                    settings: settings,
-                    commonFormat: fmt.commonFormat,
-                    interleaved: fmt.isInterleaved
-                )
+                try fh.seek(toOffset: UInt64(44 + maxWrittenSamples * 2))
+                try writeZeroBytesLocked(fh: fh, totalBytes: gapSamples * 2)
+                maxWrittenSamples = clamped
+                cursorSamples = clamped
             } catch {
                 failed = true
-                return
             }
-        }
-        guard let targetFile = file else { return }
-        let targetFmt = targetFile.processingFormat
-        if buffer.format.sampleRate == targetFmt.sampleRate &&
-            buffer.format.channelCount == targetFmt.channelCount &&
-            buffer.format.commonFormat == targetFmt.commonFormat &&
-            buffer.format.isInterleaved == targetFmt.isInterleaved {
-            try? targetFile.write(from: buffer)
-            return
-        }
-        // 耳机热插拔若导致输入采样率/声道数变化（例如 48kHz 本机麦 -> 16kHz 蓝牙麦），自动实时转码续写不断录
-        if converter == nil || lastInputFormat != buffer.format {
-            converter = AVAudioConverter(from: buffer.format, to: targetFmt)
-            lastInputFormat = buffer.format
-        }
-        guard let conv = converter else { return }
-        let ratio = targetFmt.sampleRate / max(1.0, buffer.format.sampleRate)
-        let outCap = AVAudioFrameCount(max(64, ceil(Double(buffer.frameLength) * ratio) + 64))
-        guard let converted = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap) else { return }
-        var consumed = false
-        var err: NSError?
-        conv.convert(to: converted, error: &err) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
+        } else {
+            do {
+                try fh.seek(toOffset: UInt64(44 + clamped * 2))
+                cursorSamples = clamped
+            } catch {
+                failed = true
             }
-            consumed = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
-        if err == nil && converted.frameLength > 0 {
-            try? targetFile.write(from: converted)
         }
     }
 
-    func close() {
+    public func truncate(toSample target: Int64) {
         lock.lock()
-        file = nil
-        converter = nil
-        lastInputFormat = nil
+        defer { lock.unlock() }
+        guard !failed, let fh = handle else { return }
+        let clamped = max(0, min(maxAllowedSamples, target))
+        resetResamplerLocked()
+        do {
+            if clamped < maxWrittenSamples {
+                try fh.truncate(atOffset: UInt64(44 + clamped * 2))
+                maxWrittenSamples = clamped
+            } else if clamped > maxWrittenSamples {
+                try fh.seek(toOffset: UInt64(44 + maxWrittenSamples * 2))
+                try writeZeroBytesLocked(fh: fh, totalBytes: (clamped - maxWrittenSamples) * 2)
+                maxWrittenSamples = clamped
+            }
+            try fh.seek(toOffset: UInt64(44 + clamped * 2))
+            cursorSamples = clamped
+        } catch {
+            failed = true
+        }
+    }
+
+    public func write(_ buffer: AVAudioPCMBuffer, skipInputFrames: Int = 0) {
+        guard let ch0 = buffer.floatChannelData?[0] else { return }
+        let totalFrames = Int(buffer.frameLength)
+        guard skipInputFrames < totalFrames else { return }
+        let inRate = buffer.format.sampleRate > 8000 ? buffer.format.sampleRate : targetSampleRate
+        let slice = Array(UnsafeBufferPointer(start: ch0.advanced(by: skipInputFrames), count: totalFrames - skipInputFrames))
+        writeMonoSamples(slice, inputSampleRate: inRate)
+    }
+
+    public func writeMonoSamples(_ samples: [Float], inputSampleRate: Double) {
+        guard !samples.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed, let fh = handle else { return }
+
+        let inRate = inputSampleRate > 8000 ? inputSampleRate : targetSampleRate
+        var outPCM: [Int16] = []
+
+        if abs(inRate - targetSampleRate) < 1.0 {
+            if abs(lastInputRate - inRate) >= 1.0 {
+                resetResamplerLocked()
+                lastInputRate = inRate
+            }
+            outPCM.reserveCapacity(samples.count)
+            for s in samples {
+                outPCM.append(Self.floatToInt16(s))
+            }
+        } else {
+            if abs(lastInputRate - inRate) >= 1.0 {
+                resetResamplerLocked()
+                lastInputRate = inRate
+            }
+            let step = inRate / targetSampleRate
+            let n = samples.count
+            let estOut = Int(ceil(Double(n) / step)) + 4
+            outPCM.reserveCapacity(estOut)
+
+            let limit = Double(n - 1)
+            while fracPos < limit {
+                let idx = Int(floor(fracPos))
+                let frac = Float(fracPos - Double(idx))
+                let s0: Float
+                let s1: Float
+                if idx < 0 {
+                    s0 = hasPrevSample ? prevSample : samples[0]
+                    s1 = samples[0]
+                } else {
+                    s0 = samples[idx]
+                    s1 = samples[min(n - 1, idx + 1)]
+                }
+                outPCM.append(Self.floatToInt16(s0 + (s1 - s0) * frac))
+                fracPos += step
+            }
+            prevSample = samples[n - 1]
+            hasPrevSample = true
+            fracPos -= Double(n)
+        }
+
+        guard !outPCM.isEmpty else { return }
+        let remain = maxAllowedSamples - cursorSamples
+        guard remain > 0 else { return }
+        let writeCount = min(Int64(outPCM.count), remain)
+        let byteLen = Int(writeCount) * 2
+        let data = outPCM.withUnsafeBytes { raw -> Data in
+            Data(bytes: raw.baseAddress!, count: byteLen)
+        }
+        do {
+            try fh.write(contentsOf: data)
+            cursorSamples += writeCount
+            if cursorSamples > maxWrittenSamples {
+                maxWrittenSamples = cursorSamples
+            }
+        } catch {
+            failed = true
+        }
+    }
+
+    public func currentSampleCount() -> Int64 {
+        lock.lock()
+        let v = maxWrittenSamples
         lock.unlock()
+        return v
+    }
+
+    public func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        closeLocked()
+    }
+
+    private func openLocked(_ targetURL: URL) {
+        self.url = targetURL
+        self.cursorSamples = 0
+        self.maxWrittenSamples = 0
+        self.failed = false
+        self.lastInputRate = 0
+        resetResamplerLocked()
+        try? FileManager.default.removeItem(at: targetURL)
+        FileManager.default.createFile(atPath: targetURL.path, contents: nil)
+        do {
+            let fh = try FileHandle(forUpdating: targetURL)
+            try fh.write(contentsOf: Self.makeWavHeader(dataBytes: 0, sampleRate: Int(targetSampleRate), channels: 1))
+            self.handle = fh
+        } catch {
+            self.handle = nil
+            self.failed = true
+        }
+    }
+
+    private func closeLocked() {
+        guard let fh = handle else { return }
+        let dataBytes = UInt32(min(Int64(UInt32.max - 36), maxWrittenSamples * 2))
+        do {
+            try fh.truncate(atOffset: UInt64(44) + UInt64(dataBytes))
+            try fh.seek(toOffset: 0)
+            try fh.write(contentsOf: Self.makeWavHeader(dataBytes: dataBytes, sampleRate: Int(targetSampleRate), channels: 1))
+            try fh.close()
+        } catch {
+            try? fh.close()
+        }
+        handle = nil
+    }
+
+    private func resetResamplerLocked() {
+        prevSample = 0
+        hasPrevSample = false
+        fracPos = 0
+    }
+
+    private func writeZeroBytesLocked(fh: FileHandle, totalBytes: Int64) throws {
+        var left = totalBytes
+        let chunkLen = Int64(zeroChunk.count)
+        while left > 0 {
+            if left >= chunkLen {
+                try fh.write(contentsOf: zeroChunk)
+                left -= chunkLen
+            } else {
+                try fh.write(contentsOf: zeroChunk.prefix(Int(left)))
+                left = 0
+            }
+        }
+    }
+
+    private static func floatToInt16(_ s: Float) -> Int16 {
+        let clamped = max(-1.0, min(1.0, s))
+        return Int16((clamped * 32767.0).rounded())
+    }
+
+    public static func makeWavHeader(dataBytes: UInt32, sampleRate: Int, channels: Int) -> Data {
+        var data = Data(capacity: 44)
+        let bitsPerSample: UInt16 = 16
+        let blockAlign = UInt16(channels) * (bitsPerSample / 8)
+        let byteRate = UInt32(sampleRate) * UInt32(blockAlign)
+        let riffSize = dataBytes &+ 36
+
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        data.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // RIFF
+        appendU32(riffSize)
+        data.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // WAVE
+        data.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // fmt 
+        appendU32(16)
+        appendU16(1) // PCM
+        appendU16(UInt16(channels))
+        appendU32(UInt32(sampleRate))
+        appendU32(byteRate)
+        appendU16(blockAlign)
+        appendU16(bitsPerSample)
+        data.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // data
+        appendU32(dataBytes)
+        return data
     }
 }

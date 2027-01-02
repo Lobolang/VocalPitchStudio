@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Observation
 #if canImport(UIKit)
@@ -169,14 +170,22 @@ public final class SongLibraryStore {
         songDirectory(for: songId).appendingPathComponent("lyrics.lrc")
     }
 
-    /// 报告专属持久化干声路径（Documents/Reports/<reportId>.m4a，支持历史复盘回放与 AI 音色生成，且可随时单独删除或随报告一并删除）
+    /// 报告专属持久化干声路径（Documents/Reports/<reportId>.m4a，兼容 .wav 兜底，支持历史复盘回放与 AI 音色生成）
     public func reportAudioURL(for reportId: String) -> URL {
         reportsRootURL.appendingPathComponent("\(reportId).m4a")
     }
 
+    private func reportAudioFallbackWavURL(for reportId: String) -> URL {
+        reportsRootURL.appendingPathComponent("\(reportId).wav")
+    }
+
     public func existingReportAudioURL(for reportId: String) -> URL? {
         guard hasReportAudio(for: reportId) else { return nil }
-        return reportAudioURL(for: reportId)
+        let m4a = reportAudioURL(for: reportId)
+        if fm.fileExists(atPath: m4a.path) { return m4a }
+        let wav = reportAudioFallbackWavURL(for: reportId)
+        if fm.fileExists(atPath: wav.path) { return wav }
+        return nil
     }
 
     public func hasReportAudio(for reportId: String) -> Bool {
@@ -192,10 +201,12 @@ public final class SongLibraryStore {
         if let hit = reportAudioSizeCache[reportId] {
             return hit
         }
-        let url = reportAudioURL(for: reportId)
+        let m4a = reportAudioURL(for: reportId)
+        let wav = reportAudioFallbackWavURL(for: reportId)
+        let url = fm.fileExists(atPath: m4a.path) ? m4a : wav
         let label: String?
         if let attrs = try? fm.attributesOfItem(atPath: url.path),
-           let bytes = (attrs[.size] as? NSNumber)?.int64Value, bytes > 0 {
+           let bytes = (attrs[.size] as? NSNumber)?.int64Value, bytes > 44 {
             let mb = Double(bytes) / 1_048_576.0
             label = mb >= 0.1 ? String(format: "%.1fMB", mb) : "\(max(1, bytes / 1024))KB"
         } else {
@@ -205,13 +216,41 @@ public final class SongLibraryStore {
         return label
     }
 
-    /// 将本次跟唱录制完成的干声持久化保存到对应唱功报告，便于日后在历史报告中回放与 AI 生成
+    /// 将本次跟唱录制完成的干声持久化保存到对应唱功报告（临时 WAV 自动硬件 AAC 压成轻量 .m4a，静音段极省空间且保持精确时间轴）
     @discardableResult
     public func saveReportAudio(from tempURL: URL?, for reportId: String) -> URL? {
         guard let src = tempURL, fm.fileExists(atPath: src.path) else { return nil }
         let dst = reportAudioURL(for: reportId)
+        let fallbackWav = reportAudioFallbackWavURL(for: reportId)
         if src.standardizedFileURL == dst.standardizedFileURL { return dst }
         try? fm.removeItem(at: dst)
+        try? fm.removeItem(at: fallbackWav)
+
+        if src.pathExtension.lowercased() == "wav" {
+            do {
+                try Self.transcodeWavToM4A(sourceURL: src, destinationURL: dst)
+                try? fm.removeItem(at: src)
+                audioStoreVersion += 1
+                return dst
+            } catch {
+                // AAC 转码异常时回退直接保留 WAV，绝不丢失用户干声
+                do {
+                    try fm.moveItem(at: src, to: fallbackWav)
+                    audioStoreVersion += 1
+                    return fallbackWav
+                } catch {
+                    do {
+                        try fm.copyItem(at: src, to: fallbackWav)
+                        try? fm.removeItem(at: src)
+                        audioStoreVersion += 1
+                        return fallbackWav
+                    } catch {
+                        return nil
+                    }
+                }
+            }
+        }
+
         do {
             try fm.moveItem(at: src, to: dst)
             audioStoreVersion += 1
@@ -228,17 +267,50 @@ public final class SongLibraryStore {
         }
     }
 
+    public nonisolated static func transcodeWavToM4A(sourceURL: URL, destinationURL: URL) throws {
+        let inFile = try AVAudioFile(forReading: sourceURL)
+        guard inFile.length > 0 else {
+            throw NSError(domain: "SongLibraryStore", code: -10, userInfo: [NSLocalizedDescriptionKey: "录音为空"])
+        }
+        let inFormat = inFile.processingFormat
+        let sr = inFormat.sampleRate > 8000 ? inFormat.sampleRate : 44_100.0
+        let ch = max(1, min(2, Int(inFormat.channelCount)))
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sr,
+            AVNumberOfChannelsKey: ch,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+        ]
+        let outFile = try AVAudioFile(
+            forWriting: destinationURL,
+            settings: settings,
+            commonFormat: inFormat.commonFormat,
+            interleaved: inFormat.isInterleaved
+        )
+        let chunkSize: AVAudioFrameCount = 32_768
+        guard let buf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: chunkSize) else {
+            throw NSError(domain: "SongLibraryStore", code: -11, userInfo: [NSLocalizedDescriptionKey: "无法分配音频转码缓冲"])
+        }
+        while inFile.framePosition < inFile.length {
+            let rem = AVAudioFrameCount(min(AVAudioFramePosition(chunkSize), inFile.length - inFile.framePosition))
+            buf.frameLength = 0
+            try inFile.read(into: buf, frameCount: rem)
+            if buf.frameLength == 0 { break }
+            try outFile.write(from: buf)
+        }
+    }
+
     /// 仅删除某条报告对应的干声录音（保留评分、雷达图与音高曲线）
     public func deleteReportAudio(for reportId: String) {
-        let url = reportAudioURL(for: reportId)
-        try? fm.removeItem(at: url)
+        try? fm.removeItem(at: reportAudioURL(for: reportId))
+        try? fm.removeItem(at: reportAudioFallbackWavURL(for: reportId))
         VocalPurifyService.deleteArtifacts(for: reportId)
         audioStoreVersion += 1
     }
 
-    /// 跟唱过程中写入系统临时目录的未结算录音路径（未完成打分直接退出时清理）
+    /// 跟唱过程中写入系统临时目录的未结算录音路径（PCM WAV 支持快进补静音/回退截断，结算时转存轻量 .m4a）
     public func temporaryReviewURL(takeId: String) -> URL {
-        fm.temporaryDirectory.appendingPathComponent("vps_review_\(takeId).m4a")
+        fm.temporaryDirectory.appendingPathComponent("vps_review_\(takeId).wav")
     }
 
     public func deleteTemporaryReviewFile(at url: URL?) {

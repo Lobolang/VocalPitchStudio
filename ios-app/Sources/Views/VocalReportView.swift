@@ -50,6 +50,7 @@ struct VocalReportView: View {
     @State private var wasPlayingBeforeScrub: Bool = false
     @State private var syncTimer: Timer?
     @State private var hasInitializedReport: Bool = false
+    @State private var playbackNotice: String? = nil
 
     // v2.4.5 缓存切片后的参考谱、音符列表与磁盘音频状态（绝不在 body / 30Hz 刷新中重复切 24,000 帧或做 FileManager I/O）
     @State private var resolvedReference: ReferenceAnalysis?
@@ -439,6 +440,13 @@ struct VocalReportView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 34, alignment: .trailing)
                     }
+
+                    if let notice = playbackNotice {
+                        Text(notice)
+                            .font(.caption2)
+                            .foregroundStyle(KTVTheme.neonAmber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 // 3. 双轨曲线显隐开关 + 实时音高偏差读数条
@@ -557,11 +565,7 @@ struct VocalReportView: View {
         let selected = (audioMode == mode)
         Button {
             guard enabled else { return }
-            audioMode = mode
-            applyMixVolumes()
-            if !isPlaying {
-                startPlayback(from: playbackTime)
-            }
+            selectAudioMode(mode)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: icon)
@@ -1784,23 +1788,18 @@ struct VocalReportView: View {
     private func prepareReviewPlayers() {
         tearDownPlayers()
         guard canPlayAnyAudio else { return }
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
-            try AVAudioSession.sharedInstance().setActive(true)
-            if let uURL = resolvedUserAudioURL {
-                let mp = try AVAudioPlayer(contentsOf: uURL)
-                mp.prepareToPlay()
-                minePlayer = mp
-            }
-            if let oURL = originalVocalsURL, FileManager.default.fileExists(atPath: oURL.path) {
-                let op = try AVAudioPlayer(contentsOf: oURL)
-                op.prepareToPlay()
-                origPlayer = op
-            }
-            applyMixVolumes()
-        } catch {
-            tearDownPlayers()
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if let uURL = resolvedUserAudioURL, let mp = try? AVAudioPlayer(contentsOf: uURL) {
+            mp.prepareToPlay()
+            minePlayer = mp
         }
+        if let oURL = originalVocalsURL, FileManager.default.fileExists(atPath: oURL.path),
+           let op = try? AVAudioPlayer(contentsOf: oURL) {
+            op.prepareToPlay()
+            origPlayer = op
+        }
+        applyMixVolumes()
     }
 
     private func applyMixVolumes() {
@@ -1824,17 +1823,56 @@ struct VocalReportView: View {
         }
     }
 
+    private func mineSongRange() -> (minSong: Double, maxSong: Double)? {
+        guard let mp = minePlayer, mp.duration > 0.05 else { return nil }
+        let lagSec = report.estimatedLatencyMs / 1000.0
+        let minSong = effectiveAudioOffsetSec - lagSec
+        let maxSong = minSong + mp.duration * effectiveAudioRate
+        return (minSong, maxSong)
+    }
+
+    private func isTimeInsideMineRange(_ refTime: Double) -> Bool {
+        guard let range = mineSongRange() else { return false }
+        return refTime >= range.minSong - 0.5 && refTime < range.maxSong - 0.06
+    }
+
+    private func selectAudioMode(_ mode: ReviewAudioMode) {
+        audioMode = mode
+        playbackNotice = nil
+        if isPlaying {
+            let canSeamlessSwitch: Bool
+            switch mode {
+            case .mine:
+                canSeamlessSwitch = (minePlayer?.isPlaying == true) && isTimeInsideMineRange(playbackTime)
+            case .original:
+                canSeamlessSwitch = (origPlayer?.isPlaying == true)
+            case .both:
+                let origOk = (origPlayer?.isPlaying == true)
+                let mineNeeded = (minePlayer != nil) && isTimeInsideMineRange(playbackTime)
+                canSeamlessSwitch = origOk && (!mineNeeded || minePlayer?.isPlaying == true)
+            case .generated:
+                canSeamlessSwitch = (demoPlayer?.isPlaying == true)
+            }
+            if canSeamlessSwitch {
+                applyMixVolumes()
+                return
+            }
+        }
+        startPlayback(from: playbackTime, fallbackToMineStartIfOutOfRange: false)
+    }
+
     private func togglePlayPause() {
         if isPlaying {
             pausePlayback()
         } else {
             let startT = (playbackTime >= totalDuration - 0.25) ? minPlaybackTime : max(minPlaybackTime, playbackTime)
-            startPlayback(from: startT)
+            startPlayback(from: startT, fallbackToMineStartIfOutOfRange: true)
         }
     }
 
     private func jumpToCompareAndPlay(at targetTime: Double) {
         selectedTab = .phraseCompare
+        playbackNotice = nil
         if hasTempUserAudio && originalVocalsURL != nil && !isSlowRecordedTake {
             audioMode = .both
         } else if hasTempUserAudio {
@@ -1850,28 +1888,62 @@ struct VocalReportView: View {
 
     private func seekTo(_ targetTime: Double, autoPlay: Bool) {
         let clamped = max(minPlaybackTime, min(max(minPlaybackTime, totalDuration - 0.1), targetTime))
+        playbackNotice = nil
         playbackTime = clamped
         scrubBarTime = clamped
         if autoPlay && canPlayAnyAudio {
-            startPlayback(from: clamped)
+            startPlayback(from: clamped, fallbackToMineStartIfOutOfRange: false)
         } else {
-            syncPlayersPosition(to: clamped, keepPlaying: false)
+            _ = syncPlayersPosition(to: clamped, keepPlaying: false)
         }
     }
 
-    private func startPlayback(from targetTime: Double) {
+    private func startPlayback(from targetTime: Double, fallbackToMineStartIfOutOfRange: Bool = false) {
         if audioMode == .generated {
             if demoPlayer == nil, let demo = generatedDemo {
                 let url = demoPlayWithBgm ? demo.fullMixURL : demo.vocalOnlyURL
                 demoPlayer = try? AVAudioPlayer(contentsOf: url)
                 demoPlayer?.prepareToPlay()
             }
-        } else if minePlayer == nil && origPlayer == nil {
+        } else if (hasTempUserAudio && minePlayer == nil) || (originalVocalsURL != nil && origPlayer == nil) {
             prepareReviewPlayers()
         }
         guard minePlayer != nil || origPlayer != nil || demoPlayer != nil else { return }
+
+        var effectiveTarget = targetTime
+        playbackNotice = nil
+
+        if audioMode == .mine {
+            guard let range = mineSongRange() else {
+                pausePlayback()
+                playbackNotice = "未找到可播放的干声录音，可切换「听原唱」"
+                return
+            }
+            if !isTimeInsideMineRange(effectiveTarget) {
+                if fallbackToMineStartIfOutOfRange {
+                    let jumpT = max(minPlaybackTime, max(0.0, range.minSong))
+                    effectiveTarget = jumpT
+                    playbackTime = jumpT
+                    scrubBarTime = jumpT
+                    focusedPhraseTime = jumpT
+                    playbackNotice = "原位置（\(formatTime(targetTime))）未录到干声（已录 \(formatTime(max(0, range.minSong)))–\(formatTime(range.maxSong))），已从干声起点播放"
+                } else {
+                    pausePlayback()
+                    playbackNotice = "当前位置（\(formatTime(targetTime))）超出你的干声范围（已录 \(formatTime(max(0, range.minSong)))–\(formatTime(range.maxSong))），点 ▶ 从干声起点播放或切「听原唱」"
+                    return
+                }
+            }
+        }
+
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+        try? AVAudioSession.sharedInstance().setActive(true)
+
         applyMixVolumes()
-        syncPlayersPosition(to: targetTime, keepPlaying: true)
+        let started = syncPlayersPosition(to: effectiveTarget, keepPlaying: true)
+        guard started else {
+            pausePlayback()
+            return
+        }
         isPlaying = true
 
         syncTimer?.invalidate()
@@ -1907,7 +1979,8 @@ struct VocalReportView: View {
         }
     }
 
-    private func syncPlayersPosition(to refTime: Double, keepPlaying: Bool) {
+    @discardableResult
+    private func syncPlayersPosition(to refTime: Double, keepPlaying: Bool) -> Bool {
         let lagSec = report.estimatedLatencyMs / 1000.0
         minePlayer?.pause()
         origPlayer?.pause()
@@ -1915,8 +1988,7 @@ struct VocalReportView: View {
 
         if audioMode == .generated, let dp = demoPlayer {
             dp.currentTime = max(0, min(max(0, dp.duration - 0.05), refTime))
-            if keepPlaying { dp.play() }
-            return
+            return keepPlaying ? dp.play() : false
         }
 
         if let op = origPlayer {
@@ -1924,7 +1996,7 @@ struct VocalReportView: View {
         }
         var mineExtraDelay = 0.0
         var minePlayable = false
-        if let mp = minePlayer {
+        if let mp = minePlayer, mp.duration > 0.05 {
             let rawMineT = (refTime - effectiveAudioOffsetSec) / effectiveAudioRate + lagSec
             if rawMineT < 0 {
                 mp.currentTime = 0
@@ -1943,14 +2015,21 @@ struct VocalReportView: View {
             let lead = 0.035
             if audioMode == .both, let op = origPlayer, let mp = minePlayer, minePlayable {
                 let startAt = op.deviceCurrentTime + lead
-                op.play(atTime: startAt)
-                mp.play(atTime: startAt + mineExtraDelay)
+                let ok1 = op.play(atTime: startAt)
+                _ = mp.play(atTime: startAt + mineExtraDelay)
+                return ok1
             } else if audioMode == .mine {
-                if minePlayable { minePlayer?.play() }
-            } else {
-                origPlayer?.play()
+                if minePlayable, let mp = minePlayer {
+                    return mp.play()
+                }
+                return false
+            } else if let op = origPlayer {
+                return op.play()
+            } else if minePlayable, let mp = minePlayer {
+                return mp.play()
             }
         }
+        return false
     }
 
     private func pausePlayback() {

@@ -36,6 +36,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToLong
 
 enum class AndroidRoutingMode(val label: String) {
     HEADPHONE("耳机"),
@@ -49,45 +50,113 @@ data class RecordedTakeSnapshot(
     val playbackRate: Double
 )
 
-private class AtomicWavPassWriter(private val sampleRate: Int) {
+/**
+ * 可随机定位、与歌曲时间轴严格对齐的单声道 16-bit PCM WAV 写入器：
+ * - 快进 (+10s / 拖动) 自动补零静音，回退 (-10s) 自动截断覆写，复盘人声与原唱始终毫秒级同步。
+ */
+internal class AtomicWavPassWriter(val sampleRate: Int) {
     private var raf: RandomAccessFile? = null
-    private var writtenBytes: Int = 0
+    private var cursorSamples: Long = 0L
+    private var maxWrittenSamples: Long = 0L
     private var currentFile: File? = null
     private var generation: Long = 0L
+    private val zeroChunk = ByteArray(16_384)
+    private val maxAllowedSamples: Long = sampleRate.toLong() * 1200L // 上限 20 分钟防止异常时间写爆存储
 
     @Synchronized
-    fun open(file: File?): Long {
+    fun openSession(file: File?): Long {
         closeInternal()
         generation++
+        openFileLocked(file)
+        return generation
+    }
+
+    /** 在同一录制会话内切换/重置分遍文件（保留当前 session generation，避免 A-B 循环或重听 A 后中断写入） */
+    @Synchronized
+    fun rotatePass(file: File?) {
+        closeInternal()
+        openFileLocked(file)
+    }
+
+    private fun openFileLocked(file: File?) {
         currentFile = file
-        if (file == null) return generation
+        cursorSamples = 0L
+        maxWrittenSamples = 0L
+        if (file == null) return
         runCatching {
             file.delete()
             val r = RandomAccessFile(file, "rw")
             r.write(SongSeparationService.buildWavHeader(0, sampleRate, channels = 1))
             raf = r
-            writtenBytes = 0
         }.onFailure {
             raf = null
         }
-        return generation
     }
 
     @Synchronized
-    fun writeShorts(buf: ShortArray, count: Int, ownerGen: Long? = null) {
+    fun seekOrZeroFillToSample(targetSample: Long, ownerGen: Long? = null) {
         if (ownerGen != null && ownerGen != generation) return
         val r = raf ?: return
-        val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until count) bb.putShort(buf[i])
+        val clamped = targetSample.coerceIn(0L, maxAllowedSamples)
+        runCatching {
+            if (clamped > maxWrittenSamples) {
+                r.seek(44L + maxWrittenSamples * 2L)
+                writeZeroBytesLocked(r, (clamped - maxWrittenSamples) * 2L)
+                maxWrittenSamples = clamped
+                cursorSamples = clamped
+            } else {
+                r.seek(44L + clamped * 2L)
+                cursorSamples = clamped
+            }
+        }
+    }
+
+    @Synchronized
+    fun truncateToSample(targetSample: Long, ownerGen: Long? = null) {
+        if (ownerGen != null && ownerGen != generation) return
+        val r = raf ?: return
+        val clamped = targetSample.coerceIn(0L, maxAllowedSamples)
+        runCatching {
+            if (clamped < maxWrittenSamples) {
+                r.setLength(44L + clamped * 2L)
+                maxWrittenSamples = clamped
+            } else if (clamped > maxWrittenSamples) {
+                r.seek(44L + maxWrittenSamples * 2L)
+                writeZeroBytesLocked(r, (clamped - maxWrittenSamples) * 2L)
+                maxWrittenSamples = clamped
+            }
+            r.seek(44L + clamped * 2L)
+            cursorSamples = clamped
+        }
+    }
+
+    @Synchronized
+    fun writeShorts(buf: ShortArray, count: Int, offset: Int = 0, ownerGen: Long? = null) {
+        if (ownerGen != null && ownerGen != generation) return
+        if (count <= 0 || offset < 0 || offset + count > buf.size) return
+        val r = raf ?: return
+        val remain = maxAllowedSamples - cursorSamples
+        if (remain <= 0L) return
+        val actualCount = min(count.toLong(), remain).toInt()
+        val bb = ByteBuffer.allocate(actualCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until actualCount) bb.putShort(buf[offset + i])
         runCatching {
             r.write(bb.array())
-            writtenBytes += count * 2
+            cursorSamples += actualCount
+            if (cursorSamples > maxWrittenSamples) {
+                maxWrittenSamples = cursorSamples
+            }
         }
     }
 
     @Synchronized
     fun writtenByteCount(ownerGen: Long? = null): Int =
-        if (ownerGen != null && ownerGen != generation) 0 else writtenBytes
+        if (ownerGen != null && ownerGen != generation) 0
+        else (maxWrittenSamples * 2L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+    @Synchronized
+    fun writtenSampleCount(ownerGen: Long? = null): Long =
+        if (ownerGen != null && ownerGen != generation) 0L else maxWrittenSamples
 
     @Synchronized
     fun close(ownerGen: Long? = null) {
@@ -95,14 +164,105 @@ private class AtomicWavPassWriter(private val sampleRate: Int) {
         closeInternal()
     }
 
+    private fun writeZeroBytesLocked(r: RandomAccessFile, totalBytes: Long) {
+        var left = totalBytes
+        val chunkLen = zeroChunk.size.toLong()
+        while (left > 0L) {
+            if (left >= chunkLen) {
+                r.write(zeroChunk)
+                left -= chunkLen
+            } else {
+                r.write(zeroChunk, 0, left.toInt())
+                left = 0L
+            }
+        }
+    }
+
     private fun closeInternal() {
         val r = raf ?: return
+        val totalBytes = (maxWrittenSamples * 2L).coerceAtMost((Int.MAX_VALUE - 36).toLong()).toInt()
         runCatching {
+            r.setLength(44L + totalBytes.toLong())
             r.seek(0)
-            r.write(SongSeparationService.buildWavHeader(writtenBytes, sampleRate, channels = 1))
+            r.write(SongSeparationService.buildWavHeader(totalBytes, sampleRate, channels = 1))
             r.close()
         }
         raf = null
+    }
+}
+
+private class SongTimelineClock {
+    private val lock = Any()
+    private var isSongMode = false
+    private var anchorSongSec = 0.0
+    private var anchorWallNs = 0L
+    private var rate = 1.0
+    private var needsAudioSync = false
+    private var syncFloorSongSec = 0.0
+    private var seekGuardTargetSec: Double? = null
+    private var seekGuardStartNs: Long = 0L
+
+    data class Snapshot(
+        val isSongMode: Boolean,
+        val needsAudioSync: Boolean,
+        val songNow: Double,
+        val rate: Double,
+        val syncFloor: Double
+    )
+
+    fun configureLiveTuner() = synchronized(lock) {
+        isSongMode = false
+        needsAudioSync = false
+        seekGuardTargetSec = null
+    }
+
+    fun anchorForSingAlong(songSec: Double, playbackRate: Double, enableSeekGuard: Boolean) = synchronized(lock) {
+        val now = System.nanoTime()
+        isSongMode = true
+        anchorSongSec = songSec
+        anchorWallNs = now
+        rate = playbackRate.coerceIn(0.5, 1.5)
+        needsAudioSync = true
+        syncFloorSongSec = songSec
+        if (enableSeekGuard) {
+            seekGuardTargetSec = songSec
+            seekGuardStartNs = now
+        } else {
+            seekGuardTargetSec = null
+        }
+    }
+
+    /** 60Hz 播放器进度更新（若刚执行过 seek 且 MediaPlayer 仍返回跳转前旧毫秒，则自动屏蔽 350ms 内的旧值避免时钟倒跳） */
+    fun updateFromPlayerPosition(playerSec: Double, playbackRate: Double): Double = synchronized(lock) {
+        val now = System.nanoTime()
+        val safeRate = playbackRate.coerceIn(0.5, 1.5)
+        val guardTarget = seekGuardTargetSec
+        if (guardTarget != null) {
+            val elapsedSec = max(0.0, (now - seekGuardStartNs) / 1_000_000_000.0)
+            val expected = guardTarget + elapsedSec * safeRate
+            if (abs(playerSec - expected) <= 0.65 || elapsedSec >= 0.35) {
+                seekGuardTargetSec = null
+                anchorSongSec = playerSec
+                anchorWallNs = now
+                rate = safeRate
+                return@synchronized playerSec
+            }
+            return@synchronized expected
+        }
+        anchorSongSec = playerSec
+        anchorWallNs = now
+        rate = safeRate
+        return@synchronized playerSec
+    }
+
+    fun snapshot(): Snapshot = synchronized(lock) {
+        val elapsedSec = max(0.0, (System.nanoTime() - anchorWallNs) / 1_000_000_000.0)
+        val est = anchorSongSec + elapsedSec * rate
+        Snapshot(isSongMode, needsAudioSync, est, rate, syncFloorSongSec)
+    }
+
+    fun markAudioSynced() = synchronized(lock) {
+        needsAudioSync = false
     }
 }
 
@@ -210,8 +370,10 @@ class AudioEngineController(
     private var vocalPlayer: MediaPlayer? = null
     private var livePlayer: MediaPlayer? = null
     private val pausedFlag = AtomicBoolean(false)
+    private val seekTransitionFlag = AtomicBoolean(false)
     private val seekGeneration = AtomicInteger(0)
     private val capturedFrames = ArrayList<PitchFrame>()
+    private val songClock = SongTimelineClock()
 
     // v2.4.2 扒唱 A–B 分遍双缓冲录音与最新完整遍快照
     private val wavPassWriter = AtomicWavPassWriter(sampleRate)
@@ -314,6 +476,7 @@ class AudioEngineController(
 
         synchronized(playerLock) {
             if (!_isPlayingSong.value) return
+            seekTransitionFlag.set(true)
             runCatching { audioManager?.mode = AudioManager.MODE_NORMAL }
             runCatching { accPlayer?.stop(); accPlayer?.release() }
             runCatching { vocalPlayer?.stop(); vocalPlayer?.release() }
@@ -342,6 +505,7 @@ class AudioEngineController(
                 accPlayer = acc
                 vocalPlayer = voc
                 applyVolumes()
+                songClock.anchorForSingAlong(resumeSec, currentTakePlaybackRate, enableSeekGuard = true)
                 if (!wasPaused) {
                     acc.start()
                     voc?.start()
@@ -349,6 +513,7 @@ class AudioEngineController(
                 }
                 seekGeneration.incrementAndGet()
             }
+            seekTransitionFlag.set(false)
         }
     }
 
@@ -487,6 +652,8 @@ class AudioEngineController(
         clearHistory()
         _errorMessage.value = null
         pausedFlag.set(false)
+        seekTransitionFlag.set(false)
+        songClock.configureLiveTuner()
         _isPaused.value = false
         _loopIterationCount.value = 1
         _hasLiveRecording.value = false
@@ -661,6 +828,8 @@ class AudioEngineController(
                 }
 
                 applyVolumes()
+                seekTransitionFlag.set(false)
+                songClock.anchorForSingAlong(clampedStart, currentTakePlaybackRate, enableSeekGuard = clampedStart > 0.05)
                 synchronized(playerLock) {
                     acc.start()
                     voc?.start()
@@ -674,12 +843,14 @@ class AudioEngineController(
                 val wallStart = System.currentTimeMillis()
                 timerJob = scope.launch {
                     while (isActive && _isPlayingSong.value) {
-                        if (!pausedFlag.get()) {
+                        if (!pausedFlag.get() && !seekTransitionFlag.get()) {
                             val posMs = synchronized(playerLock) {
                                 runCatching { accPlayer?.currentPosition ?: -1 }.getOrDefault(-1)
                             }
                             if (posMs >= 0) {
-                                val clampedT = (posMs / 1000.0).coerceIn(0.0, _songDuration.value)
+                                val rawSec = (posMs / 1000.0).coerceIn(0.0, _songDuration.value)
+                                val clampedT = songClock.updateFromPlayerPosition(rawSec, _playbackRate.value.toDouble())
+                                    .coerceIn(0.0, _songDuration.value)
                                 _currentTime.value = clampedT
 
                                 // v2.0 扒唱 A–B 区间自动无缝循环回跳（v2.4.2 同步保存本遍完整帧与双缓冲干声）
@@ -707,6 +878,7 @@ class AudioEngineController(
     }
 
     private fun captureCompletedABPassAndRotateAudio(a: Double, b: Double) {
+        seekTransitionFlag.set(true)
         val passFrames = synchronized(capturedFrames) {
             capturedFrames.filter { it.time in (a - 0.40)..(b + 0.40) }
         }
@@ -722,7 +894,7 @@ class AudioEngineController(
                 activeAudioSlot = 1 - activeAudioSlot
             }
         }
-        wavPassWriter.open(activeTakeAudioFile())
+        wavPassWriter.rotatePass(activeTakeAudioFile())
         currentTakeStartTime = a
         currentTakePlaybackRate = _playbackRate.value.toDouble()
     }
@@ -739,43 +911,68 @@ class AudioEngineController(
 
     fun resumeSingAlong() {
         if (!_isPlayingSong.value || !_isPaused.value) return
-        pausedFlag.set(false)
-        _isPaused.value = false
+        songClock.anchorForSingAlong(_currentTime.value, currentTakePlaybackRate, enableSeekGuard = false)
         synchronized(playerLock) {
             runCatching { accPlayer?.start() }
             runCatching { vocalPlayer?.start() }
         }
+        pausedFlag.set(false)
+        _isPaused.value = false
         applyVolumes()
         applyPlaybackParams()
     }
 
-    /** KTV 跟唱实时拖动进度条 / 音高卷帘横滑跳转（双轨同步跳转并重置时间戳避免倒跳卡死，支持重开当前遍干声） */
+    /** KTV 跟唱实时拖动进度条 / 快进快退 (±10s) / 音高卷帘横滑跳转：
+     * 双轨与干声 WAV 写入游标严格同步（快进自动补零静音，回退自动截断覆写），彻底杜绝复盘人声与原唱错位！ */
     fun seekSingAlong(targetSeconds: Double, resetAudioTake: Boolean = false) {
         val dur = if (_songDuration.value > 0) _songDuration.value else max(targetSeconds + 1.0, 1.0)
         val clamped = targetSeconds.coerceIn(0.0, max(0.0, dur - 0.1))
         val prevTime = _currentTime.value
         val targetMs = (clamped * 1000.0).toInt()
 
-        if (resetAudioTake && _isPlayingSong.value) {
-            wavPassWriter.open(activeTakeAudioFile())
-            currentTakeStartTime = clamped
-            currentTakePlaybackRate = _playbackRate.value.toDouble()
-        }
-
-        synchronized(playerLock) {
-            runCatching { accPlayer?.seekTo(targetMs) }
-            runCatching { vocalPlayer?.seekTo(targetMs) }
-        }
-        _currentTime.value = clamped
-
-        if (clamped < prevTime) {
-            val pruned = synchronized(capturedFrames) {
-                capturedFrames.removeAll { it.time > clamped }
-                capturedFrames.toList()
+        seekTransitionFlag.set(true)
+        try {
+            if (_isPlayingSong.value) {
+                if (resetAudioTake) {
+                    wavPassWriter.rotatePass(activeTakeAudioFile())
+                    currentTakeStartTime = clamped
+                    currentTakePlaybackRate = _playbackRate.value.toDouble()
+                } else {
+                    val safeRate = currentTakePlaybackRate.coerceIn(0.5, 1.5)
+                    if (clamped < currentTakeStartTime) {
+                        currentTakeStartTime = clamped
+                        wavPassWriter.truncateToSample(0L)
+                    } else {
+                        val targetSample = (((clamped - currentTakeStartTime) / safeRate) * sampleRate).roundToLong().coerceAtLeast(0L)
+                        if (clamped < prevTime) {
+                            wavPassWriter.truncateToSample(targetSample)
+                        } else {
+                            wavPassWriter.seekOrZeroFillToSample(targetSample)
+                        }
+                    }
+                }
             }
-            _pitchHistory.value = pruned
+
+            synchronized(playerLock) {
+                runCatching { accPlayer?.seekTo(targetMs) }
+                runCatching { vocalPlayer?.seekTo(targetMs) }
+            }
+            _currentTime.value = clamped
+            if (_isPlayingSong.value) {
+                songClock.anchorForSingAlong(clamped, currentTakePlaybackRate, enableSeekGuard = true)
+            }
+
+            if (clamped < prevTime) {
+                val pruned = synchronized(capturedFrames) {
+                    capturedFrames.removeAll { it.time > clamped }
+                    capturedFrames.toList()
+                }
+                _pitchHistory.value = pruned
+            }
+            seekGeneration.incrementAndGet()
+        } finally {
+            seekTransitionFlag.set(false)
         }
-        seekGeneration.incrementAndGet()
     }
 
     fun stopAndCollectTake(preferABRange: Pair<Double, Double>? = null): RecordedTakeSnapshot {
@@ -824,6 +1021,7 @@ class AudioEngineController(
         _isPlayingSong.value = false
         _isPaused.value = false
         pausedFlag.set(false)
+        seekTransitionFlag.set(false)
 
         startJob?.cancel()
         startJob = null
@@ -895,7 +1093,7 @@ class AudioEngineController(
 
             val aec: AcousticEchoCanceler? = null
 
-            val myWriterGen = wavPassWriter.open(tempWavFile)
+            val myWriterGen = wavPassWriter.openSession(tempWavFile)
 
             fun buildAdaptiveTracker(): RealtimePitchTracker {
                 val outVol = if (_isPlayingSong.value) {
@@ -964,7 +1162,7 @@ class AudioEngineController(
                         continue
                     }
                     badReadStreak = 0
-                    if (pausedFlag.get()) continue
+                    if (pausedFlag.get() || seekTransitionFlag.get()) continue
 
                     val curSeekGen = seekGeneration.get()
                     if (curSeekGen != localSeekGen) {
@@ -980,7 +1178,31 @@ class AudioEngineController(
                     }
                     lastVolSig = volSig
 
-                    wavPassWriter.writeShorts(readShortBuf, read)
+                    val clk = songClock.snapshot()
+                    if (clk.isSongMode && clk.needsAudioSync) {
+                        val safeTakeRate = currentTakePlaybackRate.coerceIn(0.5, 1.5)
+                        val bufDur = read.toDouble() / sampleRate.toDouble()
+                        val ioLatency = 0.04
+                        val bufEndSong = clk.songNow - ioLatency * safeTakeRate
+                        val bufStartSong = bufEndSong - bufDur * safeTakeRate
+                        if (bufEndSong > clk.syncFloor) {
+                            if (bufStartSong < clk.syncFloor) {
+                                val skip = (((clk.syncFloor - bufStartSong) / safeTakeRate) * sampleRate).toInt().coerceIn(0, read)
+                                val targetSample = (((clk.syncFloor - currentTakeStartTime) / safeTakeRate) * sampleRate).roundToLong().coerceAtLeast(0L)
+                                wavPassWriter.seekOrZeroFillToSample(targetSample, myWriterGen)
+                                if (skip < read) {
+                                    wavPassWriter.writeShorts(readShortBuf, read - skip, offset = skip, ownerGen = myWriterGen)
+                                }
+                            } else {
+                                val targetSample = (((bufStartSong - currentTakeStartTime) / safeTakeRate) * sampleRate).roundToLong().coerceAtLeast(0L)
+                                wavPassWriter.seekOrZeroFillToSample(targetSample, myWriterGen)
+                                wavPassWriter.writeShorts(readShortBuf, read, offset = 0, ownerGen = myWriterGen)
+                            }
+                            songClock.markAudioSynced()
+                        }
+                    } else {
+                        wavPassWriter.writeShorts(readShortBuf, read, offset = 0, ownerGen = myWriterGen)
+                    }
 
                     if (ringCount + read > ring.size) ringCount = 0
                     for (i in 0 until read) ring[ringCount++] = readShortBuf[i] / 32768.0f
@@ -989,7 +1211,8 @@ class AudioEngineController(
                         val numFrames = (ringCount - frameSize) / hopSize + 1
                         val rateScale = _playbackRate.value.toDouble().coerceIn(0.5, 1.5)
                         val songHopSec = hopSec * rateScale
-                        val anchor = max(0.0, _currentTime.value - 0.04 * rateScale)
+                        val songAnchorNow = if (clk.isSongMode) clk.songNow else _currentTime.value
+                        val anchor = max(0.0, songAnchorNow - 0.04 * rateScale)
                         for (k in 0 until numFrames) {
                             System.arraycopy(ring, 0, window, 0, frameSize)
                             val remaining = ringCount - hopSize

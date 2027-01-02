@@ -205,7 +205,11 @@ fun VocalReportScreen(
 
     var minePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var origPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var loadedMinePath by remember { mutableStateOf<String?>(null) }
+    var loadedOrigPath by remember { mutableStateOf<String?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
+    var playbackNotice by remember { mutableStateOf<String?>(null) }
+    var pendingMineStartAtRefSec by remember { mutableStateOf<Double?>(null) }
     KeepScreenOnEffect(enabled = isPlaying || isPlayingDemo, reason = "report_playback")
     val minPlaybackTime = if (isSegmentMode) {
         max(0.0, (report.segmentStartTime ?: report.phrases.firstOrNull()?.startTime ?: max(0.0, effectiveAudioOffsetSec)) - 0.6)
@@ -268,38 +272,76 @@ fun VocalReportScreen(
         }
     }
 
-    fun preparePlayers() {
+    fun preparePlayers(forceReloadMine: Boolean = false) {
         val uWav = resolvedUserWav
-        if (minePlayer == null && uWav != null) {
+        val uPath = uWav?.absolutePath
+        if (forceReloadMine || (minePlayer != null && loadedMinePath != uPath)) {
+            runCatching { minePlayer?.stop(); minePlayer?.release() }
+            minePlayer = null
+            loadedMinePath = null
+        }
+        if (minePlayer == null && uWav != null && uWav.exists() && uWav.length() > 44L) {
             runCatching {
                 minePlayer = MediaPlayer().apply {
                     setAudioAttributes(mediaAttrs())
                     setDataSource(uWav.absolutePath)
                     prepare()
                 }
+                loadedMinePath = uPath
             }
         }
-        if (origPlayer == null && origVocalsFile != null) {
+        val oPath = origVocalsFile?.absolutePath
+        if (origPlayer != null && loadedOrigPath != oPath) {
+            runCatching { origPlayer?.stop(); origPlayer?.release() }
+            origPlayer = null
+            loadedOrigPath = null
+        }
+        if (origPlayer == null && origVocalsFile != null && origVocalsFile.exists()) {
             runCatching {
                 origPlayer = MediaPlayer().apply {
                     setAudioAttributes(mediaAttrs())
                     setDataSource(origVocalsFile.absolutePath)
                     prepare()
                 }
+                loadedOrigPath = oPath
             }
         }
         applyMixVolumes()
+    }
+
+    fun mineSongRange(): Pair<Double, Double>? {
+        val mp = minePlayer ?: return null
+        val durSec = runCatching { mp.duration / 1000.0 }.getOrDefault(0.0)
+        if (durSec <= 0.05) return null
+        val lagSec = report.estimatedLatencyMs / 1000.0
+        val minSong = effectiveAudioOffsetSec - lagSec
+        val maxSong = minSong + durSec * effectiveAudioRate
+        return minSong to maxSong
+    }
+
+    fun isTimeInsideMineRange(refSec: Double): Boolean {
+        val range = mineSongRange() ?: return false
+        return refSec >= range.first - 0.5 && refSec < range.second - 0.06
     }
 
     fun pausePlayback() {
         runCatching { minePlayer?.pause() }
         runCatching { origPlayer?.pause() }
         runCatching { demoPlayer?.pause() }
+        pendingMineStartAtRefSec = null
         isPlaying = false
     }
 
-    fun syncPlayersTo(refTimeSec: Double, startPlaying: Boolean) {
-        if (audioMode == ReviewAudioMode.GENERATED) {
+    fun syncPlayersTo(
+        refTimeSec: Double,
+        startPlaying: Boolean,
+        mode: ReviewAudioMode = audioMode,
+        fallbackToMineStartIfOutOfRange: Boolean = false
+    ) {
+        playbackNotice = null
+        pendingMineStartAtRefSec = null
+
+        if (mode == ReviewAudioMode.GENERATED) {
             runCatching { minePlayer?.pause() }
             runCatching { origPlayer?.pause() }
             val demo = generatedDemo
@@ -313,64 +355,153 @@ fun VocalReportScreen(
                     }
                 }
             }
-            val dp = demoPlayer ?: return
+            val dp = demoPlayer ?: run {
+                isPlaying = false
+                return
+            }
             val targetMs = (refTimeSec * 1000.0).toInt().coerceIn(0, max(0, dp.duration - 50))
             runCatching { dp.seekTo(targetMs) }
             applyMixVolumes(ReviewAudioMode.GENERATED)
             if (startPlaying) {
-                runCatching { dp.start() }
-                isPlaying = true
+                val started = runCatching { dp.start(); true }.getOrDefault(false)
+                isPlaying = started
             }
             return
         }
+
         runCatching { demoPlayer?.pause() }
         preparePlayers()
         val lagSec = report.estimatedLatencyMs / 1000.0
-        val op = origPlayer
-        val mp = minePlayer
+        var effectiveRef = refTimeSec
 
-        if (op != null) {
-            val targetMs = (refTimeSec * 1000.0).toInt().coerceIn(0, max(0, op.duration - 50))
-            runCatching { op.seekTo(targetMs) }
-        }
-        var mineStartable = false
-        if (mp != null) {
-            val alignedMineSec = (refTimeSec - effectiveAudioOffsetSec) / effectiveAudioRate + lagSec
-            val durSec = mp.duration / 1000.0
-            if (alignedMineSec < max(0.0, durSec - 0.05)) {
-                val targetMs = (max(0.0, alignedMineSec) * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
-                runCatching { mp.seekTo(targetMs) }
-                mineStartable = true
+        if (mode == ReviewAudioMode.MINE && startPlaying) {
+            val range = mineSongRange()
+            if (range == null) {
+                pausePlayback()
+                playbackNotice = "未找到可播放的干声录音，可切换「听原唱」"
+                return
+            }
+            if (!isTimeInsideMineRange(effectiveRef)) {
+                if (fallbackToMineStartIfOutOfRange) {
+                    val jumpT = max(minPlaybackTime, max(0.0, range.first))
+                    effectiveRef = jumpT
+                    playbackTime = jumpT
+                    scrubBarTime = jumpT
+                    focusTime = jumpT
+                    playbackNotice = "原位置（${fmtClock(refTimeSec)}）未录到干声（已录 ${fmtClock(max(0.0, range.first))}–${fmtClock(range.second)}），已从干声起点播放"
+                } else {
+                    pausePlayback()
+                    playbackNotice = "当前位置（${fmtClock(refTimeSec)}）超出你的干声范围（已录 ${fmtClock(max(0.0, range.first))}–${fmtClock(range.second)}），点 ▶ 从干声起点播放或切「听原唱」"
+                    return
+                }
             }
         }
-        applyMixVolumes()
+
+        val op = origPlayer
+        var mp = minePlayer
+
+        // 暂停非目标音轨，防止后台静音轨耗电或状态漂移
+        if (mode == ReviewAudioMode.MINE) runCatching { op?.pause() }
+        if (mode == ReviewAudioMode.ORIGINAL) runCatching { mp?.pause() }
+
+        if (op != null && mode != ReviewAudioMode.MINE) {
+            val targetMs = (effectiveRef * 1000.0).toInt().coerceIn(0, max(0, op.duration - 50))
+            runCatching { op.seekTo(targetMs) }
+        }
+
+        var mineStartableNow = false
+        var mineDelayedInBoth = false
+        if (mp != null && mode != ReviewAudioMode.ORIGINAL) {
+            val alignedMineSec = (effectiveRef - effectiveAudioOffsetSec) / effectiveAudioRate + lagSec
+            val durSec = runCatching { mp.duration / 1000.0 }.getOrDefault(0.0)
+            if (alignedMineSec < -0.04 && mode == ReviewAudioMode.BOTH) {
+                // 我+原唱合听：当前时间早于干声起唱点，先停在 0 等待原唱到达起唱点再无缝切入
+                runCatching { mp.pause(); mp.seekTo(0) }
+                pendingMineStartAtRefSec = effectiveAudioOffsetSec - lagSec
+                mineDelayedInBoth = true
+            } else if (alignedMineSec < max(0.0, durSec - 0.05)) {
+                val targetMs = (max(0.0, alignedMineSec) * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
+                runCatching { mp.seekTo(targetMs) }
+                mineStartableNow = true
+            } else {
+                runCatching { mp.pause() }
+            }
+        }
+
+        applyMixVolumes(mode)
         if (startPlaying) {
-            when (audioMode) {
-                ReviewAudioMode.MINE -> if (mineStartable) {
-                    runCatching { mp?.start() }
-                    isPlaying = true
+            when (mode) {
+                ReviewAudioMode.MINE -> {
+                    if (mineStartableNow && mp != null) {
+                        var ok = runCatching { mp.start(); true }.getOrDefault(false)
+                        if (!ok) {
+                            // 若 MediaPlayer 处于异常态，自动重建并重播一次
+                            preparePlayers(forceReloadMine = true)
+                            mp = minePlayer
+                            if (mp != null) {
+                                val alignedMineSec = (effectiveRef - effectiveAudioOffsetSec) / effectiveAudioRate + lagSec
+                                val targetMs = (max(0.0, alignedMineSec) * 1000.0).toInt().coerceIn(0, max(0, mp.duration - 50))
+                                ok = runCatching { mp.seekTo(targetMs); applyMixVolumes(mode); mp.start(); true }.getOrDefault(false)
+                            }
+                        }
+                        isPlaying = ok
+                    } else {
+                        isPlaying = false
+                    }
                 }
-                ReviewAudioMode.ORIGINAL -> if (op != null) {
-                    runCatching { op.start() }
-                    isPlaying = true
+                ReviewAudioMode.ORIGINAL -> {
+                    if (op != null) {
+                        isPlaying = runCatching { op.start(); true }.getOrDefault(false)
+                    } else {
+                        isPlaying = false
+                    }
                 }
-                else -> if (op != null || (mp != null && mineStartable)) {
-                    runCatching { op?.start() }
-                    if (mineStartable) runCatching { mp?.start() }
-                    isPlaying = true
+                else -> {
+                    if (op != null || (mp != null && mineStartableNow)) {
+                        val okOp = if (op != null) runCatching { op.start(); true }.getOrDefault(false) else false
+                        val okMp = if (mineStartableNow && !mineDelayedInBoth && mp != null) runCatching { mp.start(); true }.getOrDefault(false) else false
+                        isPlaying = okOp || okMp
+                    } else {
+                        isPlaying = false
+                    }
                 }
             }
         }
     }
 
+    fun selectAudioMode(nextMode: ReviewAudioMode) {
+        audioMode = nextMode
+        playbackNotice = null
+        if (isPlaying) {
+            val mpPlaying = runCatching { minePlayer?.isPlaying == true }.getOrDefault(false)
+            val opPlaying = runCatching { origPlayer?.isPlaying == true }.getOrDefault(false)
+            val dpPlaying = runCatching { demoPlayer?.isPlaying == true }.getOrDefault(false)
+            val canSeamless = when (nextMode) {
+                ReviewAudioMode.MINE -> mpPlaying && isTimeInsideMineRange(playbackTime)
+                ReviewAudioMode.ORIGINAL -> opPlaying
+                ReviewAudioMode.BOTH -> {
+                    val mineNeeded = minePlayer != null && isTimeInsideMineRange(playbackTime)
+                    opPlaying && (!mineNeeded || mpPlaying)
+                }
+                ReviewAudioMode.GENERATED -> dpPlaying
+            }
+            if (canSeamless) {
+                applyMixVolumes(nextMode)
+                return
+            }
+        }
+        syncPlayersTo(playbackTime, startPlaying = true, mode = nextMode, fallbackToMineStartIfOutOfRange = false)
+    }
+
     fun seekTo(targetSec: Double, autoPlay: Boolean) {
         val clamped = targetSec.coerceIn(minPlaybackTime, max(minPlaybackTime, totalDuration - 0.1))
+        playbackNotice = null
         playbackTime = clamped
         scrubBarTime = clamped
         if (autoPlay && canPlayAny) {
-            syncPlayersTo(clamped, startPlaying = true)
+            syncPlayersTo(clamped, startPlaying = true, mode = audioMode, fallbackToMineStartIfOutOfRange = false)
         } else {
-            syncPlayersTo(clamped, startPlaying = false)
+            syncPlayersTo(clamped, startPlaying = false, mode = audioMode, fallbackToMineStartIfOutOfRange = false)
         }
     }
 
@@ -395,13 +526,15 @@ fun VocalReportScreen(
         if (purifiedResult != null) {
             val wasPlaying = isPlaying
             val curT = playbackTime
-            preparePlayers()
-            syncPlayersTo(curT, startPlaying = wasPlaying)
+            preparePlayers(forceReloadMine = true)
+            syncPlayersTo(curT, startPlaying = wasPlaying, mode = audioMode)
         }
     }
 
     LaunchedEffect(isPlaying, audioMode) {
+        var notPlayingStreak = 0
         while (isPlaying) {
+            delay(33L)
             val lagSec = report.estimatedLatencyMs / 1000.0
             val activeMp = when (audioMode) {
                 ReviewAudioMode.GENERATED -> demoPlayer
@@ -409,20 +542,39 @@ fun VocalReportScreen(
                 else -> origPlayer ?: minePlayer
             }
             if (activeMp == null || !runCatching { activeMp.isPlaying }.getOrDefault(false)) {
-                if (playbackTime >= totalDuration - 0.35) playbackTime = totalDuration
-                pausePlayback()
-                break
+                notPlayingStreak++
+                if (notPlayingStreak >= 2) {
+                    if (playbackTime >= totalDuration - 0.35) playbackTime = totalDuration
+                    pausePlayback()
+                    break
+                }
+                continue
             }
+            notPlayingStreak = 0
             val rawSec = runCatching { activeMp.currentPosition / 1000.0 }.getOrDefault(playbackTime)
             val refSec = if (activeMp === minePlayer) rawSec * effectiveAudioRate + effectiveAudioOffsetSec - lagSec else rawSec
             if (!isScrubbingBar) {
                 playbackTime = refSec.coerceIn(minPlaybackTime, totalDuration)
             }
+            // 我+原唱合听中若干声起点晚于当前播放头，到达起唱点时精准自动起播干声
+            val waitTarget = pendingMineStartAtRefSec
+            if (audioMode == ReviewAudioMode.BOTH && waitTarget != null && refSec >= waitTarget - 0.02) {
+                pendingMineStartAtRefSec = null
+                runCatching {
+                    val mp = minePlayer
+                    if (mp != null && !mp.isPlaying) {
+                        val ms = (max(0.0, (refSec - waitTarget) / effectiveAudioRate) * 1000.0).toInt()
+                            .coerceIn(0, max(0, mp.duration - 50))
+                        mp.seekTo(ms)
+                        applyMixVolumes(ReviewAudioMode.BOTH)
+                        mp.start()
+                    }
+                }
+            }
             if (isSegmentMode && playbackTime >= totalDuration - 0.08) {
                 pausePlayback()
                 break
             }
-            delay(33L)
         }
     }
 
@@ -453,6 +605,7 @@ fun VocalReportScreen(
                     pausePlayback()
                     runCatching { minePlayer?.stop(); minePlayer?.release() }
                     minePlayer = null
+                    loadedMinePath = null
                     repo.deleteReportAudio(report.id)
                     purifiedResult = null
                     usePurifiedView = false
@@ -775,9 +928,7 @@ fun VocalReportScreen(
                                 tint = REPORT_ORANGE,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                audioMode = ReviewAudioMode.MINE
-                                applyMixVolumes(ReviewAudioMode.MINE)
-                                if (!isPlaying) syncPlayersTo(playbackTime, startPlaying = true)
+                                selectAudioMode(ReviewAudioMode.MINE)
                             }
                             AudioModeChip(
                                 mode = ReviewAudioMode.ORIGINAL,
@@ -786,9 +937,7 @@ fun VocalReportScreen(
                                 tint = KTVColors.NeonCyan,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                audioMode = ReviewAudioMode.ORIGINAL
-                                applyMixVolumes(ReviewAudioMode.ORIGINAL)
-                                if (!isPlaying) syncPlayersTo(playbackTime, startPlaying = true)
+                                selectAudioMode(ReviewAudioMode.ORIGINAL)
                             }
                             AudioModeChip(
                                 mode = ReviewAudioMode.BOTH,
@@ -797,9 +946,7 @@ fun VocalReportScreen(
                                 tint = REPORT_PURPLE,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                audioMode = ReviewAudioMode.BOTH
-                                applyMixVolumes(ReviewAudioMode.BOTH)
-                                if (!isPlaying) syncPlayersTo(playbackTime, startPlaying = true)
+                                selectAudioMode(ReviewAudioMode.BOTH)
                             }
                             if (generatedDemo != null) {
                                 AudioModeChip(
@@ -809,8 +956,7 @@ fun VocalReportScreen(
                                     tint = KTVColors.NeonGreen,
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    audioMode = ReviewAudioMode.GENERATED
-                                    syncPlayersTo(playbackTime, startPlaying = true)
+                                    selectAudioMode(ReviewAudioMode.GENERATED)
                                 }
                             }
                         }
@@ -837,7 +983,12 @@ fun VocalReportScreen(
                                         if (isPlaying) pausePlayback()
                                         else {
                                             val startT = if (playbackTime >= totalDuration - 0.25) minPlaybackTime else max(minPlaybackTime, playbackTime)
-                                            syncPlayersTo(startT, startPlaying = true)
+                                            syncPlayersTo(
+                                                refTimeSec = startT,
+                                                startPlaying = true,
+                                                mode = audioMode,
+                                                fallbackToMineStartIfOutOfRange = true
+                                            )
                                         }
                                     },
                                 contentAlignment = Alignment.Center
@@ -868,6 +1019,14 @@ fun VocalReportScreen(
                                 )
                             )
                             Text(fmtClock(totalDuration), fontSize = 10.sp, color = KTVColors.TextSecondary)
+                        }
+                        playbackNotice?.let { msg ->
+                            Text(
+                                msg,
+                                fontSize = 10.5.sp,
+                                color = KTVColors.NeonAmber,
+                                lineHeight = 14.sp
+                            )
                         }
                     }
 
